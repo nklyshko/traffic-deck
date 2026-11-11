@@ -120,7 +120,7 @@ const Row = memo(function Row({ flow: f, columns, selected, picked, flash, onSel
       onMouseDown={(e) => { if (e.shiftKey) e.preventDefault() }}
       className={cx('relative flex items-center h-full pl-3 pr-3 gap-0 font-mono text-12 cursor-default', flash && 'row-new', // Selection is neutral: a blue tint would read as the blue mark (§5.6.4).
         selected ? 'bg-sel' : mark ? `mark-${mark} tint [--a:10%]` : 'hover:bg-rowhover')}>
-      {mark && <span aria-hidden className="absolute left-0 inset-y-0 w-1" style={{ background: 'var(--t)' }} />}
+      {mark && <span aria-hidden className={`mark-${mark} absolute left-0 inset-y-0 w-1`} style={{ background: 'var(--t)' }} />}
       <span className={cx('flex', dim)}><PickBox side={picked} onPick={() => onPick(f)} /></span>
       {columns.map((c) => <div key={c.id} style={columnStyle(c.width)} className={cx('pr-2 overflow-hidden', dim)}><Cell c={c} f={f} onOpenMessages={onOpenMessages} /></div>)}
       <Rail flow={f} />
