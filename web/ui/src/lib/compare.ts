@@ -476,11 +476,13 @@ export function fitLines(lines: string[], budget: number): { count: number; used
 export const bodyText = (bytes: Uint8Array) => (looksTextual(bytes) ? utf8(bytes) : hexDump(bytes, bytes.length))
 
 /** How a JSON or XML body was laid out, which pretty-printing for the diff hides. */
-export function describeLayout(text: string, kind: 'json' | 'xml'): string {
+export function describeLayout(text: string, kind: 'json' | 'xml' | 'text'): string {
   const lines = text.split('\n')
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
   const parts = [`${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`]
-  if (lines.length === 1) {
+  if (kind === 'text') {
+    // Plain text is diffed as is, so only what the diff drops is worth naming.
+  } else if (lines.length === 1) {
     const line = lines[0].replace(/\r$/, '')
     const compact = kind === 'json' ? !/\s/.test(line.replace(/"(?:[^"\\]|\\.)*"/g, '""')) : !/>\s+</.test(line)
     if (compact) parts.push('compact, no spaces')
@@ -582,7 +584,9 @@ export function compareBodies(a: Uint8Array | null, b: Uint8Array | null, typeA?
   const la = prepared(ba, kind), lb = prepared(bb, kind)
   if (!diffFits(la, lb)) return { ...out, bytesOnly: true }
   const diff = unifiedDiff(la, lb)
-  const layoutOnly = !identical && (kind === 'json' || kind === 'xml') && diff.removed + diff.added === 0
+  // Line endings are dropped before diffing, so plain text can come out equal too.
+  const layoutOnly = !identical && kind !== 'binary' && diff.removed + diff.added === 0
+  if (layoutOnly && kind === 'text') out.layout = [describeLayout(utf8(ba), kind), describeLayout(utf8(bb), kind)]
   return { ...out, diff, verdict: identical ? 'match' : layoutOnly ? 'layout' : 'differ' }
 }
 

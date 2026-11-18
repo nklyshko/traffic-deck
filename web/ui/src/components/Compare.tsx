@@ -426,7 +426,7 @@ function BodySection({ n, bodies, error }: { n: number; bodies: Bodies | null; e
           <AloneBody lines={c.alone.lines} binary={c.kind === 'binary'} />
         </>}
         {c.form && <FormTable form={c.form} />}
-        {c.diff && c.verdict === 'layout' && <p className="px-2 text-11 text-faint">Pretty-printed, the bodies are the same.</p>}
+        {c.diff && c.verdict === 'layout' && <p className="px-2 text-11 text-faint">{c.kind === 'text' ? 'Apart from line endings, the bodies are the same.' : 'Pretty-printed, the bodies are the same.'}</p>}
         {diffShown && <DiffHunks diff={c.diff!} binary={c.kind === 'binary'} copy="Copy body diff" />}
       </>}
     </section>

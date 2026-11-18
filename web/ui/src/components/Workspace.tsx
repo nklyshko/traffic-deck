@@ -145,6 +145,8 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
       if (t.closest('input, textarea, select, [contenteditable]')) return
+      // A dialog over the workspace owns the keys: its own list scrolls, the table behind stays put.
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
       const list = rowsRef.current
       const at = list.findIndex((r) => r.id === selected)
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {

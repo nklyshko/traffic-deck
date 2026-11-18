@@ -478,6 +478,11 @@ describe('compare request bodies', () => {
     expect(c.verdict).toBe('layout')
     expect(compareBodies(enc('{"a":1}'), enc('{"a":1}'), json, json).verdict).toBe('match')
   })
+  it('calls text that differs only in line endings layout-only, and names them', () => {
+    const c = compareBodies(enc('a\r\nb\r\n'), enc('a\nb\n'), 'text/plain', 'text/plain')
+    expect(c).toMatchObject({ kind: 'text', identical: false, verdict: 'layout', layout: ['2 lines · CRLF · final newline', '2 lines · LF · final newline'] })
+    expect(compareBodies(enc('a\nb'), enc('a\nc'), 'text/plain', 'text/plain').layout).toBeUndefined()
+  })
   it('falls back to text when a kind is not confirmed or not shared', () => {
     expect(compareBodies(enc('{"a":'), enc('{"a":1}'), json, json).kind).toBe('text')
     expect(compareBodies(enc('{"a":1}'), enc('<a/>'), json, 'text/xml').kind).toBe('text')

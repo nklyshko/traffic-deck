@@ -147,7 +147,7 @@ export function BodyCard({ title, body, load, filename, onDecode }: {
               : view === 'image' && image ? <ImageView bytes={bytes} info={image} sentAs={sentAs} onBroken={() => setBroken(true)} saveButton={saveWhole('')} />
                 : <>
                   {broken && image ? <Caption text={`not a valid ${image.format}`} />
-                    : sentAs && <Caption text={textual ? `${textKind(text, json)} · the bytes are text` : 'binary · the bytes are not an image'} sentAs={sentAs} />}
+                    : sentAs && <Caption text={image ? image.format : textual ? `${textKind(text, json)} · the bytes are text` : 'binary · the bytes are not an image'} sentAs={sentAs} />}
                   {!hex && json !== undefined ? <JsonTree value={json} />
                     : <pre className="font-mono text-11 leading-4.5 text-body whitespace-pre-wrap break-all">{hex ? hexDump(bytes, HEX_CAP) : text.slice(0, TEXT_CAP)}</pre>}
                 </>}

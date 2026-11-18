@@ -54,7 +54,7 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
   const mirror = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
   const [caret, setCaret] = useState(0)
-  const [active, setActive] = useState(0)
+  const [active, setActive] = useState(-1) // -1: nothing highlighted
   const [scroll, setScroll] = useState(0)
 
   const typing = opAtCaret(value, caret)
@@ -62,7 +62,9 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
   const emptyTerm = !wordAtCaret(value, caret).word
   const mode: 'all' | 'narrow' | null = !open ? null : typing ? (matches.length ? 'narrow' : null) : emptyTerm ? 'all' : null
   const flat = mode === 'all' ? terms : matches
-  const current = active < flat.length ? active : 0
+  // The full help opens unhighlighted, so Tab leaves the field until an arrow picks a row;
+  // completions while typing an op start on their first row.
+  const current = active >= 0 && active < flat.length ? active : mode === 'all' ? -1 : 0
   const groups = useMemo(() => [...new Set(terms.map((t) => t.group))], [terms])
 
   useLayoutEffect(() => {
@@ -72,7 +74,7 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
   const change = (next: string, at: number) => {
     onChange(next)
     setCaret(at)
-    setActive(0)
+    setActive(-1)
     setOpen(!next.trim() || !!opAtCaret(next, at))
   }
   const insert = (term: HelpTerm) => {
@@ -102,10 +104,10 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
       setOpen(false)
     } else if (mode && e.key === 'ArrowDown') {
       e.preventDefault()
-      setActive((current + 1) % flat.length)
+      setActive(current < 0 ? 0 : (current + 1) % flat.length)
     } else if (mode && e.key === 'ArrowUp') {
       e.preventDefault()
-      setActive((current - 1 + flat.length) % flat.length)
+      setActive(current < 0 ? flat.length - 1 : (current - 1 + flat.length) % flat.length)
     } else if (mode && e.key === 'Tab' && flat[current]) {
       e.preventDefault()
       insert(flat[current])
@@ -126,7 +128,7 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
           <input ref={input} value={value} aria-label="Filter expression" spellCheck={false} autoComplete="off" data-owns-escape={mode ? '' : undefined}
             className="absolute inset-0 w-full bg-transparent text-transparent caret-[var(--text)] outline-none! border-0! shadow-none! font-mono text-12"
             onChange={(e) => change(e.target.value, e.target.selectionStart ?? 0)}
-            onFocus={() => { setActive(0); setOpen(!value.trim()) }} onBlur={() => setOpen(false)}
+            onFocus={() => { setActive(-1); setOpen(!value.trim()) }} onBlur={() => setOpen(false)}
             onSelect={(e) => {
               const at = e.currentTarget.selectionStart ?? 0
               setCaret(at)

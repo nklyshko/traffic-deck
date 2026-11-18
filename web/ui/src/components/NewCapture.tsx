@@ -108,8 +108,14 @@ export function NewCaptureDialog({ onClose, onStarted }: { onClose: () => void; 
   const settingUp = provisioning && asked.length === 0
   useEffect(() => {
     if (!settingUp) return
-    const t = setInterval(() => void describe(source, paramsRef.current), 2000)
-    return () => clearInterval(t)
+    // Each ask waits for the last answer: a describe supersedes the one before it, so a fixed
+    // interval would discard every answer from a source slower than the interval.
+    let stopped = false
+    let t = setTimeout(async function ask() {
+      await describe(source, paramsRef.current)
+      if (!stopped) t = setTimeout(ask, 2000)
+    }, 2000)
+    return () => { stopped = true; clearTimeout(t) }
   }, [settingUp, source, describe])
 
   const setUp = () => {

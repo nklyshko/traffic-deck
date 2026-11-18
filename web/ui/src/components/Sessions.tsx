@@ -184,7 +184,7 @@ function SessionRow({ s, showGroup, stuck, busy, onOpen, onStop, onForceClose, o
   const [copied, setCopied] = useState(false)
   const stop = (e: React.MouseEvent) => e.stopPropagation()
   return (
-    <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={(e) => { if (e.key === 'Enter') onOpen() }}
+    <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={(e) => { if (e.key === 'Enter' && e.target === e.currentTarget) onOpen() }}
       className="flex items-center gap-4 min-h-15 px-4 py-2 rounded-lg cursor-pointer hover:bg-panel">
       <span aria-hidden className={cx('w-2 h-2 rounded-full shrink-0', live && 'pulse')} style={{ background: live ? `var(--${tone})` : 'var(--dim)' }} />
       <div className="flex-1 min-w-0">
