@@ -159,24 +159,24 @@ export function NewCaptureDialog({ onClose, onStarted }: { onClose: () => void; 
   return (
     <Modal title="New capture" width={560} onClose={onClose} footer={<>
       <span className={cx('mr-auto text-11', provisioning ? 'text-faint' : 'text-amber-fg')}>{footerNote}</span>
-      <Button onClick={onClose}>Cancel</Button>
+      <Button variant="outline" onClick={onClose}>Cancel</Button>
       {provisioning && !settingUp
         ? <Button variant="primary" disabled={asked.some((p) => p.required && !staged[p.key])} onClick={setUp}>Set up</Button>
         : <Button variant="primary" disabled={!canStart} onClick={() => void start()}>{starting ? 'Starting…' : 'Start capture'}</Button>}
     </>}>
-      {sources === null ? <div><div className="mb-1.5"><SectionLabel>Source</SectionLabel></div><Spinner /></div>
+      {sources === null ? <div><div className="mb-2"><SectionLabel>Source</SectionLabel></div><Spinner /></div>
         : <SourcePicker sources={sources} value={source} onPick={pick} />}
       {error && <Banner onDismiss={() => setError('')}>{error}</Banner>}
       {source && !descriptor && describing && <p className="flex items-center gap-2 text-11 text-muted"><Spinner size={12} />Asking {source} what it needs…</p>}
       {descriptor?.message && (
-        <div className={cx('flex items-center gap-2 px-2.5 py-2 rounded-md border text-11', provisioning ? 'tint tone-amber [--a:8%]' : 'border-edge-card bg-panel text-muted')}>
+        <div className={cx('flex items-center gap-2 px-3 py-2.25 rounded-md border text-12', provisioning ? 'tint tone-amber [--a:10%]' : 'border-edge-card bg-app text-muted')}>
           {settingUp && <Spinner size={12} />}{descriptor.message}
         </div>
       )}
       {crumbs.length > 0 && <div className="flex flex-wrap gap-1.5">{crumbs.map(([k, v]) => <span key={k} className="px-1.5 h-5 inline-flex items-center rounded border border-edge font-mono text-10 text-muted">{k}: {v}</span>)}</div>}
       {provisioning && asked.map((p) => (
         <div key={p.key}>
-          <span className="block mb-1.5 text-12 text-body">{p.label || p.key}{p.required && <span className="text-red-fg"> *</span>}</span>
+          {p.type === 'PARAM_TYPE_CHOICE' && <span className="block mb-1.5 text-12 font-medium text-body">{p.label || p.key}{p.required && <span className="text-red-fg"> *</span>}</span>}
           {p.type === 'PARAM_TYPE_CHOICE' ? (
             <SetupChoices p={p} staged={staged[p.key]} query={setupQuery[p.key] ?? ''} onQuery={(q) => setSetupQuery({ ...setupQuery, [p.key]: q })}
               onStage={(v) => setStaged({ ...staged, [p.key]: v })} />
@@ -220,7 +220,7 @@ function SourcePicker({ sources, value, onPick }: { sources: CaptureSourceInfo[]
         <div ref={probe} className={cx(switchClass, 'w-max')}>{segments(false)}</div>
       </div>
       {fits ? <>
-        <div className="mb-1.5"><SectionLabel>Source</SectionLabel></div>
+        <div className="mb-2"><SectionLabel>Source</SectionLabel></div>
         <div role="radiogroup" aria-label="Source" className={switchClass}>{segments(true)}</div>
       </> : (
         <Field label="Source" required>
@@ -240,10 +240,10 @@ function SetupChoices({ p, staged, query, onQuery, onStage }: { p: Param; staged
   return (
     <div className="space-y-1.5">
       {choices.length >= SETUP_FILTER_FROM && <SearchBox tall query={query} onQuery={onQuery} shown={shown.length} total={choices.length} label={`Filter ${plural(label)}`} placeholder="Filter" />}
-      <div role="radiogroup" aria-label={label} className="space-y-1">
+      <div role="radiogroup" aria-label={label} className="space-y-1.5">
         {shown.map((c) => (
           <button key={c.value} type="button" role="radio" aria-checked={staged === c.value} onClick={() => onStage(c.value)}
-            className={cx('flex items-center gap-2.5 w-full min-h-10 px-3 py-1.5 rounded-md border text-left text-12', staged === c.value ? 'tone-blue tint border-accent' : 'bg-well border-edge text-body')}>
+            className={cx('flex items-center gap-2.5 w-full min-h-11 px-3 py-1.5 rounded-md border text-left text-12 font-medium', staged === c.value ? 'tone-blue tint border-accent' : 'bg-well border-edge text-body')}>
             <span className={cx('w-3 h-3 rounded-full border shrink-0', staged === c.value ? 'border-accent bg-accent' : 'border-edge-check')} />
             <Highlight text={c.label} terms={terms} />
           </button>

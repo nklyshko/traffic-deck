@@ -4,7 +4,7 @@ import { rem, useScale } from '../lib/scale'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from '../lib/api'
 import { MESSAGE_EXAMPLES, MESSAGE_TERMS, readsAnnotations } from '../lib/filter'
-import { fitWidth, formatBytes, formatTime, num } from '../lib/format'
+import { counted, fitWidth, formatBytes, formatTime, num } from '../lib/format'
 import { base64Bytes, bodyExt, hexDump, looksTextual, saveBlob, HEX_CAP, TEXT_CAP } from '../lib/http'
 import { NOTHING, select, type Selection } from '../lib/selection'
 import { useSetting } from '../lib/settings'
@@ -13,7 +13,7 @@ import { patchFlow } from '../lib/window'
 import { Check, columnStyle, HeaderCell, Popover, ResetColumns } from './Columns'
 import { FilterInput } from './FilterInput'
 import { JsonTree } from './Json'
-import { AnnotationBar, NameValue, nameColumn, parseJson, type Annotated } from './Details'
+import { AnnotationBar, NameValue, parseJson, type Annotated } from './Details'
 import { Flags, FLAGS_WIDTH } from './FlowTable'
 import type { Pick } from './Workspace'
 import { Banner, Button, Card, CopyButton, cx, IconButton, Modal, PickBox, Pill, SIDES, Spinner } from './ui'
@@ -74,13 +74,13 @@ function Payload({ session, message }: { session: string; message: WsMessage }) 
   return (
     <>
       <div className="flex items-center gap-2 mb-3">
-        <span className="font-mono text-11 font-medium text-ink">{message.fromClient ? '→ client' : '← server'}</span>
+        <span className="font-mono text-12 font-medium text-ink">{message.fromClient ? '→ client' : '← server'}</span>
         <span className="px-1.5 rounded bg-sel font-mono text-11 text-ink">{message.opcode}</span>
         <span className="font-mono text-11 text-faint">{formatTime(num(message.tsUnixMicros))} · {formatBytes(num(body?.size)) || '0B'}</span>
       </div>
       {message.metadata && Object.keys(message.metadata).length > 0 && (
-        <div className="mb-3"><Card title="Metadata">
-          <div style={nameColumn(Object.keys(message.metadata))}>{Object.entries(message.metadata).map(([k, v]) => <NameValue key={k} name={k} value={v} decode={false} />)}</div>
+        <div className="mb-3"><Card title="Metadata" headerClassName="h-7.5">
+          <div>{Object.entries(message.metadata).map(([k, v]) => <NameValue key={k} name={k} value={v} decode={false} layout="frame" />)}</div>
         </Card></div>
       )}
       {/* The view switch and Save act on this card, so they sit on it rather than on the frame's header. */}
@@ -212,9 +212,9 @@ export function TimelineModal({ session, sessionLabel, flow, picks, onTogglePick
   })
   const metaHelp = `~meta key alone: the key is present${metaKeys.length ? ` · keys here: ${metaKeys.join(', ')}` : ''}`
   return (
-    <Modal flush title="Messages" width={1360} height={860} onClose={onClose} headerExtra={<>
+    <Modal flush title="Messages" width={1360} height={840} onClose={onClose} headerExtra={<>
       <span className="font-mono text-11 text-muted truncate min-w-0 max-w-72">{flow.method} {flow.authority}{flow.path}</span>
-      {live && <Pill tone="green" dot>live</Pill>}
+      {live && <Pill tone="green" dot size="sm">live</Pill>}
       <FilterInput value={text} onChange={setText} onSubmit={() => setFilter(text)} terms={MESSAGE_TERMS} examples={MESSAGE_EXAMPLES} bareMatches="payload" extraHelp={metaHelp}
         placeholder={metaKeys[0] ? `~meta ${metaKeys[0]}=` : '~from client'} trailing={<span className="text-10 text-faint shrink-0">↵ to apply</span>} />
       <Button variant={follow ? 'active' : 'default'} aria-pressed={follow} icon={<ArrowDown size={rem(13)} />} onClick={() => setFollow(!follow)}>Follow</Button>
@@ -256,14 +256,14 @@ export function TimelineModal({ session, sessionLabel, flow, picks, onTogglePick
           </div>
         </div>
         <div className="shrink-0 w-[42%] border-l border-line flex flex-col">
-          <div className="flex-1 min-h-0 overflow-auto p-3">
+          <div className="flex-1 min-h-0 overflow-auto px-4 py-3.5">
             {message ? <Payload key={message.id} session={session} message={message} /> : <p className="py-10 text-center text-muted">Select a frame</p>}
           </div>
           {message && <AnnotationBar record={message} targets={targets} session={session} noun="frames" onChanged={() => void annotated().catch(() => {})} onPatch={patchRows} />}
         </div>
       </div>
       <footer className="flex items-center gap-2 h-9 px-4 shrink-0 border-t border-line font-mono text-11 text-muted rounded-b-xl">
-        {rows.length.toLocaleString('en-US')} frames{live && <span className="text-green-fg">· live</span>}
+        {counted(rows.length, 'frame')}{live && <span className="text-green-fg">· live</span>}
       </footer>
     </Modal>
   )

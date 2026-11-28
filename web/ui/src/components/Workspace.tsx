@@ -1,8 +1,8 @@
 import { ArrowDown, ArrowLeft, ArrowUp, Columns3, Eye, PanelRightClose, RefreshCw, Settings as Gear, Square, Star, X } from 'lucide-react'
-import { rem } from '../lib/scale'
+import { rem, scaleNow } from '../lib/scale'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from '../lib/api'
-import { dropTerm, FLOW_EXAMPLES, halfTyped, FLOW_TERMS, parseFilter, readStatus, readTerm, STATUS_OPTIONS, termLabel, writeStatus, writeTerm } from '../lib/filter'
+import { dropTerm, FLOW_EXAMPLES, formatFilter, halfTyped, FLOW_TERMS, parseFilter, readStatus, readTerm, STATUS_OPTIONS, termLabel, writeStatus, writeTerm } from '../lib/filter'
 import { fitWidth, formatMatched } from '../lib/format'
 import { NOTHING, select, type Selection } from '../lib/selection'
 import { declaredColumns } from '../lib/sessions'
@@ -26,6 +26,26 @@ export interface Pick {
 
 const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE']
 const TYPES: [string, string][] = [['JSON', 'json'], ['HTML', 'html'], ['JavaScript', 'javascript'], ['CSS', 'css'], ['Image', 'image/'], ['Font', 'font'], ['XML', 'xml']]
+
+// The Type menu also shows a type kept out, so `!~t image` reads `≠ Image` (§8.1); a
+// positive term wins when both are there. Values carry a leading `!` for the excluded state.
+const typeKey = (arg: string) => arg.toLowerCase().replace(/\/$/, '')
+function readType(expr: string): string {
+  const terms = parseFilter(expr).filter((t) => t.op === '~t')
+  const t = terms.find((x) => !x.negated) ?? terms.find((x) => x.negated && TYPES.some(([, v]) => typeKey(v) === typeKey(x.arg)))
+  if (!t) return ''
+  const v = TYPES.find(([, v]) => typeKey(v) === typeKey(t.arg))?.[1] ?? t.arg
+  return t.negated ? `!${v}` : v
+}
+function writeType(expr: string, shown: string, v: string): string {
+  // Choosing in the menu replaces what it showed, the excluded term included.
+  const out = shown.startsWith('!') ? formatFilter(parseFilter(expr).filter((t) => !(t.op === '~t' && t.negated && typeKey(t.arg) === typeKey(shown.slice(1))))) : expr
+  return writeTerm(out, '~t', v || null)
+}
+function typeOptions(shown: string): [string, string][] {
+  const out = TYPES.find(([, v]) => `!${v}` === shown)
+  return out ? [[`≠ ${out[0]}`, shown], ...TYPES] : TYPES
+}
 
 function FilterSelect({ label, value, options, onChange }: { label: string; value: string; options: [string, string][]; onChange: (v: string) => void }) {
   return (
@@ -174,7 +194,7 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
     body.userSelect = 'none'
     const move = (ev: MouseEvent) => {
       const r = split.current!.getBoundingClientRect()
-      setDetailsWidth(Math.min(80, Math.max(20, Math.round(((r.right - ev.clientX) / r.width) * 100))))
+      setDetailsWidth(Math.min(80, Math.max(20, Math.round(((r.right - ev.clientX + 5 * scaleNow()) / r.width) * 100))))
     }
     const up = () => {
       body.cursor = ''
@@ -192,7 +212,7 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
   return (
     <div className="flex flex-col h-full min-h-0">
       <div className="flex items-center gap-2.5 h-13 px-3 shrink-0 border-b border-line">
-        <IconButton label="Back to sessions" className="border border-edge" onClick={onBack}><ArrowLeft size={rem(15)} /></IconButton>
+        <IconButton label="Back to sessions" framed onClick={onBack}><ArrowLeft size={rem(15)} /></IconButton>
         {/* Sized by the id, which must stay whole: it is what the CLI and agent tools call the session. */}
         <div className="shrink-0 max-w-65">
           <div className="text-13 font-semibold text-ink truncate">{session.label || id.slice(0, 8)}</div>
@@ -202,14 +222,17 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
             {idCopied && <span className="absolute inset-0 text-left text-green-fg">✓ copied</span>}
           </button>
         </div>
-        {live && <Pill tone="green" dot>Live</Pill>}
-        {live && <Button variant="danger" icon={<Square size={rem(9)} fill="currentColor" />} onClick={() => void stop()} title={stopError}>Stop</Button>}
+        {live && <Pill tone="green" dot size="sm">Live</Pill>}
+        {live && <Button variant="stop" icon={<Square size={rem(9)} fill="currentColor" />} onClick={() => void stop()} title={stopError}>Stop</Button>}
         <FilterInput value={text} onChange={setText} terms={FLOW_TERMS} examples={FLOW_EXAMPLES} placeholder="~d example.test !~t image" />
         <span className="shrink-0 text-12 text-muted" data-tooltip="Capped by the gateway's scan cap when shown as N+"><span className="font-mono font-medium text-ink">{formatMatched(win.matched, win.capped)}</span> matching</span>
         <Button variant={follow ? 'active' : 'default'} aria-pressed={follow} icon={<ArrowDown size={rem(13)} />} onClick={toggleFollow}>Follow</Button>
-        <Button disabled={picks.length !== 2} onClick={onCompare}>Compare <span className="px-1.5 rounded tint tone-grey font-mono text-11">{picks.length}/2</span></Button>
-        {picks.length > 0 && <IconButton label="Clear picks" size={22} onClick={onClearPicks}><X size={rem(12)} /></IconButton>}
-        <IconButton label="Refetch" className="border border-edge" onClick={() => void refill(follow ? 'last' : 'first')}><RefreshCw size={rem(14)} /></IconButton>
+        <span className="inline-flex items-center gap-1.5 shrink-0">
+          <Button disabled={picks.length !== 2} onClick={onCompare}>Compare <span className="px-1.5 rounded tint tone-grey font-mono text-11">{picks.length}/2</span></Button>
+          {picks.length > 0 && <IconButton label="Clear picks" size={22} onClick={onClearPicks}><X size={rem(12)} /></IconButton>}
+        </span>
+        <span aria-hidden className="w-px h-5 bg-line shrink-0" />
+        <IconButton label="Refetch" framed onClick={() => void refill(follow ? 'last' : 'first')}><RefreshCw size={rem(14)} /></IconButton>
         <Button onMouseDown={(e) => e.preventDefault()} onClick={() => onDecoder(getSelection()?.toString().slice(0, 20000))} className="font-mono" icon={<span>{'{ }'}</span>}><span className="font-sans">Decoder</span></Button>
         <Popover label="Settings" icon={<Gear size={rem(14)} />}>
           <Check label="Compact rows" checked={compact} onChange={setCompact} />
@@ -220,9 +243,9 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
           <ResetColumns onReset={() => { setOverrides({}); setWidths({}) }} />
         </Popover>
       </div>
-      <div className="flex items-center gap-2 h-10 px-3 shrink-0 border-b border-line">
+      <div className="flex items-center gap-1.5 h-10 px-3 shrink-0 border-b border-line-faint">
         <FilterSelect label="Method" value={readTerm(text, '~m') ?? ''} options={METHODS.map((m) => [m, m])} onChange={(v) => setText(writeTerm(text, '~m', v || null))} />
-        <FilterSelect label="Type" value={readTerm(text, '~t') ?? ''} options={TYPES} onChange={(v) => setText(writeTerm(text, '~t', v || null))} />
+        <FilterSelect label="Type" value={readType(text)} options={typeOptions(readType(text))} onChange={(v) => setText(writeType(text, readType(text), v))} />
         <FilterSelect label="Mark" value={readTerm(text, '~mark') ?? ''} options={MARKS.map((m) => [m, m])} onChange={(v) => setText(writeTerm(text, '~mark', v || null))} />
         <FilterSelect label="Status" value={statusLabel} options={STATUS_OPTIONS.map((o) => [o.label, o.label])} onChange={(v) => setText(writeStatus(text, v))} />
         <Button variant={readTerm(text, '~fav') !== null ? 'active' : 'default'} icon={<Star size={rem(13)} />} onClick={() => setText(writeTerm(text, '~fav', readTerm(text, '~fav') !== null ? null : ''))}>Favorites</Button>
@@ -231,10 +254,10 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
         </Button>
         <Button variant="ghost" onClick={() => setText('')}>Reset</Button>
         <span className="flex-1" />
-        <span className="text-11 text-faint">Details</span>
-        <span className="inline-flex h-8 rounded-md border border-edge overflow-hidden">
+        <span className="text-11 font-medium text-faint">Details</span>
+        <span className="inline-flex w-32 h-8 rounded-md border border-edge overflow-hidden">
           {[30, 40, 50].map((w) => (
-            <button key={w} type="button" onClick={() => { setDetailsWidth(w); setCollapsed(false) }} className={cx('px-3 font-mono text-11', detailsWidth === w && !collapsed ? 'bg-sel text-ink' : 'text-muted')}>{w}%</button>
+            <button key={w} type="button" onClick={() => { setDetailsWidth(w); setCollapsed(false) }} className={cx('flex-1 min-w-0 font-mono text-11', detailsWidth === w && !collapsed ? 'bg-sel text-ink' : 'text-muted')}>{w}%</button>
           ))}
         </span>
         <IconButton label={collapsed ? 'Show details' : 'Collapse details'} className="border border-edge" onClick={() => setCollapsed(!collapsed)}><PanelRightClose size={rem(14)} /></IconButton>
@@ -257,8 +280,10 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
         <FlowTable rows={rows} columns={columns} selected={selected} multi={selection.set} picks={pickedHere} flashed={win.flashed} compact={compact} hasOlder={win.hasOlder} hasNewer={win.hasNewer}
           loading={win.loading} filtered={!!filter} follow={follow} active={active} scrollTo={win.scrollTo} onSelect={onSelect} onPick={togglePick} onOpenMessages={openMessages} onExtend={extend} onClearFilter={() => setText('')} onColumnWidth={setWidth} />
         {showDetails && <>
-          <div role="separator" aria-orientation="vertical" onMouseDown={startDrag} className="w-1.25 shrink-0 cursor-col-resize bg-head hover:bg-accent" />
-          <div className="shrink-0 min-w-0" style={{ width: `${detailsWidth}%` }}>
+          <div role="separator" aria-orientation="vertical" onMouseDown={startDrag} className="flex items-center justify-center w-1.25 shrink-0 cursor-col-resize bg-head hover:bg-accent">
+            <span aria-hidden className="w-px h-9 bg-edge-strong pointer-events-none" />
+          </div>
+          <div className="shrink-0 min-w-0" style={{ width: `calc(${detailsWidth}% - ${rem(5)})` }}>
             {flow ? <DetailsPanel key={flow.id} session={id} summary={flow} targets={targets} onClose={() => setSelected(null)} onPatch={patchRows} onDecode={onDecoder} onOpenMessages={openMessages} />
               : <div className="flex items-center justify-center h-full bg-panel text-muted">Select a flow</div>}
           </div>
@@ -272,6 +297,7 @@ export function Workspace({ session, active, picks, onBack, onTogglePick, onComp
         <span className="flex-1" />
         <button type="button" onClick={jumpStart} className="inline-flex items-center gap-1 hover:text-ink"><ArrowUp size={rem(11)} />First</button>
         <button type="button" onClick={jumpEnd} className="inline-flex items-center gap-1 hover:text-ink"><ArrowDown size={rem(11)} />Last</button>
+        <span aria-hidden className="w-px h-3.5 bg-line shrink-0" />
         <span className="text-faint">buffer {MAX_ROWS}</span>
       </div>
     </div>

@@ -91,15 +91,15 @@ export function App() {
     <div className="flex flex-col h-full">
       <nav role="tablist" className="flex items-center h-9.5 shrink-0 pl-2 pr-3 bg-chrome border-b border-line">
         {/* Only the tabs clip, so the menus on the right can open below the strip. */}
-        <div className="flex items-center h-full min-w-0 overflow-hidden">
+        <div className="flex items-end h-full min-w-0 overflow-hidden">
           <button type="button" role="tab" aria-selected={active === null} onClick={() => setActive(null)}
-            className={cx('flex items-center gap-2 h-full px-3 text-12', active === null ? 'bg-app text-ink font-semibold' : 'text-muted hover:text-ink')}><List size={rem(13)} />Sessions</button>
+            className={cx('flex items-center gap-2 h-8 px-3 text-12', active === null ? 'bg-app text-ink font-semibold rounded-t-lg' : 'text-muted hover:text-ink')}><List size={rem(13)} />Sessions</button>
           {tabs.map((tab) => {
             const t = current(tab)
             const count = picks.filter((p) => p.session === t.id).length
             return (
-              <div key={t.id} className={cx('flex items-center gap-2 h-full pl-3 pr-1.5 min-w-0 max-w-56 text-12', active === t.id ? 'bg-app text-ink font-semibold' : 'text-muted')}>
-                <span aria-hidden className={cx('w-1.5 h-1.5 rounded-full shrink-0', isLive(t) && 'pulse')} style={{ background: isLive(t) ? 'var(--green)' : 'var(--dim)' }} />
+              <div key={t.id} className={cx('flex items-center gap-2 h-8 pl-3 pr-1.5 min-w-0 max-w-56 text-12', active === t.id ? 'bg-app text-ink font-semibold rounded-t-lg' : 'text-muted')}>
+                <span aria-hidden className={cx('w-1.75 h-1.75 rounded-full shrink-0', isLive(t) && 'pulse')} style={{ background: isLive(t) ? 'var(--green)' : 'var(--dim)' }} />
                 <button type="button" role="tab" aria-selected={active === t.id} onClick={() => setActive(t.id)} className="truncate min-w-0 hover:text-ink">{t.label || t.id.slice(0, 8)}</button>
                 {count > 0 && <span title={`${count} compare pick${count > 1 ? 's' : ''}`} className="px-1.5 rounded tint tone-blue font-mono text-10">{count}</span>}
                 <IconButton label="Close tab" size={20} onClick={() => close(t.id)}><X size={rem(11)} /></IconButton>

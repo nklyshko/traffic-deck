@@ -1,9 +1,9 @@
 import { Check, ChevronDown, Search, X } from 'lucide-react'
 import { rem, scaleNow } from '../lib/scale'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { matchesTerms, matchRuns, searchTerms } from '../lib/search'
-import { cx, IconButton, inputClass } from './ui'
+import { cx, IconButton, inputClass, Keycap } from './ui'
 
 export const CHOICE_SEARCH_FROM = 8
 const VISIBLE_ROWS = 8
@@ -22,11 +22,11 @@ export function SearchBox({ query, onQuery, shown, total, label, placeholder = '
 }) {
   return (
     // On its own, Esc clears a query before the dialog gets it; in a choice list the list owns it.
-    <div data-owns-escape={(!onKeyDown && query) || undefined} className={cx('flex items-center gap-2 pl-2 pr-1 rounded-md bg-well border border-edge-input focus-within:border-accent', tall ? 'h-8' : 'h-7')}>
+    <div data-owns-escape={(!onKeyDown && query) || undefined} className={cx('flex items-center gap-1.75 pl-2 pr-2 rounded-md bg-well border border-edge-input', tall ? 'h-8' : 'h-7')}>
       <Search size={rem(13)} className="text-faint shrink-0" />
       <input ref={inputRef} type="search" aria-label={label} spellCheck={false} value={query} placeholder={placeholder}
         onChange={(e) => onQuery(e.target.value)} onKeyDown={onKeyDown ?? ((e) => { if (e.key === 'Escape' && query) onQuery('') })}
-        className="flex-1 min-w-0 h-full bg-transparent text-12 text-ink placeholder:text-dim outline-none! border-0! shadow-none! [&::-webkit-search-cancel-button]:hidden" />
+        className="flex-1 min-w-0 h-full bg-transparent text-12 text-ink placeholder:text-dim caret-accent outline-none! border-0! shadow-none! [&::-webkit-search-cancel-button]:hidden" />
       {query && <>
         <span className="shrink-0 text-11 text-faint">{shown} of {total}</span>
         <IconButton label="Clear search" size={20} onClick={() => { onQuery(''); inputRef?.current?.focus() }}><X size={rem(13)} /></IconButton>
@@ -34,8 +34,6 @@ export function SearchBox({ query, onQuery, shown, total, label, placeholder = '
     </div>
   )
 }
-
-const Key = ({ children }: { children: ReactNode }) => <kbd className="px-1 rounded border border-edge bg-well font-mono text-10 text-muted">{children}</kbd>
 
 // A select that opens a list, searchable once it is long (SPEC §5.3). The list is portalled,
 // as the dialog's body scrolls and would clip it.
@@ -50,8 +48,8 @@ export function ChoiceSelect({ choices, value, onChange, optional, noun }: {
     <>
       <button ref={trigger} type="button" aria-haspopup="listbox" aria-expanded={open} data-owns-escape={open || undefined}
         onClick={() => setOpen(!open)} onKeyDown={(e) => { if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); setOpen(true) } }}
-        className={cx(inputClass, 'flex items-center gap-2 text-left', open && 'border-accent')}>
-        <span className={cx('flex-1 truncate', !value && 'text-dim')}>{value ? (current?.label || value) : '—'}</span>
+        className={cx(inputClass, 'flex items-center gap-2 text-left', open && 'td-input-open')}>
+        <span className={cx('flex-1 truncate', !value && 'text-faint')}>{value ? (current?.label || value) : '—'}</span>
         {/* Stays down while open: a flipped chevron draws the eye for nothing. */}
         <ChevronDown size={rem(14)} className="text-muted shrink-0" />
       </button>
@@ -132,7 +130,7 @@ function ChoiceList({ anchor, choices, value, optional, noun, onPick, onClose }:
   })
 
   return createPortal(
-    <div ref={panel} data-owns-escape className="fixed z-50 flex flex-col rounded-lg border border-edge-strong bg-toast overflow-hidden shadow-[0_12px_32px_var(--shadow)]" style={place}>
+    <div ref={panel} data-owns-escape className="fixed z-50 flex flex-col rounded-lg border border-edge-strong bg-toast overflow-hidden shadow-[0_8px_24px_var(--shadow)]" style={place}>
       {searchable && (
         <div className="p-1.5 border-b border-edge">
           <SearchBox inputRef={search} query={query} label={`Search ${noun}`} shown={rows.length} total={choices.length}
@@ -143,7 +141,7 @@ function ChoiceList({ anchor, choices, value, optional, noun, onPick, onClose }:
         <div ref={list} role="listbox" onScroll={measure} className="p-1 space-y-px overflow-y-auto" style={{ maxHeight: `calc(${rem(VISIBLE_ROWS * ROW + 8)} + ${VISIBLE_ROWS}px)` }}>
           {rows.map((c, i) => (
             <div key={c.value} data-row={i} role="option" aria-selected={c.value === value} onMouseMove={() => setActive(i)} onClick={() => onPick(c.value)}
-              className={cx('flex items-center gap-1.5 h-7 pl-1.5 pr-2 rounded text-12 text-ink cursor-default', i === active && 'tint tone-blue [--a:14%]')}>
+              className={cx('flex items-center gap-1.5 h-7 pl-1.5 pr-2 rounded text-12 text-ink cursor-default', i === active && 'tint tone-blue [--a:12%]')}>
               <span className="w-3.5 shrink-0 flex justify-center text-accent">{c.value === value && <Check size={rem(12)} strokeWidth={3} />}</span>
               <Highlight text={c.label} terms={terms} className={cx('truncate text-ink', !c.value && 'text-dim', c.value === value && 'font-medium')} />
               <span className="flex-1" />
@@ -152,14 +150,14 @@ function ChoiceList({ anchor, choices, value, optional, noun, onPick, onClose }:
           ))}
         </div>
       ) : (
-        <div className="px-3.5 py-3 space-y-1">
+        <div className="px-3 py-3.5 space-y-1">
           <p className="text-12 text-muted">No {noun} match “{query.trim()}”.</p>
           <p className="text-11 text-faint">Search reads labels and values.</p>
         </div>
       )}
-      {below > 0 && <p className="pl-7.5 pr-2 h-6 flex items-center text-11 text-faint">{below} more — scroll{searchable ? ' or type to narrow' : ''}</p>}
-      <div className="flex items-center gap-1.5 px-2.5 py-1.5 border-t border-edge bg-head text-11 text-faint">
-        <Key>↑↓</Key>move <Key>↵</Key>choose <Key>Esc</Key>close
+      {below > 0 && <p className="pl-6.5 pr-2 h-6 flex items-center text-11 text-faint">{below} more — scroll{searchable ? ' or type to narrow' : ''}</p>}
+      <div className="flex items-center gap-1.25 px-2.5 py-1.75 border-t border-edge bg-head text-11 text-faint">
+        <Keycap>↑↓</Keycap>move <Keycap>↵</Keycap>choose <Keycap>Esc</Keycap>close
       </div>
     </div>,
     document.body,

@@ -3,7 +3,7 @@ import { rem, useScale } from '../lib/scale'
 import { memo, useEffect, useLayoutEffect, useRef } from 'react'
 import { useCatalog, userTags } from '../lib/catalog'
 import { packFlags } from '../lib/flags'
-import { durationTone, formatCount, formatMatched, formatTime, hiddenReason, num, shortProto } from '../lib/format'
+import { durationTone, formatCount, formatMatched, formatTime, hiddenReason, num, isCustomProtocol, shortProto } from '../lib/format'
 import type { Annotations, Flow, Tag, Group } from '../lib/types'
 import { idnDecoded } from '../lib/idn'
 import { EDGE_ROWS } from '../lib/window'
@@ -91,7 +91,7 @@ interface RowProps {
   onSelect: (id: string, mods: SelectMods) => void; onPick: (f: Flow) => void; onOpenMessages: (f: Flow) => void
 }
 
-function Cell({ c, f, onOpenMessages }: { c: Column; f: Flow; onOpenMessages: (f: Flow) => void }) {
+function Cell({ c, f, selected, onOpenMessages }: { c: Column; f: Flow; selected: boolean; onOpenMessages: (f: Flow) => void }) {
   if (c.meta !== undefined) return <span title={f.metadata?.[c.meta]} className="block truncate text-body">{f.metadata?.[c.meta]}</span>
   switch (c.id) {
     case 'flags': return <Flags flow={f} onOpenMessages={onOpenMessages} />
@@ -99,10 +99,10 @@ function Cell({ c, f, onOpenMessages }: { c: Column; f: Flow; onOpenMessages: (f
     case 'method': return <MethodBadge method={f.method} />
     case 'status': return <StatusBadge status={f.status} error={f.error} />
     case 'duration': return <DurationBadge micros={f.durationMicros} />
-    case 'protocol': return <span title={f.protocol} className={cx('block truncate', f.protocol?.startsWith('HTTP') ? 'text-muted' : 'text-purple-fg')}>{shortProto(f.protocol)}</span>
+    case 'protocol': return <span title={f.protocol} className={cx('block truncate', isCustomProtocol(f.protocol) ? 'text-purple-fg' : 'text-muted')}>{shortProto(f.protocol)}</span>
     // Scanned, not read: the one place a host shows decoded, its wire form in the tooltip (§7.5).
     case 'authority': return <span title={f.authority} className="block truncate text-body">{(f.authority && idnDecoded(f.authority)) || f.authority}</span>
-    case 'path': return <span title={`${f.path ?? ''}${f.query ? `?${f.query}` : ''}`} className="block truncate text-ink">{f.path}{f.query && <span className="text-faint">?{f.query}</span>}</span>
+    case 'path': return <span title={`${f.path ?? ''}${f.query ? `?${f.query}` : ''}`} className={cx('block truncate', selected ? 'text-seltext' : 'text-ink')}>{f.path}{f.query && <span className="text-faint">?{f.query}</span>}</span>
     case 'conn': return <span title={f.connectionId} className="block truncate text-muted">{f.connectionId}</span>
     case 'stream': return <span className="block text-right text-muted">{f.streamId}</span>
   }
@@ -122,7 +122,7 @@ const Row = memo(function Row({ flow: f, columns, selected, picked, flash, onSel
         selected ? 'bg-sel' : mark ? `mark-${mark} tint [--a:10%]` : 'hover:bg-rowhover')}>
       {mark && <span aria-hidden className={`mark-${mark} absolute left-0 inset-y-0 w-1`} style={{ background: 'var(--t)' }} />}
       <span className={cx('flex', dim)}><PickBox side={picked} onPick={() => onPick(f)} /></span>
-      {columns.map((c) => <div key={c.id} style={columnStyle(c.width)} className={cx('pr-2 overflow-hidden', dim)}><Cell c={c} f={f} onOpenMessages={onOpenMessages} /></div>)}
+      {columns.map((c) => <div key={c.id} style={columnStyle(c.width)} className={cx('pr-2 overflow-hidden', dim)}><Cell c={c} f={f} selected={selected} onOpenMessages={onOpenMessages} /></div>)}
       <Rail flow={f} />
     </div>
   )

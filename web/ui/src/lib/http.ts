@@ -1,7 +1,7 @@
 import type { Cookie, Flow, Header } from './types'
 
-// HTTP/2 and HTTP/3 clients split Cookie into one field per cookie. Rejoined at the first
-// crumb's position; only the raw export shows the wire.
+// curl replays split Cookie fields as one value at the first field's position. Captured-data
+// views must keep the original fields: a field can contain one or several cookie pairs.
 export function rejoinCookies(headers: Header[]): Header[] {
   const crumbs = headers.filter((h) => h.name?.toLowerCase() === 'cookie')
   if (crumbs.length < 2) return headers

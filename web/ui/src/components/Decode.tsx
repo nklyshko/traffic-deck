@@ -79,12 +79,34 @@ function OutputView({ o }: { o: Output }) {
   return <Block title={o.isJson ? 'JSON' : 'Text'} text={o.text ?? ''} json={o.isJson} />
 }
 
-export function Decoded({ value, name = '' }: { value: string; name?: string }) {
+function CompactOutput({ o }: { o: Output }) {
+  const text = o.tls ? JSON.stringify(o.tls.view, null, 2)
+    : o.jwt ? [`header   ${JSON.stringify(o.jwt.header)}`, `payload  ${JSON.stringify(o.jwt.payload)}`].join('\n')
+      : o.time ?? o.hex ?? o.text ?? ''
+  return <>
+    {o.tls && <>
+      <p className="text-11 text-faint">{helloSummary(o.tls.hello)}</p>
+      {o.tls.hello.warnings.map((w) => <p key={w} className="text-11 text-amber-fg">{w}</p>)}
+      <ClientHelloCopy message={o.tls.hello.message} />
+    </>}
+    <pre className="font-mono text-11 whitespace-pre-wrap break-all text-body">{text.slice(0, CLIP)}</pre>
+    {o.jwt && <>
+      {o.jwt.claims.map((c) => <div key={c.name} className="flex gap-1.5 font-mono text-11">
+        <span className="text-muted">{c.name}</span>
+        <span className={c.expired ? 'text-red-fg' : 'text-body'}>{c.when}{c.expired ? ' — expired' : ''}</span>
+      </div>)}
+      <p className="text-11 font-medium text-amber-fg">Signature is not verified.</p>
+    </>}
+    <CopyButton text={text} label="Copy" />
+  </>
+}
+
+export function Decoded({ value, name = '', compact = false }: { value: string; name?: string; compact?: boolean }) {
   const [override, setOverride] = useState<Kind | null>(null)
   const kind = pickKind(value, name, override)
   const result = useMemo(() => (kind ? decodeAs(value, kind, Date.now(), chainsAfter(override)) : null), [value, kind, override])
   return (
-    <div className="space-y-2.5">
+    <div className={compact ? 'space-y-1' : 'space-y-2.5'}>
       {result && result.steps.length > 1 && (
         <div className="flex items-center gap-1.5 text-11 text-faint">chain {result.steps.map((s, i) => <span key={i} className="flex items-center gap-1.5">{i > 0 && '→'}<Badge size="sm">{s}</Badge></span>)}</div>
       )}
@@ -97,7 +119,7 @@ export function Decoded({ value, name = '' }: { value: string; name?: string }) 
           )
         })}
       </div>
-      {result ? <OutputView o={result.output} /> : <p className="text-11 text-faint">Nothing here decodes.</p>}
+      {result ? compact ? <CompactOutput o={result.output} /> : <OutputView o={result.output} /> : <p className="text-11 text-faint">Nothing here decodes.</p>}
     </div>
   )
 }
@@ -125,7 +147,7 @@ export function DecoderModal({ initial, onClose }: { initial: string; onClose: (
       {/* A permanent label, not a placeholder that typing removes. */}
       <Field label="Value" help="A JWT, base64, URL-encoded, hex or timestamp value, a punycode host, or a TLS ClientHello as hex, a hex dump or base64.">
         <textarea autoFocus spellCheck={false} value={text} onChange={(e) => setText(e.target.value)}
-          className="w-full h-24 p-2.5 rounded-lg bg-well border border-edge-input font-mono text-12 text-ink resize-y" />
+          className="w-full h-24 p-2.5 rounded-lg bg-app border border-edge-input font-mono text-12 text-ink resize-y" />
       </Field>
       {value.trim() && <Decoded key={value} value={value} />}
     </Modal>

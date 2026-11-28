@@ -2,36 +2,36 @@ import { Search } from 'lucide-react'
 import { rem } from '../lib/scale'
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { opAtCaret, wordAtCaret, type HelpTerm } from '../lib/filter'
-import { cx } from './ui'
+import { cx, Keycap } from './ui'
 
 function Highlight({ text }: { text: string }) {
   // Split keeping the spaces, so the mirror's width matches the input's character for character.
   return <>{text.split(/(\s+)/).map((tok, i) => {
     const m = /^(!?)(~\w+)$/.exec(tok)
     if (!m) return <span key={i} className="text-ink">{tok}</span>
-    return <span key={i}><span className="text-red-fg">{m[1]}</span><span className="text-purple-fg">{m[2]}</span></span>
+    return <span key={i} className={cx('font-medium', m[1] ? 'text-red-fg' : 'text-purple')}>{tok}</span>
   })}</>
 }
 
 function TermRow({ term, active, onPick }: { term: HelpTerm; active?: boolean; onPick: () => void }) {
   return (
     <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={onPick}
-      className={cx('flex items-center w-full h-5 px-2 rounded text-left text-11', active ? 'bg-sel' : 'hover:bg-hover')}>
-      <span className="w-23 font-mono shrink-0"><span className="text-purple-fg">{term.op}</span>{term.arg && <span className="text-dim"> {term.arg}</span>}</span>
-      <span className="text-muted truncate">{term.meaning}</span>
-      {active && <kbd className="ml-auto px-1 rounded bg-well text-faint font-mono text-10">⇥</kbd>}
+      className={cx('group flex items-center gap-2 w-full h-6 px-2 rounded text-left text-11', active ? 'tint tone-blue [--a:12%]' : 'hover:bg-rowhover')}>
+      <span className="flex items-center gap-1.5 w-26 font-mono shrink-0"><span className="text-purple font-medium">{term.op}</span>{term.arg && <span className="text-dim">{term.arg}</span>}</span>
+      <span className={cx('truncate group-hover:text-body', active ? 'text-body' : 'text-muted')}>{term.meaning}</span>
+      {active && <span className="ml-auto"><Keycap>⇥</Keycap></span>}
     </button>
   )
 }
 
-const Key = ({ children }: { children: ReactNode }) => <kbd className="px-1 mx-0.5 rounded border border-edge bg-well font-mono text-10 text-muted">{children}</kbd>
-
 function Legend({ bareMatches }: { bareMatches: string }) {
   return (
-    <div className="px-3 py-2 border-t border-line text-11 text-faint">
-      <div>space = AND · ! negates</div>
-      <div>arguments are unanchored RE2 regexes · a bare word matches the {bareMatches}</div>
-      <div className="flex items-center mt-1.5"><Key>↑↓</Key>move<span className="w-2" /><Key>⇥</Key>insert<span className="w-2" /><Key>Esc</Key>close<span className="flex-1" /><Key>Ctrl Space</Key>reopen</div>
+    <div className="px-3 py-2.5 border-t border-edge bg-head rounded-b-lg text-11 text-faint">
+      <div className="space-y-0.5">
+        <div>space = AND · ! negates</div>
+        <div>arguments are unanchored RE2 regexes · a bare word matches the {bareMatches}</div>
+      </div>
+      <div className="flex items-center gap-1.25 mt-2"><Keycap>↑↓</Keycap>move<Keycap>⇥</Keycap>insert<Keycap>Esc</Keycap>close<span className="flex-1" /><Keycap>Ctrl Space</Keycap>reopen</div>
     </div>
   )
 }
@@ -119,14 +119,14 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
 
   return (
     <div className="relative flex-1 min-w-45">
-      <div className="flex items-center gap-2 h-8 px-2.5 rounded-md bg-well border border-edge-input focus-within:border-accent focus-within:shadow-[0_0_0_1px_var(--accent)]">
+      <div className="flex items-center gap-1.75 h-8 px-2.5 rounded-md bg-well border border-edge-input focus-within:border-accent focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--blue)_20%,transparent)]">
         <Search size={rem(13)} className="text-faint shrink-0" />
         <div className="relative flex-1 min-w-0 h-full font-mono text-12">
           <div ref={mirror} aria-hidden className="absolute inset-0 flex items-center overflow-hidden whitespace-pre pointer-events-none">
             {value ? <span><Highlight text={value} /></span> : <span className="text-dim">{placeholder}</span>}
           </div>
           <input ref={input} value={value} aria-label="Filter expression" spellCheck={false} autoComplete="off" data-owns-escape={mode ? '' : undefined}
-            className="absolute inset-0 w-full bg-transparent text-transparent caret-[var(--text)] outline-none! border-0! shadow-none! font-mono text-12"
+            className="absolute inset-0 w-full bg-transparent text-transparent caret-accent outline-none! border-0! shadow-none! font-mono text-12"
             onChange={(e) => change(e.target.value, e.target.selectionStart ?? 0)}
             onFocus={() => { setActive(-1); setOpen(!value.trim()) }} onBlur={() => setOpen(false)}
             onSelect={(e) => {
@@ -144,22 +144,22 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
         {trailing}
       </div>
       {mode === 'all' && (
-        <div className="absolute z-30 top-[calc(100%+6px)] left-0 w-160 max-w-[85vw] rounded-lg border border-edge bg-toast" style={{ boxShadow: '0 8px 24px var(--shadow)' }}>
-          <div className="px-3 py-2.5 border-b border-line">
-            <div className="mb-1.5 text-10 uppercase tracking-wide text-faint">Examples</div>
+        <div className="absolute z-30 top-[calc(100%+6px)] left-0 w-160 max-w-[85vw] rounded-lg border border-edge-strong bg-toast" style={{ boxShadow: '0 8px 24px var(--shadow)' }}>
+          <div className="p-3 border-b border-edge">
+            <div className="mb-2 text-10 font-semibold uppercase text-faint">Examples</div>
             <div className="flex flex-wrap gap-1.5">
               {examples.map(([label, expr]) => (
                 <button key={label} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { onChange(expr); setOpen(false) }}
-                  className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-well border border-edge text-11 text-body hover:border-edge-strong">
-                  {label} <span className="font-mono text-purple-fg">{expr}</span>
+                  className="inline-flex items-center gap-1.5 h-5.5 px-2.25 rounded-full bg-app border border-edge text-11 text-body hover:border-edge-strong">
+                  <span className="font-medium">{label}</span><span className="font-mono text-10"><Highlight text={expr} /></span>
                 </button>
               ))}
             </div>
           </div>
-          <div className="columns-2 gap-3 px-1.5 py-2">
+          <div className="columns-2 gap-3 px-1 py-1.5">
             {groups.map((g) => (
-              <div key={g} className="break-inside-avoid mb-2">
-                <div className="px-2 mb-0.5 text-10 uppercase tracking-wide text-faint">{g}</div>
+              <div key={g} className="break-inside-avoid">
+                <div className="flex items-center h-6 px-2 text-10 font-semibold uppercase text-faint">{g}</div>
                 {terms.filter((t) => t.group === g).map((t) => <TermRow key={t.op} term={t} active={flat[current] === t} onPick={() => insert(t)} />)}
               </div>
             ))}
@@ -170,7 +170,7 @@ export function FilterInput({ value, onChange, onSubmit, terms, examples, placeh
       )}
       {mode === 'narrow' && typing && (
         // Mono at the input's size, so `ch` here is one character of the expression above.
-        <div className="absolute z-30 top-[calc(100%+6px)] w-110 max-w-[85vw] rounded-lg border border-edge bg-toast font-mono text-12"
+        <div className="absolute z-30 top-[calc(100%+6px)] w-110 max-w-[85vw] rounded-lg border border-edge-strong bg-toast font-mono text-12"
           style={{ left: `max(0px, min(calc(2rem + ${typing.start}ch - ${scroll}px), calc(100% - 27.5rem)))`, boxShadow: '0 8px 24px var(--shadow)' }}>
           <div className="p-1.5 font-sans">{matches.map((t, i) => <TermRow key={t.op} term={t} active={i === current} onPick={() => insert(t)} />)}</div>
           <div className="font-sans"><Legend bareMatches={bareMatches} /></div>

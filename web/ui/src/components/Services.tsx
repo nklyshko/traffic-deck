@@ -13,15 +13,15 @@ function ServiceCard({ service: s, busy, onToggle }: { service: ServiceInfo; bus
   // Only http(s): the gateway's string becomes an href in this page.
   const link = s.url && /^https?:\/\//i.test(s.url)
   return (
-    <div className="p-3 space-y-2 rounded-lg border border-edge-card bg-raised">
+    <div className="px-3.5 py-3 space-y-2 rounded-lg border border-edge-card bg-raised">
       <div className="flex items-center gap-2.5">
         <span aria-hidden className="w-2 h-2 rounded-full shrink-0" style={{ background: s.running ? 'var(--green)' : 'var(--dim)' }} />
         <span className="text-13 font-semibold text-ink truncate">{s.label || s.name}</span>
-        <Pill tone={s.running ? 'green' : 'grey'}>{s.running ? 'running' : 'stopped'}</Pill>
+        <Pill size="sm" tone={s.running ? 'green' : 'grey'}>{s.running ? 'running' : 'stopped'}</Pill>
         <span className="flex-1" />
         {s.url && (link ? <a href={s.url} target="_blank" rel="noreferrer" className="min-w-0 truncate font-mono text-11 text-blue-fg hover:underline">{s.url}</a> : <span className="min-w-0 truncate font-mono text-11 text-blue-fg">{s.url}</span>)}
         {s.running
-          ? <Button size="sm" variant="danger" disabled={busy} icon={<Square size={rem(9)} fill="currentColor" />} onClick={onToggle}>Stop</Button>
+          ? <Button size="sm" variant="stop" disabled={busy} icon={<Square size={rem(9)} fill="currentColor" />} onClick={onToggle}>Stop</Button>
           : <Button size="sm" disabled={busy} icon={<Play size={rem(10)} className="text-green-fg" fill="currentColor" />} onClick={onToggle}>Start</Button>}
       </div>
       {/* In full, and loudest while stopped: this is what Start is about to do. */}
@@ -109,7 +109,7 @@ export function ServicesModal({ onClose }: { onClose: () => void }) {
   }
   if (tail) return <LogTail log={tail} onBack={() => setTail(null)} onClose={onClose} />
   return (
-    <Modal title="Services & logs" width={640} onClose={onClose}>
+    <Modal title="Services & logs" width={640} onClose={onClose} bodyClassName="space-y-5.5">
       {error && <Banner onDismiss={() => setError('')}>{error}</Banner>}
       <div className="space-y-2.5">
         <SectionLabel>Services</SectionLabel>

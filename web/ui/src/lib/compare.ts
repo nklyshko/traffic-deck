@@ -1,4 +1,4 @@
-import { cookiePairs, HEX_CAP, hexDump, looksTextual, rejoinCookies, TEXT_CAP } from './http'
+import { cookiePairs, HEX_CAP, hexDump, looksTextual, TEXT_CAP } from './http'
 import { readable } from './decoder'
 import { num } from './format'
 import type { Flow, Header, WsMessage } from './types'
@@ -168,7 +168,7 @@ const fixed = (names: string[], a: (string | undefined)[], b: (string | undefine
   names.map((name, i) => ({ name, a: a[i] || MISSING, b: b[i] || MISSING, same: (a[i] || MISSING) === (b[i] || MISSING) }))
 
 export function compareFlows(a: Flow, b: Flow): Section[] {
-  const ah = rejoinCookies(a.requestHeaders ?? []), bh = rejoinCookies(b.requestHeaders ?? [])
+  const ah = a.requestHeaders ?? [], bh = b.requestHeaders ?? []
   const ac = cookiePairs(a.requestHeaders ?? []), bc = cookiePairs(b.requestHeaders ?? [])
   const noCookie = (hs: Header[]) => regular(hs).filter((h) => h.name?.toLowerCase() !== 'cookie')
   const tls = (f: Flow) => [f.tlsClientName, f.ja3, f.ja4]
@@ -192,7 +192,7 @@ export function goSlice(items: string[]): string {
   return `[]string{\n${items.map((s) => `\t"${esc(s)}",\n`).join('')}}`
 }
 
-export const headerOrder = (f: Flow) => regular(rejoinCookies(f.requestHeaders ?? [])).map((h) => h.name ?? '')
+export const headerOrder = (f: Flow) => regular(f.requestHeaders ?? []).map((h) => h.name ?? '')
 export const pseudoOrder = (f: Flow) => pseudo(f.requestHeaders ?? [])
 export const cookieOrder = (f: Flow) => cookiePairs(f.requestHeaders ?? []).map((c) => c.name)
 

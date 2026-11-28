@@ -82,10 +82,10 @@ const Verdict = ({ match, body }: { match?: boolean; body?: BodyVerdict }) => {
 
 function SectionCard({ s, n }: { s: Section; n: number | string }) {
   const [open, setOpen] = useState(false)
-  const title = <h3 className="text-12 font-medium text-ink">{n} {s.title}</h3>
+  const title = <h3 className="text-12 font-semibold text-body">{n} {s.title}</h3>
   // A match folds to one line, its value once, so the scroll goes to what differs.
   if (s.match && !s.context) return (
-    <section className="flex items-center gap-2 min-h-10 px-3 py-2 rounded-lg border border-edge-card bg-panel">
+    <section className="flex items-center gap-2 min-h-10 px-3 py-2 rounded-lg border border-edge-card bg-raised">
       <span className="w-42 shrink-0">{title}</span>
       <div className="flex-1 min-w-0 flex px-2 font-mono text-11 text-body"><Value text={s.fold} open={open} onToggle={() => setOpen(!open)} /></div>
       <span className="w-5 shrink-0" />
@@ -93,8 +93,8 @@ function SectionCard({ s, n }: { s: Section; n: number | string }) {
     </section>
   )
   return (
-    <section className="rounded-lg border border-edge-card bg-panel p-3 space-y-0.75">
-      <header className="flex items-center gap-2">
+    <section className="rounded-lg border border-edge-card bg-raised px-3 pt-2.5 pb-3 space-y-0.75">
+      <header className="flex items-center gap-2 h-6">
         {title}
         <span className="flex-1" />
         {!s.context && <Verdict match={s.match} />}
@@ -106,11 +106,11 @@ function SectionCard({ s, n }: { s: Section; n: number | string }) {
 
 function Banners({ picks, lines }: { picks: Pick[]; lines?: string[] }) {
   return (
-    <div className="flex gap-2 px-4 py-2 shrink-0">
+    <div className="flex gap-2 px-5 pb-2 shrink-0">
       {picks.map((p, i) => (
-        <div key={p.id} className={cx('flex-1 min-w-0 flex items-center gap-3 p-2.5 rounded-lg border tint [--a:8%]', i === 0 ? 'tone-cyan' : 'tone-pink')} style={{ borderColor: 'color-mix(in srgb, var(--t) 30%, transparent)' }}>
-          <span className="flex items-center justify-center w-7 h-7 rounded-md font-semibold text-onsolid" style={{ background: 'var(--t)' }}>{i === 0 ? 'A' : 'B'}</span>
-          <span className="min-w-0"><span className="block text-12 font-medium text-ink truncate">{p.sessionLabel}</span><span className="block font-mono text-11 text-muted truncate">{lines?.[i] ?? p.label}</span></span>
+        <div key={p.id} className={cx('flex-1 min-w-0 flex items-center gap-3 h-14 px-3 rounded-lg border tint [--a:8%]', i === 0 ? 'tone-cyan' : 'tone-pink')} style={{ borderColor: 'color-mix(in srgb, var(--t) 30%, transparent)' }}>
+          <span className="flex items-center justify-center w-7 h-7 shrink-0 rounded-md text-14 font-bold text-onsolid" style={{ background: 'var(--t)' }}>{i === 0 ? 'A' : 'B'}</span>
+          <span className="min-w-0 flex flex-col gap-0.75"><span className="block text-12 font-semibold text-ink truncate">{p.sessionLabel}</span><span className="block font-mono text-11 text-muted truncate">{lines?.[i] ?? p.label}</span></span>
         </div>
       ))}
     </div>
@@ -134,10 +134,9 @@ function FlowCompare({ picks, onClose, onClear }: Props) {
   const sections = useMemo(() => (flows ? compareFlows(flows[0], flows[1]) : []), [flows])
   const chosen = flows?.[side]
   return (
-    <Modal flush title="A/B compare" width={1200} height={880} onClose={onClose} headerExtra={<>
-      <span className="text-11 text-faint">order-sensitive · nothing sorted or normalised</span>
-    </>}>
-      <div className="flex items-center gap-2 px-4 py-2 shrink-0 border-b border-line text-11 text-muted">
+    <Modal flush title="A/B compare" width={1200} height={840} onClose={onClose} headerClassName="h-14! px-5! border-b-0! gap-2!"
+      headerExtra={<span className="min-w-0 truncate text-11 text-faint">order-sensitive · nothing sorted or normalised</span>}
+      headerControls={<div className="flex items-center gap-2 min-w-0 overflow-x-auto whitespace-nowrap text-11 text-muted [&>*]:shrink-0">
         <span>Copy as Go slice</span>
         <span className="inline-flex rounded bg-well border border-line p-px">
           {(['A', 'B'] as const).map((l, i) => <button key={l} type="button" onClick={() => setSide(i as 0 | 1)} className={cx('w-6 h-5 rounded-sm font-mono', side === i ? 'bg-sel text-ink' : 'text-muted')}>{l}</button>)}
@@ -151,11 +150,10 @@ function FlowCompare({ picks, onClose, onClear }: Props) {
           <span className="w-px h-4 bg-edge" />
           <CopyChip label="Copy body diff" text={bodyDiffText(bodies.c)} />
         </>}
-        <span className="flex-1" />
         <Button size="xs" variant="ghost" className="text-red-fg!" onClick={onClear}>Clear picks</Button>
-      </div>
+      </div>}>
       <Banners picks={picks} />
-      <div className="flex-1 min-h-0 overflow-auto px-4 pb-4 space-y-2">
+      <div className="flex-1 min-h-0 overflow-auto bg-app px-5 py-3.5 space-y-2.5">
         {error && <Banner>{error}</Banner>}
         {!flows && !error && <Spinner />}
         {sections.map((s, i) => <SectionCard key={s.title} s={s} n={i + 1} />)}
@@ -190,13 +188,12 @@ const sign = (l: DiffLine) => (l.kind === ' ' ? '' : l.kind === '-' ? '−' : '+
 const signTone = (l: DiffLine) => (l.kind === '-' ? 'text-cyan-fg' : 'text-pink-fg')
 const lineTone = (l: DiffLine) => (l.kind === ' ' ? 'text-body' : cx('tint [--a:10%] text-ink', l.kind === '-' ? 'side-a' : 'side-b'))
 
-function SplitLine({ l, side }: { l: DiffLine | null; side: 'a' | 'b' }) {
-  if (!l) return <div className="flex-1 min-w-0 rounded-sm bg-well" />
+function SplitLine({ l, side, numberWidth }: { l: DiffLine | null; side: 'a' | 'b'; numberWidth: string }) {
+  if (!l) return <div className="flex-1 min-w-0 min-h-5 rounded-sm bg-well" />
   return (
-    <div className={cx('flex-1 min-w-0 flex px-2 rounded-sm', lineTone(l))}>
-      <span className="w-10 shrink-0 text-right text-faint select-none">{l[side]}</span>
-      <span className="w-3 shrink-0" />
-      <span className="flex-1 min-w-0 whitespace-pre-wrap break-all">{l.text}</span>
+    <div className={cx('flex-1 min-w-0 min-h-5 grid gap-x-2 px-2 rounded-sm', lineTone(l))} style={{ gridTemplateColumns: `${numberWidth} minmax(0,1fr)` }}>
+      <span className="text-right text-faint select-none">{l[side]}</span>
+      <span className="min-w-0 whitespace-pre-wrap break-all">{l.text}</span>
     </div>
   )
 }
@@ -211,7 +208,7 @@ function DiffGap({ gap, onReveal }: { gap: Extract<DiffPart, { kind: 'gap' }>; o
   const link = 'px-1.5 rounded text-blue-fg hover:bg-hover'
   return (
     <div className="flex items-center gap-2 h-5.5 px-2 rounded-sm bg-well font-sans text-11 text-faint">
-      <span className="w-25 shrink-0 text-center select-none">⋯</span>
+      <span className="w-18.5 shrink-0 text-center select-none">⋯</span>
       {n <= REVEAL_STEP
         ? <button type="button" className={link} onClick={() => onReveal(gap.from, gap.to)}>Show {n} unchanged {n === 1 ? 'line' : 'lines'}</button>
         : <>
@@ -235,6 +232,11 @@ function DiffHunks({ diff, binary, copy }: { diff: UnifiedDiff; binary: boolean;
   const [opened, setOpened] = useState<{ diff: UnifiedDiff; lines: ReadonlySet<number> }>({ diff, lines: NONE })
   const revealed = opened.diff === diff ? opened.lines : NONE
   const parts = useMemo(() => diffParts(diff, revealed), [diff, revealed])
+  // Long line numbers must not be clipped or overlap the text; both gutters stay aligned.
+  const numberWidth = useMemo(() => {
+    const last = diff.script.reduce((max, l) => Math.max(max, l.a ?? 0, l.b ?? 0), 0)
+    return `max(1.5rem, ${String(last).length}ch)`
+  }, [diff])
   const reveal = (from: number, to: number) => {
     const next = new Set(revealed)
     for (let i = from; i < to; i++) next.add(i)
@@ -258,21 +260,21 @@ function DiffHunks({ diff, binary, copy }: { diff: UnifiedDiff; binary: boolean;
     return { out, cut: false }
   }, [parts, diff, binary])
   return (
-    <div className="font-mono text-11 leading-4.5 space-y-px">
+    <div className="font-mono text-11 leading-5 space-y-px">
       {shown.out.map(({ part: p, lines }) => {
         if (p.kind === 'gap') return <DiffGap key={`g${p.from}`} gap={p} onReveal={reveal} />
         return (
           <div key={`b${p.from}`} className="space-y-px">
             {/* Not cyan: cyan is side A's alone. */}
-            <div className="px-2 rounded-sm bg-well text-muted">{p.header}</div>
+            <div className="flex items-center min-h-5.5 px-2 rounded-sm bg-well text-muted">{p.header}</div>
             {view === 'split'
-              ? splitRows(lines).map(([a, b], i) => <div key={i} className="flex gap-2"><SplitLine l={a} side="a" /><SplitLine l={b} side="b" /></div>)
+              ? splitRows(lines).map(([a, b], i) => <div key={i} className="flex gap-2"><SplitLine l={a} side="a" numberWidth={numberWidth} /><SplitLine l={b} side="b" numberWidth={numberWidth} /></div>)
               : lines.map((l, i) => (
-                <div key={i} className={cx('flex px-2 rounded-sm', lineTone(l))}>
-                  <span className="w-10 shrink-0 text-right text-faint select-none">{l.a}</span>
-                  <span className="w-10 shrink-0 text-right text-faint select-none">{l.b}</span>
-                  <span className={cx('w-5 shrink-0 text-center font-medium select-none', signTone(l))}>{sign(l)}</span>
-                  <span className="flex-1 min-w-0 whitespace-pre-wrap break-all">{l.text}</span>
+                <div key={i} className={cx('grid gap-x-2 min-h-5 px-2 rounded-sm', lineTone(l))} style={{ gridTemplateColumns: `${numberWidth} ${numberWidth} 0.625rem minmax(0,1fr)` }}>
+                  <span className="text-right text-faint select-none">{l.a}</span>
+                  <span className="text-right text-faint select-none">{l.b}</span>
+                  <span className={cx('text-center font-medium select-none', signTone(l))}>{sign(l)}</span>
+                  <span className="min-w-0 whitespace-pre-wrap break-all">{l.text}</span>
                 </div>
               ))}
           </div>
@@ -288,9 +290,9 @@ const changes = (d: UnifiedDiff) => `−${d.removed} +${d.added}`
 function PayloadDiff({ diff, binary, n }: { diff: UnifiedDiff; binary: boolean; n: number }) {
   const same = diff.removed + diff.added === 0
   return (
-    <section className="rounded-lg border border-edge-card bg-panel p-3 space-y-1">
-      <header className="flex items-center gap-2">
-        <h3 className="text-12 font-medium text-ink">{n} Payload</h3>
+    <section className="rounded-lg border border-edge-card bg-raised px-3 pt-2.5 pb-3 space-y-1.5">
+      <header className="flex items-center gap-2 h-6">
+        <h3 className="text-12 font-semibold text-body">{n} Payload</h3>
         {!same && <span className="font-mono text-11"><span className="text-cyan-fg">−{diff.removed}</span> <span className="text-pink-fg">+{diff.added}</span></span>}
         <span className="flex-1" />
         {!same && <DiffViewSwitch />}
@@ -319,8 +321,8 @@ function AsSent({ c, a, b }: Bodies) {
     const shown = binary ? hexDump(bytes!, HEX_CAP) : text.slice(0, TEXT_CAP)
     const rest = binary ? bytes!.length - HEX_CAP : text.length - TEXT_CAP
     return (
-      <div className="flex-1 min-w-0 p-2.5 space-y-1.5 rounded-md border border-edge-card bg-raised">
-        <div className="flex items-center"><Letter side={side} /><span className="flex-1" />{text && <CopyButton text={text} label={`Copy ${side.toUpperCase()}`} />}</div>
+      <div className="flex-1 min-w-0 px-2.5 py-2 space-y-1.5 rounded-md border border-edge-card bg-raised">
+        <div className="flex items-center h-4 leading-4"><Letter side={side} /><span className="flex-1" />{text && <CopyButton text={text} label={`Copy ${side.toUpperCase()}`} />}</div>
         {text ? <pre className="max-h-72 overflow-auto font-mono text-11 text-body whitespace-pre-wrap break-all">{shown}{rest > 0 && <span className="text-faint">{`\n… ${rest.toLocaleString('en-US')} more ${binary ? 'bytes' : 'characters'}; Copy takes all of it`}</span>}</pre>
           : <p className="text-11 text-faint">No body.</p>}
       </div>
@@ -409,9 +411,9 @@ function BodySection({ n, bodies, error }: { n: number; bodies: Bodies | null; e
   const c = bodies?.c
   const diffShown = !!c?.diff && !c.identical && c.diff.removed + c.diff.added > 0
   return (
-    <section className="rounded-lg border border-edge-card bg-panel p-3 space-y-1.5">
-      <header className="flex items-center gap-2.5">
-        <h3 className="text-12 font-medium text-ink shrink-0">{n} Request body</h3>
+    <section className="rounded-lg border border-edge-card bg-raised px-3 pt-2.5 pb-3 space-y-1.5">
+      <header className="flex items-center gap-2.5 h-6">
+        <h3 className="text-12 font-semibold text-body shrink-0">{n} Request body</h3>
         <span className="flex-1 min-w-0 truncate font-mono text-10 text-faint">{c && bodyMeta(c)}</span>
         {diffShown && <DiffViewSwitch />}
         {c && <Verdict body={c.verdict} />}
@@ -456,16 +458,14 @@ function MessageCompare({ picks, onClose, onClear }: Props) {
     return `${p.message!.frame.fromClient ? '→' : '←'} ${at ? `#${at.index} · ` : ''}${p.label}`
   }
   return (
-    <Modal flush title="A/B compare" width={1200} height={880} onClose={onClose} headerExtra={<>
-      <span className="text-11 text-faint">order-sensitive · position is context, not compared</span>
-    </>}>
-      <div className="flex items-center gap-2 px-4 py-2 shrink-0 border-b border-line text-11 text-muted">
+    <Modal flush title="A/B compare" width={1200} height={840} onClose={onClose} headerClassName="h-14! px-5! border-b-0! gap-2!"
+      headerExtra={<span className="min-w-0 truncate text-11 text-faint">order-sensitive · position is context, not compared</span>}
+      headerControls={<div className="flex items-center gap-2 min-w-0 overflow-x-auto whitespace-nowrap text-11 text-muted [&>*]:shrink-0">
         {loaded && <CopyChip label="Copy diff" text={diffText(loaded.diff)} />}
-        <span className="flex-1" />
         <Button size="xs" variant="ghost" className="text-red-fg!" onClick={onClear}>Clear picks</Button>
-      </div>
+      </div>}>
       <Banners picks={picks} lines={picks.map(banner)} />
-      <div className="flex-1 min-h-0 overflow-auto px-4 pb-4 space-y-2">
+      <div className="flex-1 min-h-0 overflow-auto bg-app px-5 py-3.5 space-y-2.5">
         {error && <Banner>{error}</Banner>}
         {!loaded && !error && <Spinner />}
         {loaded && <SectionCard s={positionSection(loaded.positions[0], loaded.positions[1])} n="·" />}

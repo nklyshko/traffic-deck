@@ -1,4 +1,5 @@
 import { memo, useState } from 'react'
+import { counted } from '../lib/format'
 
 // Selecting and copying must yield valid indented JSON: indentation is real spaces, toggles
 // are user-select:none, and a collapsed node keeps its compact JSON in a hidden span.
@@ -24,7 +25,7 @@ const Node = memo(function Node({ value, depth, name, comma }: { value: unknown;
     return (
       <div className="relative">
         {pad}{toggle}{key}
-        <span className="text-muted select-none">{array ? `[${entries.length} items]` : `{${entries.length} keys}`}</span>
+        <span className="text-muted select-none">{array ? `[${counted(entries.length, 'item')}]` : `{${counted(entries.length, 'key')}}`}</span>
         <span className={hidden}>{JSON.stringify(value)}</span>
         {comma && <span className="text-faint">,</span>}
       </div>

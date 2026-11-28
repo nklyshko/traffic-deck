@@ -11,7 +11,7 @@ function Confirm({ name, onCancel, onDelete }: { name: string; onCancel: () => v
   return (
     <span className="inline-flex items-center gap-1.5 shrink-0">
       <span className="text-11 text-red-fg">Delete {name}?</span>
-      <Button size="xs" onClick={onCancel}>Cancel</Button>
+      <Button size="xs" variant="outline" onClick={onCancel}>Cancel</Button>
       <Button size="xs" variant="destructive" onClick={onDelete}>Delete</Button>
     </span>
   )

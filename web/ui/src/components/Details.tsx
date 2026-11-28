@@ -3,7 +3,7 @@ import { rem } from '../lib/scale'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import * as api from '../lib/api'
 import { FAVORITE_TAG, loadCatalog, unknownIds, useCatalog, userTags } from '../lib/catalog'
-import { base64Bytes, bodyExt, cookieAttrs, cookiePairs, curlCommand, flowUrl, hexDump, looksTextual, nameCut, queryPairs, rawExchange, rejoinCookies, saveBlob, HEX_CAP, TEXT_CAP } from '../lib/http'
+import { base64Bytes, bodyExt, cookieAttrs, cookiePairs, curlCommand, flowUrl, hexDump, looksTextual, nameCut, queryPairs, rawExchange, saveBlob, HEX_CAP, TEXT_CAP } from '../lib/http'
 import { formatBytes, num, preciseDuration, reasonPhrase } from '../lib/format'
 import { useSetting } from '../lib/settings'
 import { toHex } from '../lib/tlshello'
@@ -24,7 +24,7 @@ export const nameColumn = (names: string[]) => ({ '--name-col': `min(${Math.max(
 
 // decodeFrom: what the decode chip decodes when that isn't the value shown — the ClientHello
 // row shows the readable summary and decodes the raw handshake bytes, one per ClientHello.
-export function NameValue({ name, value, decode = true, decodeFrom }: { name: string; value: string; decode?: boolean; decodeFrom?: string[] }) {
+export function NameValue({ name, value, decode = true, decodeFrom, tone, layout = 'fitted' }: { name: string; value: string; decode?: boolean; decodeFrom?: string[]; tone?: 'red'; layout?: 'fitted' | 'details' | 'frame' }) {
   const [open, setOpen] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [clipped, setClipped] = useState(false)
@@ -42,14 +42,14 @@ export function NameValue({ name, value, decode = true, decodeFrom }: { name: st
   const cut = nameCut(name)
   return (
     <div className="group">
-      <div className="flex items-start gap-2 px-3 py-1 hover:bg-hover font-mono text-11 leading-4">
+      <div className={cx('flex items-start px-3 py-1 hover:bg-hover font-mono text-11 leading-4', layout === 'fitted' ? 'gap-2' : 'gap-3')}>
         {/* Inline, not flex: a selection across flex items copies with a newline in the name. */}
-        <span title={name} className="shrink-0 block overflow-hidden text-muted whitespace-pre" style={{ width: 'var(--name-col, 8.25rem)' }}>
+        <span title={name} className="shrink-0 block overflow-hidden text-muted whitespace-pre" style={{ width: layout === 'details' ? '8.25rem' : layout === 'frame' ? '7.5rem' : 'var(--name-col, 8.25rem)' }}>
           <span className="inline-block align-top truncate" style={{ maxWidth: `calc(100% - ${name.length - cut}ch)` }}>{name.slice(0, cut)}</span>{name.slice(cut)}
         </span>
         {/* A drag that selects part of the value must not also toggle it. */}
         <span ref={valueEl} onClick={() => { if (clipped && !getSelection()?.toString()) setExpanded(!expanded) }}
-          className={cx('flex-1 min-w-0 text-body', expanded ? 'break-all whitespace-pre-wrap' : 'truncate', clipped && 'cursor-pointer')}>{value}</span>
+          className={cx('flex-1 min-w-0', tone === 'red' ? 'text-red-fg' : 'text-body', expanded ? 'break-all whitespace-pre-wrap' : 'truncate', clipped && 'cursor-pointer')}>{value}</span>
         {clipped && (
           <button type="button" aria-label={expanded ? 'Collapse value' : 'Show full value'} aria-expanded={expanded} title={expanded ? 'Collapse' : 'Show full value'} onClick={() => setExpanded(!expanded)} className="shrink-0 h-4 text-faint hover:text-ink">
             <ChevronRight size={rem(13)} className={cx(expanded && 'rotate-90')} />
@@ -58,13 +58,13 @@ export function NameValue({ name, value, decode = true, decodeFrom }: { name: st
         {decodeFrom?.length ? <DecodeAffordance value={decodeFrom[0]} name={name} open={open} onToggle={() => setOpen(!open)} />
           : decode && value && <DecodeAffordance value={value} name={name} open={open} onToggle={() => setOpen(!open)} />}
       </div>
-      {open && <div className="mx-3 my-1 p-3 rounded-lg border border-edge-input bg-well space-y-3">
+      {open && <div className={cx('mr-3 rounded-lg border', layout === 'details' ? 'ml-39 mb-1.5 px-2.5 py-2 border-edge-decode bg-app space-y-1' : 'ml-3 my-1 p-3 border-edge-input bg-well space-y-3')}>
         {decodeFrom?.length
           ? decodeFrom.map((v, i) => <div key={i}>
             {decodeFrom.length > 1 && <p className="mb-1.5 text-11 text-faint">{i === 0 ? 'First' : 'After HelloRetryRequest'}</p>}
-            <Decoded value={v} name={name} />
+            <Decoded value={v} name={name} compact={layout === 'details'} />
           </div>)
-          : <Decoded value={value} name={name} />}
+          : <Decoded value={value} name={name} compact={layout === 'details'} />}
       </div>}
     </div>
   )
@@ -79,7 +79,7 @@ function UrlValue({ url }: { url: string }) {
       <p className="flex-1 min-w-0 font-mono text-11 text-body break-all">{url}</p>
       {decodable && <DecodeAffordance value={url} name="url" open={open} onToggle={() => setOpen(!open)} />}
     </div>
-    {open && <div className="mx-3 my-1 p-3 rounded-lg border border-edge-input bg-well"><Decoded value={url} name="url" /></div>}
+    {open && <div className="mx-3 mt-1 mb-1.5 px-2.5 py-2 rounded-lg border border-edge-decode bg-app"><Decoded value={url} name="url" compact /></div>}
   </>
 }
 
@@ -87,7 +87,7 @@ function Headers({ headers }: { headers: Header[] }) {
   return (
     <Card title="Headers" count={headers.length}>
       {headers.length === 0 ? <p className="px-3 text-11 text-faint">None.</p>
-        : <div style={nameColumn(headers.map((h) => h.name ?? ''))}>{headers.map((h, i) => <NameValue key={i} name={h.name ?? ''} value={h.value ?? ''} />)}</div>}
+        : <div>{headers.map((h, i) => <NameValue key={i} name={h.name ?? ''} value={h.value ?? ''} layout="details" />)}</div>}
     </Card>
   )
 }
@@ -127,7 +127,7 @@ export function BodyCard({ title, body, load, filename, onDecode }: {
     </button>
   )
   return (
-    <Card title={title} meta={meta} actions={bytes && (
+    <Card title={title} meta={meta} headerClassName={views.length > 1 ? 'h-9' : undefined} bodyClassName="pb-2.5" actions={bytes && (
       <span className="flex items-center gap-2.5 text-11">
         {views.length > 1 && (
           <span className="inline-flex rounded bg-well border border-line p-px">
@@ -140,7 +140,7 @@ export function BodyCard({ title, body, load, filename, onDecode }: {
         <button type="button" className="text-muted hover:text-ink" onMouseDown={(e) => e.preventDefault()} onClick={() => onDecode((getSelection()?.toString() || (view === 'text' ? text : hexDump(bytes, HEX_CAP))).slice(0, DECODE_CAP))}>Decode</button>
       </span>
     )}>
-      <div className="px-3 pb-1.5 max-h-105 overflow-auto">
+      <div className="px-3">
         {error ? <p className="text-11 text-red-fg">{error}</p>
           : bytes === undefined ? <Spinner />
             : bytes === null ? <p className="text-11 text-faint">No body.</p>
@@ -179,18 +179,40 @@ export function parseJson(text: string): unknown {
 function MetaTab({ f }: { f: Flow }) {
   // The raw ClientHellos only come with GetFlow; two when the server asked for a retry.
   const hellos = useMemo(() => (f.clientHellos ?? []).map((b64) => toHex(base64Bytes(b64))), [f.clientHellos])
-  const rows: [string, string | undefined][] = [
+  const connection: Row[] = [
     ['duration', f.durationMicros ? preciseDuration(num(f.durationMicros)) : undefined],
-    ['client', f.srcAddr], ['server', f.dstAddr], ['connection', f.connectionId], ['stream', f.streamId], ['protocol', f.protocol],
-    ['TLS decrypted', f.tlsDecrypted ? 'yes' : 'no'], ['TLS client', f.tlsClientName], ['JA3', f.ja3], ['JA4', f.ja4],
-    ['HTTP/2 fingerprint', f.http2Fingerprint], ['ClientHello', f.tlsClientHello || (hellos.length ? `${hellos[0].length / 2} bytes` : undefined)],
+    ['client', f.srcAddr], ['server', f.dstAddr],
+    ['connection', f.connectionId && [f.connectionId, f.streamId && `stream ${f.streamId}`].filter(Boolean).join(' · ')],
+    ['protocol', f.protocol], ['TLS decrypted', f.tlsDecrypted ? 'yes' : 'no'],
     ['proxy', f.proxy?.addr ? `${f.proxy.addr}${f.proxy.type ? ` (${f.proxy.type})` : ''}` : undefined],
-    ['WebSocket frames', f.websocket ? String(num(f.messageCount)) : undefined], ['user agent', f.userAgent],
-    ...Object.entries(f.metadata ?? {}),
+    ['WebSocket frames', f.websocket ? String(num(f.messageCount)) : undefined],
+    ['error', f.error],
   ]
+  const fingerprint: Row[] = [
+    ['TLS client', f.tlsClientName], ['JA3', f.ja3], ['JA4', f.ja4], ['HTTP/2', f.http2Fingerprint],
+    ['ClientHello', f.tlsClientHello || (hellos.length ? `${hellos[0].length / 2} bytes` : undefined)], ['user agent', f.userAgent],
+  ]
+  const metadata = Object.entries(f.metadata ?? {})
+  return <>
+    <MetaCard title="Connection" rows={connection} hellos={hellos} />
+    <MetaCard title="Fingerprint" rows={fingerprint} hellos={hellos} />
+    {metadata.length > 0 && <MetaCard title="Metadata" count={metadata.length} rows={metadata} hellos={hellos} />}
+  </>
+}
+
+type Row = [string, string | undefined]
+
+function MetaCard({ title, count, rows, hellos }: { title: string; count?: number; rows: Row[]; hellos: string[] }) {
   const shown = rows.filter(([, v]) => v)
+  if (!shown.length) return null
   // No decode chips here except the ClientHello's, which decodes the bytes behind the row.
-  return <Card title="Meta"><div style={nameColumn(shown.map(([n]) => n))}>{shown.map(([n, v]) => <NameValue key={n} name={n} value={v!} decode={false} decodeFrom={n === 'ClientHello' ? hellos : undefined} />)}</div></Card>
+  return (
+    <Card title={title} count={count}>
+      <div>
+        {shown.map(([n, v]) => <NameValue key={n} name={n} value={v!} decode={false} tone={n === 'error' && title === 'Connection' ? 'red' : undefined} decodeFrom={n === 'ClientHello' ? hellos : undefined} layout="details" />)}
+      </div>
+    </Card>
+  )
 }
 
 const without = (ids: string[] | undefined, id: string, add: boolean) => (add ? [...new Set([...(ids ?? []), id])] : (ids ?? []).filter((x) => x !== id))
@@ -219,8 +241,8 @@ function CommentRow({ comment: c, onSave, onDelete }: { comment: Comment; onSave
 export type Annotated = Annotations & { id: string }
 
 // Flows and WebSocket frames alike: the annotation store is keyed on the record id.
-export function AnnotationBar({ record: flow, targets, session, noun, onChanged, onPatch }: {
-  record: Annotated; targets: Annotated[]; session: string; noun: string; onChanged: () => void; onPatch: (records: Annotated[]) => void
+export function AnnotationBar({ record: flow, targets, session, noun, onChanged, onPatch, layout = 'default' }: {
+  record: Annotated; targets: Annotated[]; session: string; noun: string; onChanged: () => void; onPatch: (records: Annotated[]) => void; layout?: 'default' | 'details'
 }) {
   const { tags, groups } = useCatalog()
   const [open, setOpen] = useSetting('annotationsOpen')
@@ -250,7 +272,7 @@ export function AnnotationBar({ record: flow, targets, session, noun, onChanged,
   const chip = (active: boolean) => cx('inline-flex items-center h-5.5 px-2 rounded-full border text-11', active ? 'tone-blue tint border-accent' : 'border-edge text-muted hover:text-ink')
   return (
     <div className="shrink-0 border-t border-line bg-panel">
-      <div className="flex items-center gap-2.5 h-10 px-3">
+      <div className={cx('flex items-center h-10', layout === 'details' ? 'gap-2 px-4' : 'gap-2.5 px-3')}>
         <IconButton label="Favorite" size={26} aria-pressed={!!flow.favorite} onClick={() => {
           // The gateway's rule: every record favorite clears them all, anything else sets them all.
           const favorite = !every((f) => !!f.favorite)
@@ -258,6 +280,7 @@ export function AnnotationBar({ record: flow, targets, session, noun, onChanged,
         }}>
           <Star size={rem(15)} className={flow.favorite ? 'text-purple fill-current' : ''} />
         </IconButton>
+        {layout === 'details' && <span aria-hidden="true" className="h-4 w-px shrink-0 bg-edge" />}
         {MARKS.map((m) => {
           const on = every((f) => f.markColor === m)
           return <button key={m} type="button" title={`Mark ${m}`} aria-label={`Mark ${m}`} aria-pressed={on}
@@ -269,9 +292,9 @@ export function AnnotationBar({ record: flow, targets, session, noun, onChanged,
         <span className="flex-1" />
         <Button size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>{summary}{open ? <ChevronDown size={rem(12)} /> : <ChevronUp size={rem(12)} />}</Button>
       </div>
-      {error && <p className="px-3 pb-2 text-11 text-red-fg">{error}</p>}
+      {error && <p className={cx('pb-2 text-11 text-red-fg', layout === 'details' ? 'px-4' : 'px-3')}>{error}</p>}
       {open && (
-        <div className="px-3 pb-3 space-y-2 max-h-56 overflow-auto">
+        <div className={cx('pb-3 space-y-2 max-h-56 overflow-auto', layout === 'details' ? 'px-4' : 'px-3')}>
           <div className="flex flex-wrap items-center gap-1.5">
             {[...tags.values()].filter((t) => !t.isFavorite && t.id !== FAVORITE_TAG).map((t) => {
               const on = hasTag(t.id)
@@ -370,12 +393,12 @@ function Footer({ flow, session, onOpenMessages }: { flow: Flow; session: string
   return (
     <div className="shrink-0 border-t border-line bg-chrome">
       {error && (
-        <div role="alert" className="flex items-start gap-2 px-3 pt-2 text-11 text-red-fg">
+        <div role="alert" className="flex items-start gap-2 px-4 pt-2 text-11 text-red-fg">
           <span className="flex-1 min-w-0 break-words">{error}</span>
           <IconButton label="Dismiss" size={18} onClick={() => setError('')}><X size={rem(11)} /></IconButton>
         </div>
       )}
-      <div className="flex items-center gap-2 h-12 px-3">
+      <div className="flex items-center gap-2.5 h-10 px-4">
         <DurationBadge micros={flow.durationMicros} />
         <button type="button" title="Copy flow id" onClick={() => void navigator.clipboard.writeText(flow.id).then(() => flashNote('✓ id copied'))} className="font-mono text-11 text-muted truncate min-w-0 hover:text-ink">{flow.id}</button>
         <span className="flex-1 text-right text-11 text-faint truncate">{note}</span>
@@ -408,8 +431,8 @@ export function DetailsPanel({ session, summary, targets, onClose, onPatch, onDe
   useEffect(() => { void reread() }, [reread])
 
   const f = full ?? summary
-  const request = useMemo(() => rejoinCookies(f.requestHeaders ?? []), [f.requestHeaders])
-  const sent = useMemo(() => cookiePairs(request), [request])
+  const request = f.requestHeaders ?? []
+  const sent = useMemo(() => cookiePairs(f.requestHeaders ?? []), [f.requestHeaders])
   const received = f.responseCookies ?? []
   const loadRequest = useCallback(async () => api.getBody(session, summary.id, false), [session, summary.id])
   const loadResponse = useCallback(async () => api.getBody(session, summary.id, true), [session, summary.id])
@@ -417,13 +440,13 @@ export function DetailsPanel({ session, summary, targets, onClose, onPatch, onDe
   const query = queryPairs(f.query)
   return (
     <div className="flex flex-col h-full min-w-0 bg-panel">
-      <div className="flex items-center gap-2 h-11 px-3 shrink-0">
+      <div className="flex items-center gap-2 h-11 px-4 shrink-0">
         <MethodBadge method={f.method} /><StatusBadge status={f.status} error={f.error} />
         {f.error && !f.status && <span title={f.error} className="text-red-fg">⚠</span>}
         <span title={flowUrl(f)} className="flex-1 min-w-0 truncate font-mono text-12 text-ink">{f.authority}{f.path}{f.query ? `?${f.query}` : ''}</span>
         <IconButton label="Close details" size={24} onClick={onClose}><X size={rem(13)} /></IconButton>
       </div>
-      <div role="tablist" className="flex items-center gap-5 h-9 px-3 shrink-0 border-b border-line">
+      <div role="tablist" className="flex items-center gap-5 h-9 px-4 shrink-0 border-b border-line">
         {(['Request', 'Cookies', 'Response', 'Meta'] as TabName[]).map((t) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
             className={cx('relative h-full text-12', tab === t ? 'text-ink font-semibold' : 'text-muted hover:text-ink')}>
@@ -432,25 +455,25 @@ export function DetailsPanel({ session, summary, targets, onClose, onPatch, onDe
           </button>
         ))}
       </div>
-      <div className="flex-1 min-h-0 overflow-auto p-3 space-y-3">
+      <div className="flex-1 min-h-0 overflow-auto bg-app p-4 space-y-3">
         {error && <p className="text-11 text-red-fg">{error}</p>}
         {!full && !error && <Spinner />}
         {tab === 'Request' && <>
           <Card title="URL"><UrlValue url={flowUrl(f)} /></Card>
-          {query.length > 0 && <Card title="Query" count={query.length}><div style={nameColumn(query.map((q) => q.name))}>{query.map((q, i) => <NameValue key={i} name={q.name} value={q.value} />)}</div></Card>}
+          {query.length > 0 && <Card title="Query" count={query.length}><div>{query.map((q, i) => <NameValue key={i} name={q.name} value={q.value} layout="details" />)}</div></Card>}
           {full && <>
             <Headers headers={request} />
             <BodyCard title="Body" body={f.requestBody} load={loadRequest} filename={`${f.id}-request`} onDecode={onDecode} />
           </>}
         </>}
         {full && tab === 'Cookies' && (sent.length + received.length === 0 ? <p className="text-11 text-faint">No cookies in either direction.</p> : <>
-          <Card title="Sent" count={sent.length}><div style={nameColumn(sent.map((c) => c.name))}>{sent.map((c, i) => <NameValue key={i} name={c.name} value={c.value} />)}</div></Card>
+          <Card title="Sent" count={sent.length}><div>{sent.map((c, i) => <NameValue key={i} name={c.name} value={c.value} layout="details" />)}</div></Card>
           <Card title="Set-Cookie" count={received.length}>
-            <div style={nameColumn(received.map((c) => c.name ?? ''))}>
+            <div>
               {received.map((c, i) => (
                 <div key={i}>
-                  <NameValue name={c.name ?? ''} value={c.value ?? ''} />
-                  {cookieAttrs(c).length > 0 && <div className="flex flex-wrap gap-1 px-3 pb-1">{cookieAttrs(c).map((a) => <Badge key={a} size="sm">{a}</Badge>)}</div>}
+                  <NameValue name={c.name ?? ''} value={c.value ?? ''} layout="details" />
+                  {cookieAttrs(c).length > 0 && <div className="flex flex-wrap gap-1 pl-39 pr-3 pb-1.5">{cookieAttrs(c).map((a) => <Badge key={a} size="sm">{a}</Badge>)}</div>}
                 </div>
               ))}
             </div>
@@ -458,10 +481,10 @@ export function DetailsPanel({ session, summary, targets, onClose, onPatch, onDe
         </>)}
         {tab === 'Response' && <>
           {f.error && <Card title="Error" tone="red"><p className="px-3 text-12 break-words">{f.error}</p></Card>}
-          <Card>
-            <div className="flex items-center gap-2 h-10 px-3 -mb-1.5">
+          <Card bodyClassName="pb-0">
+            <div className="flex items-center gap-2.5 h-11 px-3">
               <span className="text-10 uppercase tracking-wide text-faint">Status</span>
-              {f.status ? <><StatusBadge status={f.status} size="lg" /><span className="text-14 text-ink">{reasonPhrase(f.status)}</span></> : <span className="text-12 text-muted">No response</span>}
+              {f.status ? <><StatusBadge status={f.status} size="lg" /><span className="text-13 font-medium text-ink">{reasonPhrase(f.status)}</span></> : <span className="text-12 text-muted">No response</span>}
               <span className="ml-auto text-11 text-faint">{[f.protocol, f.tlsDecrypted && 'TLS decrypted'].filter(Boolean).join(' · ')}</span>
             </div>
           </Card>
@@ -472,7 +495,7 @@ export function DetailsPanel({ session, summary, targets, onClose, onPatch, onDe
         </>}
         {tab === 'Meta' && <MetaTab f={f} />}
       </div>
-      <AnnotationBar record={f} targets={targets} session={session} noun="flows" onChanged={() => void reread()} onPatch={onPatch} />
+      <AnnotationBar record={f} targets={targets} session={session} noun="flows" onChanged={() => void reread()} onPatch={onPatch} layout="details" />
       <Footer flow={f} session={session} onOpenMessages={() => onOpenMessages(f)} />
     </div>
   )

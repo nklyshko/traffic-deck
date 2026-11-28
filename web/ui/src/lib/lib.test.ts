@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { bodyDiffText, compareBodies, compareFlows, compareForms, compareMessages, describeLayout, diffLines, diffParts, diffText, fitLines, formDecode, goSlice, messagePosition, MISSING, pairValues, plainAuthority, positionSection, requestLine, wordDiff, differingParts, positionLines, prettyJson, prettyPayload, prettyXml, renderBudget, splitRows, unifiedDiff } from './compare'
+import { bodyDiffText, compareBodies, compareFlows, compareForms, compareMessages, describeLayout, diffLines, diffParts, diffText, fitLines, formDecode, goSlice, headerOrder, messagePosition, MISSING, pairValues, plainAuthority, positionSection, requestLine, wordDiff, differingParts, positionLines, prettyJson, prettyPayload, prettyXml, renderBudget, splitRows, unifiedDiff } from './compare'
 import { canDecode, decodeAs, guessKind, readable, stripWrappers } from './decoder'
 import { sentAs, sniffImage, svgInfo, tooLarge } from './image'
 import { idnDecoded, punycodeDecode, unicodeHost } from './idn'
 import rfc8448 from './tlshello/testdata/rfc8448-1rtt.hex?raw'
 import { dropTerm, formatFilter, halfTyped, opAtCaret, parseFilter, readsAnnotations, readStatus, readTerm, termLabel, wordAtCaret, writeStatus, writeTerm } from './filter'
 import { packFlags } from './flags'
-import { durationTone, fitWidth, formatBytes, formatCount, formatDateTime, formatDuration, formatMatched, hiddenReason, reasonPhrase, statusTone } from './format'
+import { counted, durationTone, fitWidth, formatBytes, formatCount, formatDateTime, formatDuration, formatMatched, hiddenReason, isCustomProtocol, reasonPhrase, statusTone } from './format'
 import { bodyExt, cookiePairs, curlCommand, HEX_CAP, hexDump, looksTextual, nameCut, queryPairs, rawExchange, rejoinCookies } from './http'
 import { classifyLogLine } from './logs'
 import { matchesTerms, matchRuns, plural, searchTerms } from './search'
@@ -100,9 +100,27 @@ describe('extendWindow', () => {
 describe('cookies and exports', () => {
   const headers = [{ name: ':method', value: 'GET' }, { name: 'cookie', value: 'a=1' }, { name: 'x', value: 'y' }, { name: 'cookie', value: 'b=2' }]
   const flow: Flow = { id: 'f1', method: 'POST', scheme: 'https', authority: 'api.example.test', path: '/p', query: 'q=1', protocol: 'HTTP/2', status: 200, requestHeaders: headers, responseHeaders: [{ name: 'server', value: 's' }] }
-  it('rejoins crumbs at the first position', () => {
+  it('rejoins Cookie fields only for replay, without mutating captured headers', () => {
     expect(rejoinCookies(headers).map((h) => h.value)).toEqual(['GET', 'a=1; b=2', 'y'])
-    expect(cookiePairs(rejoinCookies(headers))).toEqual([{ name: 'a', value: '1' }, { name: 'b', value: '2' }])
+    expect(headers.map((h) => h.value)).toEqual(['GET', 'a=1', 'y', 'b=2'])
+    expect(cookiePairs(headers)).toEqual([{ name: 'a', value: '1' }, { name: 'b', value: '2' }])
+  })
+  it('compares and copies every captured Cookie field position', () => {
+    const combined = { ...flow, id: 'combined', requestHeaders: rejoinCookies(headers) }
+    expect(headerOrder(flow)).toEqual(['cookie', 'x', 'cookie'])
+    expect(headerOrder(combined)).toEqual(['cookie', 'x'])
+    expect(goSlice(headerOrder(flow))).toContain('"cookie",\n\t"x",\n\t"cookie",')
+    const sections = compareFlows(flow, combined)
+    expect(sections.find((s) => s.title === 'Header order')?.match).toBe(false)
+    expect(sections.find((s) => s.title === 'Cookie order')?.match).toBe(true)
+    expect(sections.find((s) => s.title === 'Cookie values')?.match).toBe(true)
+    expect(curlCommand(flow)).toBe(curlCommand(combined))
+  })
+  it('parses all Cookie fields in order, preserving duplicate names and multiple pairs per field', () => {
+    const split = [{ name: 'Cookie', value: 'sid=one; theme=dark' }, { name: 'x', value: 'y' }, { name: 'cookie', value: 'sid=two; token=a=b' }]
+    expect(cookiePairs(split)).toEqual([{ name: 'sid', value: 'one' }, { name: 'theme', value: 'dark' }, { name: 'sid', value: 'two' }, { name: 'token', value: 'a=b' }])
+    expect(headerOrder({ id: 'split', requestHeaders: split })).toEqual(['Cookie', 'x', 'cookie'])
+    expect(compareFlows({ id: 'a', requestHeaders: split }, { id: 'b', requestHeaders: split }).find((s) => s.title === 'Header order')?.match).toBe(true)
   })
   it('splits a query', () => {
     expect(queryPairs('a=b+c&d=%41&e=%zz')).toEqual([{ name: 'a', value: 'b c' }, { name: 'd', value: 'A' }, { name: 'e', value: '%zz' }])
@@ -842,5 +860,20 @@ describe('hidden flows', () => {
     expect(hiddenReason('a_new_reason')).toBe('a_new_reason')
     expect(hiddenReason('')).toBeNull()
     expect(hiddenReason(undefined)).toBeNull()
+  })
+})
+
+describe('counted', () => {
+  it('makes the noun agree with the count', () => {
+    expect(counted(1, 'flow')).toBe('1 flow')
+    expect(counted(0, 'frame')).toBe('0 frames')
+    expect(counted(1204, 'flow')).toBe('1,204 flows')
+  })
+})
+
+describe('isCustomProtocol', () => {
+  it('is purple only for what a custom decoder names', () => {
+    for (const p of ['HTTP/1.1', 'HTTP/2', 'HTTP/3', 'TCP', 'UDP', 'DNS', '', undefined]) expect(isCustomProtocol(p)).toBe(false)
+    expect(isCustomProtocol('MAX')).toBe(true)
   })
 })

@@ -36,6 +36,9 @@ export function formatDateTime(ms: number): string {
 export const formatMatched = (n: number, capped?: boolean): string => `${n.toLocaleString('en-US')}${capped ? '+' : ''}`
 
 /** At most 4 characters, so it fits the messages chip: one decimal below 10, none from 10. */
+/** `1 flow`, `2 flows`, `1,204 flows`: the noun agrees with the count. */
+export const counted = (n: number, one: string, many = `${one}s`): string => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
+
 export function formatCount(n: number): string {
   if (n < 1000) return String(n)
   // Rounded before choosing the unit or the decimal, or 9,950 would read 10.0K.
@@ -76,6 +79,10 @@ export function durationTone(us: number): Tone | null {
   return us <= 2_000_000 ? 'amber' : 'red'
 }
 export const shortMethod = (m?: string): string => ({ CONNECT: 'CONN', DELETE: 'DEL', OPTIONS: 'OPT' } as Record<string, string>)[m ?? ''] ?? (m ?? '')
+// What the gateway itself decodes or names; any other protocol is a custom decoder's (§8.3).
+const BUILTIN_PROTOCOLS = new Set(['TCP', 'UDP', 'DNS'])
+export const isCustomProtocol = (p?: string): boolean => !!p && !p.startsWith('HTTP') && !BUILTIN_PROTOCOLS.has(p)
+
 export const shortProto = (p?: string): string => (p ?? '').replace(/^HTTP\//, 'H/')
 
 const FIT_CHAR_PX = 6.7
