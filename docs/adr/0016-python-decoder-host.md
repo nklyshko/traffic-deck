@@ -341,11 +341,24 @@ arrived with no name — an IP-literal connect, a source that could not name the
 future ECH client. The gateway computes the longest declared peek over all loaded decoders
 — the end of every `prefix` rule, and `peek_bytes` for a code matcher that has no prefix
 to imply one (an MTProto `full` or obfuscated2 stream needs 64 bytes to judge) — and, for
-a connection HTTP classification did not take, holds dispatch until it has that many
-client bytes, the server speaks first, or the connection ends. HTTP-first
-classification stays in front of every rule, as today, so a decoder's host rule never
-swallows an HTTP connection to the same host. When several decoders claim a connection the
-lowest name wins, as today.
+a connection native protocol classification did not take, holds dispatch until it has
+that many client bytes, the server supplies a non-native prefix, or the connection ends.
+Supported native layers (transport, TLS, HTTP and WebSocket framing) are handled or checked
+before any custom decoder API is reached, including an optional `Match` RPC. The native
+HTTP implementations own recognition and return `NeedMore`, `Recognized`, or `NotRecognized`;
+there is no separate protocol classifier. Only `NotRecognized` from all native application
+handlers permits custom matching. Recognition is independent of emitted flows and remains
+binding if later native parsing fails. In particular, native HTTP/2 handling uses the same
+library frame-header parser for recognition, not duplicated SETTINGS payload validation.
+Recognition examines both directions: server-first HTTP/1 responses and HTTP/2 SETTINGS
+must not become raw custom connections merely because client bytes have not decrypted yet.
+Fragmented native prefixes remain buffered within the 64 KiB peek limit; an unresolved
+`NeedMore` at EOF or the limit is indexed as undecoded without custom matching. Unclaimed
+`NotRecognized` plaintext is also indexed directly, rather than fed to a fallback HTTP parser.
+The batch path asks the same native handlers for their verdict even when native control
+frames produced no HTTP request/response flow. WebSocket custom decoders receive only payloads after native
+upgrade and frame parsing. Thus a decoder's host rule never swallows a recognized HTTP
+connection to the same host. When several decoders claim a connection the lowest name wins.
 
 `needs_rpc` is the escape hatch for a rule the descriptor cannot express: the decoder's own
 `match(conn)` is called with the full `ConnMeta`, names, addresses and peeked bytes

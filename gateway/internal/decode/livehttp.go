@@ -18,9 +18,91 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 )
+
+// recognizeHTTP1 belongs to the native HTTP handler: recognition commits the
+// connection even if its later headers/body are malformed or no request is captured.
+func recognizeHTTP1(client, server []byte) nativeRecognition {
+	request, response := recognizeHTTP1Line(client, true), recognizeHTTP1Line(server, false)
+	if request == nativeRecognized || response == nativeRecognized {
+		return nativeRecognized
+	}
+	if request == nativeNeedMore || response == nativeNeedMore {
+		return nativeNeedMore
+	}
+	return nativeNotRecognized
+}
+
+func recognizeHTTP1Line(b []byte, request bool) nativeRecognition {
+	if len(b) == 0 {
+		return nativeNotRecognized
+	}
+	if !request {
+		for _, version := range []string{"HTTP/1.0 ", "HTTP/1.1 "} {
+			if bytes.HasPrefix(b, []byte(version)) {
+				return nativeRecognized
+			}
+			if bytes.HasPrefix([]byte(version), b) {
+				return nativeNeedMore
+			}
+		}
+		return nativeNotRecognized
+	}
+	// The HTTP/2 client preface is not an HTTP/1 request, although net/http accepts
+	// its request line. Leave its partial bytes to the HTTP/2 handler.
+	if bytes.HasPrefix(b, []byte("PRI * HTTP/2.0")) {
+		return nativeNotRecognized
+	}
+	line, _, complete := bytes.Cut(b, []byte("\n"))
+	if !complete {
+		method, _, hasSpace := bytes.Cut(line, []byte(" "))
+		if !httpguts.ValidHeaderFieldName(string(method)) {
+			return nativeNotRecognized
+		}
+		if bytes.Contains(line, []byte(" HTTP/1.")) {
+			return nativeRecognized
+		}
+		for _, c := range line {
+			if c < 0x20 || c > 0x7e {
+				return nativeNotRecognized
+			}
+		}
+		if hasSpace {
+			return nativeNeedMore
+		}
+		// A bare custom protocol marker can itself be a valid HTTP token. Only
+		// recognizable method prefixes warrant waiting without a request target.
+		for _, methodName := range []string{"GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE"} {
+			if strings.HasPrefix(methodName, string(method)) {
+				return nativeNeedMore
+			}
+		}
+		return nativeNotRecognized
+	}
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	head := append(append([]byte(nil), line...), []byte("\r\n\r\n")...)
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
+	if err == nil {
+		req.Body.Close()
+		if req.ProtoMajor == 1 {
+			return nativeRecognized
+		}
+	}
+	// A recognizable HTTP/1 request line with malformed contents still belongs
+	// to native HTTP; parse failure must not turn it into a hostname-based claim.
+	method, _, _ := bytes.Cut(line, []byte(" "))
+	if httpguts.ValidHeaderFieldName(string(method)) && bytes.Contains(line, []byte(" HTTP/1.")) {
+		return nativeRecognized
+	}
+	return nativeNotRecognized
+}
+
+func looksLikeHTTP1Request(b []byte) bool {
+	return recognizeHTTP1Line(b, true) == nativeRecognized
+}
 
 // byteStream is an unbounded buffer whose Write never blocks and whose Read blocks until
 // data or Close. The single reassembly loop Writes into it, so a stalled HTTP parse on

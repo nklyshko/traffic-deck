@@ -6,6 +6,7 @@ package decode
 // state are handled) and reassemble per-stream requests/responses into Flows.
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strconv"
@@ -18,6 +19,36 @@ import (
 )
 
 const h2HeaderTableSize = 4096
+
+func recognizeHTTP2(client, server []byte) nativeRecognition {
+	// Preserve recognition at the request line, so a malformed remainder stays native.
+	const clientPrefix = "PRI * HTTP/2.0\r\n"
+	if bytes.HasPrefix(client, []byte(clientPrefix)) {
+		return nativeRecognized
+	}
+	pending := len(client) > 0 && bytes.HasPrefix([]byte(http2.ClientPreface), client)
+	if len(server) > 0 {
+		const headerSize = 9
+		// Padding lets the library inspect only the fields received so far, including
+		// masking the reserved stream bit, without waiting for an advertised payload.
+		var header [headerSize]byte
+		copy(header[:], server)
+		fh, err := http2.ReadFrameHeader(bytes.NewReader(header[:]))
+		if err == nil && fh.StreamID == 0 && (len(server) < 4 || fh.Type == http2.FrameSettings) {
+			if len(server) >= headerSize {
+				// SETTINGS identity, not validity, owns the connection. The streaming
+				// framer handles bad lengths/values; custom decoders must never see them.
+				return nativeRecognized
+			}
+			// Waiting is bounded by the header, never by its possibly invalid length.
+			pending = true
+		}
+	}
+	if pending {
+		return nativeNeedMore
+	}
+	return nativeNotRecognized
+}
 
 // maxHPACKDynamicTableSize is the largest dynamic table size update we accept while
 // decoding a direction's HPACK, above the 4096 default. A decoder must allow updates up

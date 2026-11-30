@@ -46,6 +46,9 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 		if err != nil || len(turns) == 0 {
 			continue
 		}
+		if nativeStreamResult(turns) != nativeNotRecognized {
+			continue
+		}
 		meta.ClientAddr = info.clientAddr
 		for _, turn := range turns {
 			if !turn.FromClient {
@@ -118,6 +121,36 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			})
 		}
 	}
+}
+
+// A native connection can contain only control frames and have no HTTP flow in
+// tshark's index. Ask the native handlers for their verdict, not their flow count.
+func nativeStreamResult(turns []decoders.Turn) nativeRecognition {
+	var client, server []byte
+	result := nativeNotRecognized
+	for _, turn := range turns {
+		dst := &server
+		if turn.FromClient {
+			dst = &client
+		}
+		n := min(len(turn.Data), maxDecoderPeek-len(client)-len(server))
+		*dst = append(*dst, turn.Data[:n]...)
+		h1, h2 := recognizeHTTP1(client, server), recognizeHTTP2(client, server)
+		if h1 == nativeRecognized || h2 == nativeRecognized {
+			return nativeRecognized
+		}
+		result = nativeNotRecognized
+		if h1 == nativeNeedMore || h2 == nativeNeedMore {
+			result = nativeNeedMore
+		}
+		if result == nativeNotRecognized && (!turn.FromClient || len(client) >= max(1, decoderPeekBytes())) {
+			return result
+		}
+		if len(client)+len(server) == maxDecoderPeek {
+			return result
+		}
+	}
+	return result
 }
 
 // httpStreamSet returns the tcp.stream ids tshark dissected as HTTP-family (HTTP/1.1 or

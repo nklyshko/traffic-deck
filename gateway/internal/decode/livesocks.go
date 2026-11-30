@@ -390,7 +390,7 @@ func (s *tcpStream) establishSocks(h *socksHandshake) {
 	leftClient, leftServer := h.req, h.resp
 	s.socks = nil
 	s.sniffed, s.decided, s.plaintext = false, false, false
-	s.preBuf = nil
+	s.preBuf, s.peek, s.serverPeek, s.preBytes = nil, nil, nil, 0
 	s.route(true, leftClient)  // the tunnelled client bytes (typically a TLS ClientHello)
 	s.route(false, leftServer) // and any server bytes already past the reply
 }
