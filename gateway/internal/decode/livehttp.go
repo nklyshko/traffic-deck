@@ -264,47 +264,63 @@ func isWSUpgrade(resp *http.Response) bool {
 // emitting a Message per frame and refreshing the flow's frame count. The two
 // goroutines share the flow under wsMu; they exit when close() shuts the byte streams.
 //
-// If a registered WebSocket binary decoder claims this Upgrade (by host/path/SNI), its
-// binary frames are reframed into protocol messages — the live counterpart of the batch
-// stitcher's decodeWSBinary. Text/ping/pong/close and unclaimed connections pass through
-// as raw frames.
+// Descriptor matching waits for a delivered data frame so prefix rules can inspect
+// its payload. The host session only sees its declared frame types; control frames
+// and unclaimed connections pass through raw.
 func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
-	var wsSess decoders.Session
-	if m := decoders.MatchWS(decoders.WSMeta{Host: f.Authority, Path: f.Path, SNI: h.owner.conn.SNI()}); len(m) > 0 {
-		wsSess = m[0].NewSession()
-	}
-
-	emitMsg := func(opcode string, fromClient bool, payload, raw []byte, fields map[string]string) {
+	state := &WSDecoderState{Meta: wsConnMeta(f, h.owner.conn.SNI())}
+	remaining := 2
+	emitMsg := func(opcode string, fromClient bool, payload, raw []byte, fields map[string]string, ts int64) {
 		f.MessageCount++
-		h.onMsg(&Message{
-			ID:           uuid.NewString(),
-			FlowID:       f.ID,
-			TSUnixMicros: time.Now().UnixMicro(),
-			FromClient:   fromClient,
-			Opcode:       opcode,
-			Payload:      payload,
-			Raw:          raw,
-			Metadata:     fields,
-		})
+		h.onMsg(&Message{ID: uuid.NewString(), FlowID: f.ID, TSUnixMicros: ts,
+			FromClient: fromClient, Opcode: opcode, Payload: payload, Raw: raw, Metadata: fields})
 	}
 	emit := func(opcode string, fromClient bool, payload []byte) {
 		h.wsMu.Lock()
 		defer h.wsMu.Unlock()
-		if opcode == "binary" && wsSess != nil {
-			// Reframe the binary payload through the custom decoder (buffering partials),
-			// carrying the raw frame bytes so the original remains queryable.
-			for _, fr := range wsSess.Feed(fromClient, payload) {
-				// opcode, not the decoder's label: the row keeps the WebSocket frame it
-				// came in, and the protocol's own opcode stays in its fields.
-				emitMsg(opcode, fr.FromClient, fr.Payload, payload, fr.Fields)
-			}
-		} else {
-			emitMsg(opcode, fromClient, payload, nil, nil)
+		stream := h.resp
+		if fromClient {
+			stream = h.req
 		}
-		h.onFlow(f, false) // refresh the row's ⇅ count
+		ts := tsMicros(stream.LastTS())
+		frames, handled, err := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode)
+		if handled {
+			// Keep every claimed payload, including partial frames and the failing chunk.
+			if fromClient {
+				f.RequestBody = append(f.RequestBody, payload...)
+			} else {
+				f.ResponseBody = append(f.ResponseBody, payload...)
+			}
+			for _, fr := range frames {
+				emitMsg(opcode, fr.FromClient, fr.Payload, payload, fr.Fields, fr.TSUnixMicros)
+			}
+		}
+		if !handled || err != nil {
+			emitMsg(opcode, fromClient, payload, nil, nil, ts)
+		}
+		if err != nil {
+			DecoderFailure(f, state.Dec.Name(), err)
+		}
+		h.onFlow(f, false)
 	}
-	h.owner.lt.goParse(func() { readWSFrames(reqBr, true, emit) })
-	h.owner.lt.goParse(func() { readWSFrames(respBr, false, emit) })
+	read := func(br *bufio.Reader, fromClient bool) {
+		defer func() {
+			h.wsMu.Lock()
+			defer h.wsMu.Unlock()
+			remaining--
+			if remaining == 0 {
+				if err := state.Close(); err != nil {
+					u := DecoderFailure(f, state.Dec.Name(), err)
+					u.SNI = decoderSNI(state.Meta)
+					h.owner.lt.reportUndecoded(u)
+				}
+				h.onFlow(f, false)
+			}
+		}()
+		readWSFrames(br, fromClient, emit)
+	}
+	h.owner.lt.goParse(func() { read(reqBr, true) })
+	h.owner.lt.goParse(func() { read(respBr, false) })
 }
 
 // readBody reads a whole request body, which also leaves the next message on a

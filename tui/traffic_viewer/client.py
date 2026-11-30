@@ -8,6 +8,7 @@ import grpc
 from traffic.v1 import (
     control_pb2,
     control_pb2_grpc,
+    decoder_pb2,
     ingest_pb2,
     ingest_pb2_grpc,
     viewer_pb2,
@@ -307,6 +308,14 @@ class GatewayClient:
         await self._ctrl().StopCapture(control_pb2.StopCaptureRequest(session_id=session_id))
 
     # --- auxiliary services (MCP, module UIs) ---------------------------
+
+    async def list_decoders(self):
+        return await self._ctrl().ListDecoders(control_pb2.Empty())
+
+    async def reload_decoders(self, restart: bool = False, runtime_id: str = "",
+                              activate: bool = False):
+        return await self._ctrl().ReloadDecoders(decoder_pb2.ReloadDecodersRequest(
+            restart=restart, runtime_id=runtime_id, activate=activate), timeout=150.0)
 
     async def list_services(self):
         """The gateway-owned auxiliary services and whether each is running."""

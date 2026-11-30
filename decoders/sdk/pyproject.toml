@@ -1,0 +1,19 @@
+[project]
+name = "trafficdeck-decoder-sdk"
+version = "1.0.0"
+description = "Public, dependency-free authoring API for TrafficDeck decoders"
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trafficdeck_decoder_sdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

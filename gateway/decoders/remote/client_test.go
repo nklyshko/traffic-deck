@@ -1,0 +1,559 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nklyshko/traffic-deck/gateway/decoders"
+	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+type fakeHost struct {
+	trafficv1.UnimplementedDecoderServiceServer
+	list     *trafficv1.DecoderList
+	reload   *trafficv1.DecoderReloadResponse
+	decode   func(trafficv1.DecoderService_DecodeServer) error
+	match    func(*trafficv1.DecoderMatchRequest) (*trafficv1.DecoderMatchResponse, error)
+	requests chan *trafficv1.DecodeRequest
+	streams  atomic.Int32
+}
+
+func newHost() *fakeHost {
+	return &fakeHost{list: &trafficv1.DecoderList{ApiVersion: 1, Running: true, RuntimeId: "runtime", Generation: "one", Decoders: []*trafficv1.DecoderDescriptor{{Name: "remote-test", Transports: []trafficv1.DecoderTransport{0, 1}, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}}}, WsFrames: []string{"text"}}}}, requests: make(chan *trafficv1.DecodeRequest, 1024)}
+}
+func (h *fakeHost) ListDecoders(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderList, error) {
+	return h.list, nil
+}
+func (h *fakeHost) Reload(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderReloadResponse, error) {
+	return h.reload, nil
+}
+func (h *fakeHost) Match(_ context.Context, r *trafficv1.DecoderMatchRequest) (*trafficv1.DecoderMatchResponse, error) {
+	if h.match != nil {
+		return h.match(r)
+	}
+	return &trafficv1.DecoderMatchResponse{Matches: true}, nil
+}
+func (h *fakeHost) Decode(stream trafficv1.DecoderService_DecodeServer) error {
+	h.streams.Add(1)
+	if h.decode != nil {
+		return h.decode(stream)
+	}
+	for {
+		req, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		h.requests <- req
+		if err = stream.Send(echo(req)); err != nil {
+			return err
+		}
+	}
+}
+func echo(req *trafficv1.DecodeRequest) *trafficv1.DecodeResponse {
+	switch op := req.Op.(type) {
+	case *trafficv1.DecodeRequest_Open:
+		return &trafficv1.DecodeResponse{ConnId: op.Open.ConnId}
+	case *trafficv1.DecodeRequest_Close:
+		return &trafficv1.DecodeResponse{ConnId: op.Close.ConnId, Seq: op.Close.Seq}
+	case *trafficv1.DecodeRequest_Chunk:
+		c := op.Chunk
+		return &trafficv1.DecodeResponse{ConnId: c.ConnId, Seq: c.Seq, Messages: []*trafficv1.DecoderMessage{{FromClient: c.FromClient, Payload: c.Data, ContentType: "application/test", TsUnixMicros: c.TsUnixMicros, Fields: map[string]string{"id": c.ConnId, "frame": c.WsFrame}}}}
+	}
+	panic("bad request")
+}
+func serve(t *testing.T, h *fakeHost) *grpc.ClientConn {
+	t.Helper()
+	listener := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer(grpc.MaxRecvMsgSize(MaxMessageBytes), grpc.MaxSendMsgSize(MaxMessageBytes))
+	trafficv1.RegisterDecoderServiceServer(server, h)
+	go func() { _ = server.Serve(listener) }()
+	conn, err := grpc.NewClient("passthrough:///decoder-test", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close(); server.Stop(); listener.Close() })
+	return conn
+}
+func clientFor(t *testing.T, h *fakeHost, timeout time.Duration) *Client {
+	t.Helper()
+	c, err := New(context.Background(), serve(t, h), timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+func nextRequest(t *testing.T, h *fakeHost) *trafficv1.DecodeRequest {
+	t.Helper()
+	select {
+	case r := <-h.requests:
+		return r
+	case <-time.After(2 * time.Second):
+		t.Fatal("host did not receive request")
+		return nil
+	}
+}
+func TestPublicAdapterMetadataAndClose(t *testing.T) {
+	h := newHost()
+	c := clientFor(t, h, time.Second)
+	if err := c.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	meta := decoders.ConnMeta{Transport: decoders.WS, Path: "/xmpp", Names: []decoders.Name{{Name: "tls.test", Source: "sni"}, {Name: "dns.test", Source: "dns"}, {Name: "example.test:443", Source: "authority"}}, ServerIP: "1.2.3.4", ServerPort: 443, ClientAddr: "client:123", FirstClientBytes: []byte("peek")}
+	ds := decoders.Match(meta)
+	if len(ds) != 1 {
+		t.Fatalf("match=%v", ds)
+	}
+	if !ds[0].AcceptsFrame("text") || ds[0].AcceptsFrame("binary") {
+		t.Fatal("ws_frames ignored")
+	}
+	session := ds[0].NewSession(meta)
+	open := nextRequest(t, h).GetOpen()
+	if open == nil || open.Decoder != "remote-test" || open.Conn.Path != "/xmpp" || open.Conn.ClientAddr != "client:123" || open.Conn.ServerIp != "1.2.3.4" || open.Conn.ServerPort != 443 || string(open.Conn.FirstClientBytes) != "peek" || len(open.Conn.Names) != 3 {
+		t.Fatalf("open=%v", open)
+	}
+	turn := decoders.Turn{FromClient: true, Data: []byte("payload"), TSUnixMicros: 123456}
+	msgs, err := session.Feed(turn, "text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || string(msgs[0].Payload) != "payload" || msgs[0].TSUnixMicros != 123456 || !msgs[0].FromClient || msgs[0].ContentType != "application/test" || msgs[0].Fields["frame"] != "text" {
+		t.Fatalf("messages=%+v", msgs)
+	}
+	chunk := nextRequest(t, h).GetChunk()
+	if chunk.Seq != 1 || chunk.WsFrame != "text" {
+		t.Fatal(chunk)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close := nextRequest(t, h).GetClose()
+	if close.Seq != 2 || close.ConnId != open.ConnId {
+		t.Fatal(close)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if h.streams.Load() != 1 {
+		t.Fatal("more than one multiplexed stream")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.sessions) != 0 || len(c.pending) != 0 {
+		t.Fatal("closed session retained")
+	}
+}
+func TestFeedUsesCompletingChunkTimestampWhenHostOmitsIt(t *testing.T) {
+	h := newHost()
+	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
+		for {
+			r, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			response := echo(r)
+			if r.GetChunk() != nil {
+				response.Messages[0].TsUnixMicros = 0
+				response.Messages = append(response.Messages, &trafficv1.DecoderMessage{TsUnixMicros: 7})
+				response.Error = "terminal"
+			}
+			if err := stream.Send(response); err != nil {
+				return err
+			}
+		}
+	}
+	c := clientFor(t, h, time.Second)
+	s := c.newSession("remote-test", decoders.ConnMeta{})
+	msgs, err := s.Feed(decoders.Turn{Data: []byte("completed"), TSUnixMicros: 123}, "")
+	if err == nil || len(msgs) != 2 || msgs[0].TSUnixMicros != 123 || msgs[1].TSUnixMicros != 7 {
+		t.Fatalf("messages=%+v err=%v", msgs, err)
+	}
+	if err := s.Close(); err == nil {
+		t.Fatal("terminal error not returned on close")
+	}
+}
+
+func TestConcurrentSessionsDemultiplexedOutOfOrder(t *testing.T) {
+	h := newHost()
+	const count = 40
+	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
+		var chunks []*trafficv1.DecodeRequest
+		for {
+			r, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if r.GetChunk() != nil {
+				chunks = append(chunks, r)
+				if len(chunks) < count {
+					continue
+				}
+				for i := len(chunks) - 1; i >= 0; i-- {
+					if err := stream.Send(echo(chunks[i])); err != nil {
+						return err
+					}
+				}
+				chunks = nil
+				continue
+			}
+			if err := stream.Send(echo(r)); err != nil {
+				return err
+			}
+		}
+	}
+	c := clientFor(t, h, 2*time.Second)
+	sessions := make([]decoders.Session, count)
+	for i := range sessions {
+		sessions[i] = c.newSession("remote-test", decoders.ConnMeta{})
+	}
+	var wg sync.WaitGroup
+	for i, s := range sessions {
+		wg.Add(1)
+		go func(i int, s decoders.Session) {
+			defer wg.Done()
+			data := fmt.Sprintf("session-%d", i)
+			msgs, err := s.Feed(decoders.Turn{Data: []byte(data), TSUnixMicros: int64(i)}, "")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if len(msgs) != 1 || string(msgs[0].Payload) != data || msgs[0].TSUnixMicros != int64(i) {
+				t.Errorf("wrong demux for %d: %+v", i, msgs)
+			}
+		}(i, s)
+	}
+	wg.Wait()
+	for _, s := range sessions {
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.streams.Load() != 1 {
+		t.Fatalf("streams=%d", h.streams.Load())
+	}
+}
+func TestConcurrentFeedsPreservePerSessionSequence(t *testing.T) {
+	h := newHost()
+	c := clientFor(t, h, time.Second)
+	s := c.newSession("remote-test", decoders.ConnMeta{})
+	nextRequest(t, h)
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := s.Feed(decoders.Turn{Data: []byte("x")}, ""); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	for seq := uint64(1); seq <= 30; seq++ {
+		if got := nextRequest(t, h).GetChunk().Seq; got != seq {
+			t.Fatalf("sequence got=%d want=%d", got, seq)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestConnectionErrorTerminalAndKeepsMessages(t *testing.T) {
+	h := newHost()
+	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
+		for {
+			r, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			response := echo(r)
+			if chunk := r.GetChunk(); chunk != nil && string(chunk.Data) == "boom" {
+				response.Error = "bad decoder\nstack"
+			}
+			if err := stream.Send(response); err != nil {
+				return err
+			}
+		}
+	}
+	c := clientFor(t, h, time.Second)
+	bad := c.newSession("remote-test", decoders.ConnMeta{})
+	good := c.newSession("remote-test", decoders.ConnMeta{})
+	msgs, err := bad.Feed(decoders.Turn{Data: []byte("boom")}, "")
+	if err == nil || !strings.Contains(err.Error(), "bad decoder") || len(msgs) != 1 {
+		t.Fatalf("messages=%v err=%v", msgs, err)
+	}
+	if _, err := bad.Feed(decoders.Turn{}, ""); err == nil {
+		t.Fatal("terminal session accepted feed")
+	}
+	if err := bad.Close(); err == nil {
+		t.Fatal("terminal error not returned on close")
+	}
+	if _, err := good.Feed(decoders.Turn{Data: []byte("ok")}, ""); err != nil {
+		t.Fatal("connection error killed shared stream", err)
+	}
+	if err := good.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestOpenErrorAndAckRequired(t *testing.T) {
+	for _, mode := range []string{"error", "no ack", "wrong seq"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHost()
+			h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
+				r, err := stream.Recv()
+				if err != nil {
+					return err
+				}
+				response := echo(r)
+				switch mode {
+				case "error":
+					response.Error = "open rejected"
+				case "wrong seq":
+					response.Seq = 1
+				case "no ack":
+					<-stream.Context().Done()
+					return stream.Context().Err()
+				}
+				if err := stream.Send(response); err != nil {
+					return err
+				}
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
+			c := clientFor(t, h, 80*time.Millisecond)
+			s := c.newSession("remote-test", decoders.ConnMeta{})
+			if _, err := s.Feed(decoders.Turn{}, ""); err == nil {
+				t.Fatal("open failure lost")
+			}
+		})
+	}
+}
+func TestTimeoutFailsAllSessionsAndNotifiesOnce(t *testing.T) {
+	h := newHost()
+	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
+		for {
+			r, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if r.GetChunk() != nil {
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
+			if err := stream.Send(echo(r)); err != nil {
+				return err
+			}
+		}
+	}
+	c := clientFor(t, h, 100*time.Millisecond)
+	var callbacks atomic.Int32
+	failure := make(chan error, 1)
+	c.SetFailureHandler(func(err error) { callbacks.Add(1); failure <- err })
+	sessions := make([]decoders.Session, 80)
+	for i := range sessions {
+		sessions[i] = c.newSession("remote-test", decoders.ConnMeta{})
+	}
+	var wg sync.WaitGroup
+	for _, s := range sessions {
+		wg.Add(1)
+		go func(s decoders.Session) {
+			defer wg.Done()
+			if _, err := s.Feed(decoders.Turn{Data: []byte("hang")}, ""); !errors.Is(err, ErrTimeout) {
+				t.Errorf("got %v, want timeout", err)
+			}
+		}(s)
+	}
+	wg.Wait()
+	select {
+	case err := <-failure:
+		if !errors.Is(err, ErrTimeout) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing lifecycle callback")
+	}
+	c.Close()
+	if callbacks.Load() != 1 {
+		t.Fatalf("callbacks=%d", callbacks.Load())
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pending) != 0 || len(c.sessions) != 0 {
+		t.Fatal("failed sessions retained")
+	}
+	if cap(c.queue) != QueueSize {
+		t.Fatal("queue not bounded")
+	}
+}
+func TestStreamLossFailsSessionsAndOfflineMatching(t *testing.T) {
+	h := newHost()
+	h.list.Decoders = append(h.list.Decoders, &trafficv1.DecoderDescriptor{Name: "rpc-test", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{NeedsRpc: true}}})
+	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
+		for {
+			r, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if r.GetChunk() != nil {
+				return status.Error(codes.Unavailable, "host exited")
+			}
+			if err := stream.Send(echo(r)); err != nil {
+				return err
+			}
+		}
+	}
+	c := clientFor(t, h, time.Second)
+	if err := c.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	s := c.newSession("remote-test", decoders.ConnMeta{})
+	other := c.newSession("remote-test", decoders.ConnMeta{})
+	if _, err := s.Feed(decoders.Turn{}, ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	if _, err := other.Feed(decoders.Turn{}, ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+	matches := decoders.Match(decoders.ConnMeta{Names: []decoders.Name{{Name: "example.test", Source: "sni"}}})
+	if len(matches) != 1 || matches[0].Name() != "remote-test" {
+		t.Fatalf("offline claims=%v", matches)
+	}
+	failed := matches[0].NewSession(decoders.ConnMeta{})
+	if _, err := failed.Feed(decoders.Turn{}, ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
+	h := newHost()
+	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Generation: "two", Decoders: []*trafficv1.DecoderDescriptor{{Name: "new", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{}}}}}, Stale: []string{"old"}}
+	c := clientFor(t, h, time.Second)
+	if err := c.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	before := c.Snapshot()
+	before.Decoders[0].Name = "mutated"
+	if c.Descriptors()[0].Name != "remote-test" {
+		t.Fatal("snapshot not cloned")
+	}
+	reply, err := c.Reload(context.Background())
+	if err != nil || len(reply.Stale) != 1 {
+		t.Fatal(reply, err)
+	}
+	if len(decoders.Match(decoders.ConnMeta{Names: []decoders.Name{{Name: "example.test", Source: "sni"}}})) != 1 {
+		t.Fatal("reload changed registry before Register")
+	}
+	if err := c.Register(); err != nil {
+		t.Fatal(err)
+	}
+	if got := decoders.Match(decoders.ConnMeta{}); len(got) != 1 || got[0].Name() != "new" {
+		t.Fatal(got)
+	}
+	if c.Snapshot().Generation != "two" {
+		t.Fatal("generation not updated")
+	}
+}
+func TestInvalidReloadKeepsPreviousSnapshot(t *testing.T) {
+	h := newHost()
+	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Decoders: []*trafficv1.DecoderDescriptor{{Name: "bad", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{PeekBytes: decoders.MaxPeek + 1}}}}}}
+	c := clientFor(t, h, time.Second)
+	if _, err := c.Reload(context.Background()); err == nil {
+		t.Fatal("invalid reload accepted")
+	}
+	if got := c.Snapshot(); got.Generation != "one" || got.Decoders[0].Name != "remote-test" {
+		t.Fatal("failed reload replaced snapshot", got)
+	}
+}
+
+func TestStartupValidationAndDetachedLifetime(t *testing.T) {
+	h := newHost()
+	ctx, cancel := context.WithCancel(context.Background())
+	c, err := New(ctx, serve(t, h), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cancel()
+	s := c.newSession("remote-test", decoders.ConnMeta{})
+	if _, err := s.Feed(decoders.Turn{}, ""); err != nil {
+		t.Fatal("startup cancellation killed lifetime", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []uint32{0, 2} {
+		bad := newHost()
+		bad.list.ApiVersion = version
+		if client, err := New(context.Background(), serve(t, bad), time.Second); err == nil {
+			client.Close()
+			t.Fatalf("version %d accepted", version)
+		}
+	}
+	bad := newHost()
+	bad.list.Decoders[0].Match[0].PeekBytes = decoders.MaxPeek + 1
+	if client, err := New(context.Background(), serve(t, bad), time.Second); err == nil {
+		client.Close()
+		t.Fatal("invalid descriptor accepted")
+	}
+}
+func TestChunkAndSessionLimits(t *testing.T) {
+	h := newHost()
+	c := clientFor(t, h, time.Second)
+	s := c.newSession("remote-test", decoders.ConnMeta{})
+	if _, err := s.Feed(decoders.Turn{Data: make([]byte, MaxChunkBytes+1)}, ""); err == nil {
+		t.Fatal("oversized chunk accepted")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	for i := 0; i < MaxSessions; i++ {
+		c.sessions[fmt.Sprintf("reserved-%d", i)] = nil
+	}
+	c.mu.Unlock()
+	rejected := c.newSession("remote-test", decoders.ConnMeta{})
+	if _, err := rejected.Feed(decoders.Turn{}, ""); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatal(err)
+	}
+}
+func TestRPCMatchUsesFullMetadataAndUnavailableFailsClosed(t *testing.T) {
+	h := newHost()
+	h.list.Decoders[0].Match = []*trafficv1.DecoderMatchRules{{NeedsRpc: true}}
+	h.match = func(r *trafficv1.DecoderMatchRequest) (*trafficv1.DecoderMatchResponse, error) {
+		return &trafficv1.DecoderMatchResponse{Matches: r.Conn.ClientAddr == "yes" && r.Conn.Path == "/right" && string(r.Conn.FirstClientBytes) == "peek"}, nil
+	}
+	c := clientFor(t, h, time.Second)
+	if err := c.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	for _, tc := range []struct {
+		client, path string
+		want         int
+	}{{"yes", "/right", 1}, {"no", "/right", 0}, {"yes", "/wrong", 0}} {
+		if got := len(decoders.Match(decoders.ConnMeta{Transport: decoders.WS, ClientAddr: tc.client, Path: tc.path, FirstClientBytes: []byte("peek")})); got != tc.want {
+			t.Fatalf("%+v got %d", tc, got)
+		}
+	}
+	c.Close()
+	if len(decoders.Match(decoders.ConnMeta{Transport: decoders.WS, ClientAddr: "yes", Path: "/right", FirstClientBytes: []byte("peek")})) != 0 {
+		t.Fatal("unavailable RPC matcher claimed")
+	}
+}

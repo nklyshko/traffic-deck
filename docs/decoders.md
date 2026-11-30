@@ -1,78 +1,142 @@
-# Custom protocol decoders
+# Custom decoders
 
-Non-HTTP binary protocols carried over TCP (e.g. MAX messenger, `ru.oneme`) are decoded
-by **compiled-in Go modules** under [`gateway/decoders/`](../gateway/decoders/)
-([ADR-0004](adr/0004-compiled-in-go-decoders.md)). Each decoder is its own package that
-self-registers via `init()`; the gateway blank-imports it in `cmd/gateway`. The decoder
-turns a connection's TLS-decrypted directional byte stream into message frames, surfaced
-as a synthetic flow with the WebSocket-style `M` message timeline. HTTP and
-custom-protocol flows coexist in one session.
+Custom TCP and WebSocket payload decoders run in a gateway-managed Python process. HTTP
+classification and declarative matching stay in Go; unmatched traffic never enters Python.
+See [ADR-0016](adr/0016-python-decoder-host.md) for the contract and failure model.
 
-Two paths produce the decrypted bytes:
+## Using decoders
 
-- **Live** (during capture, the default): fully in-process in Go — the gateway taps the
-  live pcap, reassembles TCP (`gopacket`, including the Android `NFLOG` link type), and
-  decrypts TLS (SSL 3.0 – TLS 1.3) from the key-log
-  ([`internal/tlsdecrypt`](../gateway/internal/tlsdecrypt/)), feeding the decoder as bytes
-  arrive — no `tshark` re-run. So MAX frames stream into the `M` timeline in real time.
-  **Verified end-to-end** on the Android `ru.oneme` (MAX) app: live TLS decryption +
-  decoding of MAX frames during capture.
-- **Batch**: `tshark -z follow,tls,raw` over each matched stream. Runs on pcap import,
-  `trafficdeck redecode --engine tshark`, `GATEWAY_TSHARK_VERIFY`, and on close when live
-  decode is off. A connection the live decryptor had to skip — one negotiating a version
-  or cipher suite it doesn't implement — is recovered by importing the session's
-  `capture.pcap` and `key.log` as a new session with `trafficdeck import --decoder tshark`
-  ([ADR-0009](adr/0009-native-live-decode-default.md#removing-the-batch-alternative)).
-  `redecode` replaces only a session's custom-protocol flows.
-
-## Writing one
-
-A decoder implements `decoders.Decoder` (`Name`, `Matches(StreamMeta)`, `NewSession`);
-the returned `Session` is a stateful framer — `Feed(fromClient, data) []Message` —
-that buffers a partial frame until the rest arrives, so it works fed all-at-once
-(batch) or incrementally (live). See `decoders/max` (MAX framing → LZ4 → MessagePack →
-JSON). Add one = add a package + a blank import + rebuild.
-
-### Header fields
-
-A `Message` carries `Fields map[string]string` — whatever this protocol's frame header
-holds that is worth showing beside the payload. MAX fills in its command, sequence number
-and opcode:
-
-```go
-Fields: map[string]string{
-    "max.cmd":    "Response(1)",   // Name(code) for a known code, the bare number otherwise
-    "max.seq":    "17",
-    "max.opcode": "Auth(19)",
-    "max.ver":    "10",
-}
-```
-
-MAX's opcode names come from two places, and the number is always shown beside the name
-because of it: seven are the protocol's own constants, and the rest were read off captured
-sessions by pairing each request shape with its response — `{chatIds[]}` answered by
-`{chats[]}` is `GetChats`. An opcode with no entry renders as `op0x1f4`, never as a
-plausible-looking guess.
-
-They travel to the viewer verbatim, are stored in the bundle beside the frame, become
-columns in the message timeline, and are filterable with `~meta max.cmd=Response`. Nothing
-outside the decoder interprets them, which is the point: a map rather than named fields,
-so one protocol's framing never becomes part of the record every other protocol is carried
-in. Namespace the keys with the decoder's name so two decoders in one session can't
-collide.
-
-A `Message` has **no opcode**. That column belongs to the transport and says what carried
-the row — `binary` for a WebSocket message, the decoder's name for a raw TCP stream, which
-has no frame types of its own. The protocol's own opcode is a field like any other. The two
-must stay apart: MAX carries an application-level ping inside binary frames, and if that
-were written into the opcode column, `~op ping` could no longer mean the RFC 6455 control
-frame — filters are case-insensitive, so `Ping` and `ping` would be indistinguishable.
+Installed TrafficDeck includes a prepared decoder host, but no protocol decoder packages.
+MAX is maintained separately as `trafficdeck-max-decoder` and must be enrolled explicitly.
+Normal startup does not invoke uv, install dependencies, or fetch repositories.
+`GATEWAY_DECODERS=off` disables custom decoders. A development build prepares its host as
+part of `make build`.
 
 ```sh
-# re-run custom decoders over an already-captured session (e.g. after adding a decoder)
-mise exec -- go -C gateway run ./cmd/gateway redecode <session-id>
+trafficdeck decoders list
+trafficdeck decoders add 'bip-decoder @ git+https://example.org/team/bip-decoder.git@v0.2.0'
+trafficdeck decoders add --editable /path/to/decoder-repository
+# For the separate MAX repository:
+trafficdeck decoders add --editable /path/to/traffic-deck-max-decoder
+trafficdeck decoders sync
+trafficdeck decoders update
+trafficdeck decoders reload
+trafficdeck decoders restart
 ```
 
-Decoding needs the connection's TLS to be decryptable from the capture's `key.log`
-(i.e. the app uses the system `libssl` the Android Frida hook logs) — verified working
-on `ru.oneme`.
+Package installation executes trusted third-party code. Install only packages and repositories
+you trust. Private Git repositories use your existing Git credential setup; do not put tokens
+or passwords into package URLs.
+
+`add` records the request in `$TRAFFIC_DECK_HOME/config.toml` and synchronizes it. `sync`
+applies configuration while preserving compatible locked versions; `update` explicitly
+refreshes versions/revisions. Both prepare a new environment before changing the active
+one. Use `--no-activate` with sync/update to prepare without contacting a running gateway.
+A prepared environment is used on the next matching gateway launch. Activation of a live
+host interrupts its existing decoder sessions; raw bytes and completed messages remain.
+
+```toml
+[decoders]
+packages = []
+editable = []
+dependencies = []
+```
+
+`packages` contains Python requirements (including Git URLs); `editable` contains absolute
+local project paths. `dependencies` supplies imports for standalone files under
+`$TRAFFIC_DECK_HOME/decoders/*.py`. Packaged decoders declare their own dependencies.
+Other TrafficDeck configuration is preserved by package commands.
+
+`reload` discovers additions without dependency installation. Changed code, helper modules,
+or removed implementations require `restart`. Adding dependencies requires `sync`, not just
+reload. The web/TUI decoder controls and MCP `list_decoders`/`reload_decoders` expose the same
+runtime status and discovery errors; mutating MCP control requires `MCP_READONLY=0`.
+
+Installed and development gateways share declarations, not mutable Python environments.
+Each runtime has separately locked generations under `$TRAFFIC_DECK_HOME/decoder-runtimes/`.
+A pending configuration does not replace a working generation on startup. If a new runtime
+has no prepared custom environment, it reports that sync is required and runs the default
+host with an empty protocol registry.
+No background package updates occur.
+
+## Authoring a decoder package
+
+Export the public SDK into your repository:
+
+```sh
+trafficdeck sdk export ./wheels --sdk decoders
+```
+
+The output is a pure-Python SDK wheel and a provenance/checksum manifest. Decoder authors do
+not need protobuf or a gRPC server. Installed SDK export copies prebuilt artifacts without
+network access; dev export builds from the checkout selected by the TrafficDeck executable.
+A conflicting previous export is refused rather than overwritten.
+
+```toml
+[project]
+name = "example-decoder"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["trafficdeck-decoder-sdk>=1.0,<2"]
+
+[project.entry-points."trafficdeck.decoders"]
+example = "example_decoder:ExampleDecoder"
+
+[tool.uv]
+find-links = ["wheels"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+```
+
+Your project can use `uv sync` and its own tests. The relative wheel directory avoids a
+dependency on an app-bundle or TrafficDeck source path. SDK test helpers exercise sessions
+in memory. Other build/test dependencies still need to be declared by your project.
+
+At runtime TrafficDeck supplies its exact SDK wheel satisfying your package's compatibility
+range. It does not use your development `.venv`, lockfile, or vendored test SDK. All external
+packages within one host share dependencies; incompatible dependency sets cannot currently
+run together. One package may export several entry points, and several repositories can be
+configured simultaneously.
+
+A standalone file instead exports `DECODERS = [ExampleDecoder]`; it uses the same SDK.
+Discovery loads built-ins, sorted package entry points, then sorted local files. Later
+names override earlier names with provenance logged. A bad import is reported separately
+from active decoders. Python SDK contract version 1 and host RPC contract version 1 are
+independent compatibility boundaries.
+
+## Matching and testing
+
+A decoder declares TCP/WS transports and `match_rules`. Host suffixes match at DNS label
+boundaries across SNI, authority, and inferred names. Prefix rules support offsets and masks;
+port and transport restrict the OR of identity rules. Code matching is opt-in with
+`needs_rpc`; it sees only connection metadata and bounded initial client bytes, not a
+provisional claim over an arbitrary stream. WebSocket data messages default to binary;
+a decoder must opt into text.
+
+```sh
+trafficdeck decoders test --pcap capture.pcap --keylog key.log --decoder max
+```
+
+The test command runs the native pipeline and prints messages without creating a stored
+session. `--decoder` restricts selection to that decoder. TLS must already be decryptable;
+application-level encryption keys are not supplied by the decoder SDK.
+
+## Failures and diagnostics
+
+`decoder_failed` identifies a claimed connection whose decoder raised an error, exceeded a
+limit/timeout, or lost its host. Completed messages and available raw bytes remain available.
+An unavailable host's cached declarative claims still identify failed connections. Code-only
+claims cannot be evaluated while it is down. Restart uses bounded exponential backoff and
+stops after five failures in ten minutes; explicit restart resets that limit.
+
+The host log is `decoders` in the gateway log catalog. `GATEWAY_DECODER_TIMEOUT` accepts a Go
+duration, default `10s`. `TRAFFICDECK_SERVICE_DECODERS` overrides the launcher for development.
+Decoders are trusted Python code, not sandboxed plugins.
+
+## Distribution note
+
+The SDK export mechanism does not grant redistribution rights. The repository currently has
+no declared software license; select a license before publishing SDK wheels or decoder
+repositories containing those wheels to other people.

@@ -288,9 +288,11 @@ func (s *server) rpcMethods() map[string]http.Handler {
 
 		"CheckUpdates": unary("CheckUpdates", c.CheckUpdates),
 
-		"ListServices": unary("ListServices", c.ListServices),
-		"StartService": unary("StartService", c.StartService),
-		"StopService":  unary("StopService", c.StopService),
-		"ListLogs":     unary("ListLogs", c.ListLogs),
+		"ListDecoders":   unary("ListDecoders", c.ListDecoders),
+		"ReloadDecoders": unary("ReloadDecoders", c.ReloadDecoders),
+		"ListServices":   unary("ListServices", c.ListServices),
+		"StartService":   unary("StartService", c.StartService),
+		"StopService":    unary("StopService", c.StopService),
+		"ListLogs":       unary("ListLogs", c.ListLogs),
 	}
 }

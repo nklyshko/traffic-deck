@@ -6,28 +6,23 @@ import (
 	"time"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
+	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlsdecrypt"
 )
 
-// fakeWSDecoder is a WebSocket binary decoder that claims only the test host, so it can't
-// interfere with other tests' connections.
-type fakeWSDecoder struct{}
-
-func (fakeWSDecoder) Name() string                     { return "fakews-test" }
-func (fakeWSDecoder) MatchesWS(m decoders.WSMeta) bool { return m.Host == "wsdec.test" }
-func (fakeWSDecoder) NewSession() decoders.Session     { return fakeWSSession{} }
-
 type fakeWSSession struct{}
 
-func (fakeWSSession) Feed(fromClient bool, data []byte) []decoders.Message {
-	return []decoders.Message{{FromClient: fromClient, Payload: append([]byte("D:"), data...),
-		Fields: map[string]string{"fake.op": "custom"}}}
+func (fakeWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	return []decoders.Message{{FromClient: turn.FromClient, Payload: append([]byte("D:"), turn.Data...),
+		Fields: map[string]string{"fake.op": "custom"}}}, nil
 }
+func (fakeWSSession) Close() error { return nil }
 
-// TestLiveWebSocketCustomDecoder checks that a registered WSDecoder reframes binary frames
-// on the live path (while text/control frames pass through raw).
 func TestLiveWebSocketCustomDecoder(t *testing.T) {
-	decoders.RegisterWS(fakeWSDecoder{})
+	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "fakews-test",
+		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_WS},
+		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"wsdec.test"}}}},
+		func(decoders.ConnMeta) decoders.Session { return fakeWSSession{} })
 
 	var mu sync.Mutex
 	var msgs []*Message

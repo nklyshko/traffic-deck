@@ -126,9 +126,11 @@ func loadFile() source {
 	}
 	s := make(source, len(raw))
 	for k, v := range raw {
-		// A nested table is not a setting — it's someone expecting sections we don't have.
 		if _, ok := v.(map[string]any); ok {
-			log.Printf("config: ignoring [%s] in %s: settings are flat, keyed by env var name", k, path)
+			// Decoder package declarations have their own parser and sync lifecycle.
+			if k != "decoders" {
+				log.Printf("config: ignoring [%s] in %s: settings are flat, keyed by env var name", k, path)
+			}
 			continue
 		}
 		s[strings.ToUpper(k)] = fmt.Sprint(v)

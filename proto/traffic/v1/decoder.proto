@@ -1,0 +1,79 @@
+syntax = "proto3";
+package traffic.v1;
+
+service DecoderService {
+  rpc ListDecoders(DecoderEmpty) returns (DecoderList);
+  rpc Match(DecoderMatchRequest) returns (DecoderMatchResponse);
+  rpc Decode(stream DecodeRequest) returns (stream DecodeResponse);
+  rpc Reload(DecoderEmpty) returns (DecoderReloadResponse);
+}
+message DecoderEmpty {}
+enum DecoderTransport { DECODER_TRANSPORT_TCP = 0; DECODER_TRANSPORT_WS = 1; }
+message DecoderName { string name = 1; string source = 2; }
+message DecoderConnMeta {
+  DecoderTransport transport = 1;
+  repeated DecoderName names = 2;
+  string server_ip = 3;
+  uint32 server_port = 4;
+  string client_addr = 5;
+  string path = 6;
+  bytes first_client_bytes = 7;
+}
+message DecoderPrefix { uint32 offset = 1; bytes magic = 2; bytes mask = 3; }
+message DecoderMatchRules {
+  repeated DecoderTransport transports = 1;
+  repeated string host = 2;
+  repeated string ip_prefix = 3;
+  repeated DecoderPrefix prefix = 4;
+  repeated string path_prefix = 5;
+  repeated uint32 port = 6;
+  bool needs_rpc = 7;
+  uint32 peek_bytes = 8;
+}
+message DecoderDescriptor {
+  string name = 1;
+  repeated DecoderTransport transports = 2;
+  repeated DecoderMatchRules match = 3;
+  repeated string ws_frames = 4;
+  string source = 5;
+}
+message DecoderDiagnostic { string source = 1; string name = 2; string error = 3; }
+message DecoderList {
+  uint32 api_version = 1;
+  repeated DecoderDescriptor decoders = 2;
+  repeated DecoderDiagnostic diagnostics = 3;
+  string runtime_id = 4;
+  string generation = 5;
+  bool running = 6;
+  string status = 7;
+}
+message DecoderMatchRequest { string decoder = 1; DecoderConnMeta conn = 2; }
+message DecoderMatchResponse { bool matches = 1; string error = 2; }
+message DecoderOpen { string conn_id = 1; string decoder = 2; DecoderConnMeta conn = 3; }
+message DecoderChunk {
+  string conn_id = 1;
+  uint64 seq = 2;
+  bool from_client = 3;
+  bytes data = 4;
+  int64 ts_unix_micros = 5;
+  string ws_frame = 6;
+}
+message DecoderClose { string conn_id = 1; uint64 seq = 2; }
+message DecodeRequest {
+  oneof op { DecoderOpen open = 1; DecoderChunk chunk = 2; DecoderClose close = 3; }
+}
+message DecoderMessage {
+  bool from_client = 1;
+  bytes payload = 2;
+  string content_type = 3;
+  int64 ts_unix_micros = 4;
+  map<string, string> fields = 5;
+}
+message DecodeResponse {
+  string conn_id = 1;
+  uint64 seq = 2;
+  repeated DecoderMessage messages = 3;
+  string error = 4;
+}
+message DecoderReloadResponse { DecoderList list = 1; repeated string stale = 2; }
+message ReloadDecodersRequest { bool restart = 1; string runtime_id = 2; bool activate = 3; }

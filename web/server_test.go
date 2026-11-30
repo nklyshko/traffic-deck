@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
@@ -59,8 +60,55 @@ func TestSanitizeFilename(t *testing.T) {
 
 type fakeControl struct {
 	trafficv1.ControlServiceClient
-	label string
-	log   *trafficv1.GetLogRequest
+	label         string
+	log           *trafficv1.GetLogRequest
+	decoderReload *trafficv1.ReloadDecodersRequest
+	decoderError  error
+}
+
+func (f *fakeControl) ListDecoders(context.Context, *trafficv1.Empty, ...grpc.CallOption) (*trafficv1.DecoderList, error) {
+	return &trafficv1.DecoderList{
+		RuntimeId: "runtime-a", Generation: "gen-1", Running: true, Status: "needs sync",
+		Decoders:    []*trafficv1.DecoderDescriptor{{Name: "xmpp", Source: "local:xmpp.py", Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP}}},
+		Diagnostics: []*trafficv1.DecoderDiagnostic{{Source: "local:bad.py", Error: "import failed"}},
+	}, f.decoderError
+}
+
+func (f *fakeControl) ReloadDecoders(ctx context.Context, req *trafficv1.ReloadDecodersRequest, opts ...grpc.CallOption) (*trafficv1.DecoderList, error) {
+	f.decoderReload = req
+	return f.ListDecoders(ctx, &trafficv1.Empty{}, opts...)
+}
+
+func TestDecoderManagementRoutes(t *testing.T) {
+	c := &fakeControl{}
+	h := testServer(c, &fakeViewer{})
+	w := post(h, "/api/rpc/ListDecoders", "application/json", `{}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	var got trafficv1.DecoderList
+	want, _ := c.ListDecoders(context.Background(), &trafficv1.Empty{})
+	if err := protojson.Unmarshal(w.Body.Bytes(), &got); err != nil || !proto.Equal(&got, want) {
+		t.Fatalf("list: %s (%v)", w.Body, err)
+	}
+	for _, body := range []string{`{}`, `{"restart":true,"runtimeId":"runtime-a","activate":true}`} {
+		w = post(h, "/api/rpc/ReloadDecoders", "application/json", body)
+		if w.Code != http.StatusOK || c.decoderReload == nil {
+			t.Fatalf("reload: %d %s", w.Code, w.Body)
+		}
+	}
+	if !c.decoderReload.Restart || !c.decoderReload.Activate || c.decoderReload.RuntimeId != "runtime-a" {
+		t.Fatalf("request: %v", c.decoderReload)
+	}
+	c.decoderReload = nil
+	if w = post(h, "/api/rpc/ReloadDecoders", "text/plain", `{}`); w.Code != http.StatusUnsupportedMediaType || c.decoderReload != nil {
+		t.Fatalf("content gate: %d", w.Code)
+	}
+	c.decoderError = status.Error(codes.FailedPrecondition, "runtime mismatch")
+	w = post(h, "/api/rpc/ReloadDecoders", "application/json", `{}`)
+	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "runtime mismatch") {
+		t.Fatalf("gateway error: %d %s", w.Code, w.Body)
+	}
 }
 
 func (f *fakeControl) SetSessionLabel(_ context.Context, in *trafficv1.SetSessionLabelRequest, _ ...grpc.CallOption) (*trafficv1.Empty, error) {

@@ -17,25 +17,25 @@ import (
 	"github.com/google/gopacket/pcapgo"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
+	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlsdecrypt"
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlstest"
 )
 
-// --- a trivial length-prefixed test protocol + decoder (registered for this test) ---
-
-type echoDecoder struct{}
-
-func (echoDecoder) Name() string { return "echotest" }
-func (echoDecoder) Matches(m decoders.StreamMeta) bool {
-	return bytes.Contains([]byte(m.SNI), []byte("echo"))
+func installEchoDecoder(t *testing.T) {
+	t.Helper()
+	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "echotest",
+		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
+		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"svc.echo.test", "svc.echo.nflog", "fixture.echo.test", "svc.echo.pktap", "svc.echo.pktapng"}}}},
+		func(decoders.ConnMeta) decoders.Session { return &echoSession{bufs: map[bool][]byte{}} })
 }
-func (echoDecoder) NewSession() decoders.Session { return &echoSession{bufs: map[bool][]byte{}} }
 
 type echoSession struct{ bufs map[bool][]byte }
 
-// Feed frames messages of [uint16 length][payload], buffering across calls.
-func (s *echoSession) Feed(fromClient bool, data []byte) []decoders.Message {
-	buf := append(s.bufs[fromClient], data...)
+func (s *echoSession) Close() error { return nil }
+func (s *echoSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	fromClient := turn.FromClient
+	buf := append(s.bufs[fromClient], turn.Data...)
 	var out []decoders.Message
 	for len(buf) >= 2 {
 		l := int(binary.BigEndian.Uint16(buf[:2]))
@@ -48,7 +48,7 @@ func (s *echoSession) Feed(fromClient bool, data []byte) []decoders.Message {
 		buf = buf[2+l:]
 	}
 	s.bufs[fromClient] = buf
-	return out
+	return out, nil
 }
 
 func frameMsg(p []byte) []byte {
@@ -60,7 +60,7 @@ func frameMsg(p []byte) []byte {
 // LiveDecode over it (gopacket reassembly + Go TLS decryption + decoder), asserting
 // the decoded messages match what was sent.
 func TestLiveDecodeEndToEnd(t *testing.T) {
-	decoders.Register(echoDecoder{})
+	installEchoDecoder(t)
 
 	clientMsgs := [][]byte{[]byte("alpha"), []byte("beta"), []byte("gamma")}
 	serverMsgs := [][]byte{[]byte("RESP-1"), bytes.Repeat([]byte("Z"), 40000)} // multi-record
@@ -178,7 +178,7 @@ func buildPcap(t *testing.T, c2s, s2c []byte) []byte {
 // TestLiveDecodeNFLOG is the Android path: the same TLS 1.3 echo exchange wrapped in
 // LINKTYPE_NFLOG records (as `tcpdump -i nflog:` produces), decoded by LiveDecode.
 func TestLiveDecodeNFLOG(t *testing.T) {
-	decoders.Register(echoDecoder{})
+	installEchoDecoder(t)
 	clientApp := frameMsg([]byte("ping"))
 	serverApp := append(frameMsg([]byte("pong")), frameMsg(bytes.Repeat([]byte("Q"), 20000))...)
 	c2s, s2c, keylog := tlstest.Exchange(t, "svc.echo.nflog", clientApp, serverApp)
@@ -370,21 +370,15 @@ func TestLiveDecodePlaintextHTTPReset(t *testing.T) {
 	}
 }
 
-// hostEchoDecoder is a custom raw-TCP decoder that claims a connection by its server
-// host (like MAX's 155.212.* match) rather than by content — used to prove that HTTP
-// traffic to such a host is still classified as HTTP, not swallowed by the decoder.
-type hostEchoDecoder struct{}
-
-func (hostEchoDecoder) Name() string                       { return "hostecho" }
-func (hostEchoDecoder) Matches(m decoders.StreamMeta) bool { return m.ServerHost == "203.0.113.9" }
-func (hostEchoDecoder) NewSession() decoders.Session       { return &echoSession{bufs: map[bool][]byte{}} }
-
 // TestClassifyPrefersHTTPOverHostCustomDecoder is the regression for the live-vs-batch
 // gap: a host that matches a raw-TCP custom decoder also serves plain HTTP/2 and HTTP/1.1
 // on other connections. Those must classify as HTTP (and emit flows), not be committed to
 // the custom decoder — which would frame none of their bytes and drop the flow.
 func TestClassifyPrefersHTTPOverHostCustomDecoder(t *testing.T) {
-	decoders.Register(hostEchoDecoder{})
+	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "hostecho",
+		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
+		Match:      []*trafficv1.DecoderMatchRules{{IpPrefix: []string{"203.0.113.9"}}}},
+		func(decoders.ConnMeta) decoders.Session { return &echoSession{bufs: map[bool][]byte{}} })
 	newStream := func() *tcpStream {
 		return &tcpStream{
 			lt:         &liveTCP{onFlow: func(*Flow, bool) {}, onMsg: func(*Message) {}},
@@ -478,7 +472,7 @@ func nflogWrap(ipPacket []byte) []byte {
 // wrapped in LINKTYPE_PKTAP records (as `tcpdump -i pktap,en0 -Q 'proc = "…"'` produces),
 // decoded by LiveDecode.
 func TestLiveDecodePKTAP(t *testing.T) {
-	decoders.Register(echoDecoder{})
+	installEchoDecoder(t)
 	clientApp := frameMsg([]byte("ping"))
 	serverApp := append(frameMsg([]byte("pong")), frameMsg(bytes.Repeat([]byte("Q"), 20000))...)
 	c2s, s2c, keylog := tlstest.Exchange(t, "svc.echo.pktap", clientApp, serverApp)
@@ -578,7 +572,7 @@ func pktapWrap(frame []byte) []byte {
 // for interfaces supporting the PKTAP data link type" — so this format is the live path,
 // and the classic-pcap case above is only for imported files.
 func TestLiveDecodePKTAPNg(t *testing.T) {
-	decoders.Register(echoDecoder{})
+	installEchoDecoder(t)
 	clientApp := frameMsg([]byte("ping"))
 	serverApp := append(frameMsg([]byte("pong")), frameMsg(bytes.Repeat([]byte("Q"), 20000))...)
 	c2s, s2c, keylog := tlstest.Exchange(t, "svc.echo.pktapng", clientApp, serverApp)

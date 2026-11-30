@@ -14,19 +14,13 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 )
 
-// pushWSDecoder is a WSDecoder claiming only the test host, so it can't affect other tests.
-type pushWSDecoder struct{}
-
-func (pushWSDecoder) Name() string                     { return "pushws-test" }
-func (pushWSDecoder) MatchesWS(m decoders.WSMeta) bool { return m.Host == "ws.custom.test" }
-func (pushWSDecoder) NewSession() decoders.Session     { return pushWSSession{} }
-
 type pushWSSession struct{}
 
-func (pushWSSession) Feed(fromClient bool, data []byte) []decoders.Message {
-	return []decoders.Message{{FromClient: fromClient, Payload: append([]byte("D:"), data...),
-		Fields: map[string]string{"pushws.op": "decoded"}}}
+func (pushWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	return []decoders.Message{{FromClient: turn.FromClient, Payload: append([]byte("D:"), turn.Data...),
+		Fields: map[string]string{"pushws.op": "decoded"}}}, nil
 }
+func (pushWSSession) Close() error { return nil }
 
 // fakePushStream is a minimal grpc.ClientStreamingServer[FlowBatch, PushAck] that replays
 // a fixed set of batches, then EOF.
@@ -112,10 +106,11 @@ func TestPushFlowsWithMessages(t *testing.T) {
 	}
 }
 
-// TestPushFlowsCustomWSDecode checks a registered WSDecoder reframes pushed binary frames,
-// storing the decoded payload with the original bytes in raw.
 func TestPushFlowsCustomWSDecode(t *testing.T) {
-	decoders.RegisterWS(pushWSDecoder{})
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "pushws-test",
+		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_WS},
+		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"ws.custom.test"}}}},
+		func(decoders.ConnMeta) decoders.Session { return pushWSSession{} })
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
 	if err != nil {

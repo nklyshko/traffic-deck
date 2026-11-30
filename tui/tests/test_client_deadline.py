@@ -49,3 +49,39 @@ async def test_long_running_calls_get_no_default_deadline():
                                    viewer_pb2.ListSessionsRequest())
     assert seen[b"/traffic.v1.ControlService/ImportCapture"] is None
     assert seen[b"/traffic.v1.ViewerService/ListSessions"] == client_mod.DEFAULT_UNARY_TIMEOUT
+
+
+async def test_decoder_control_round_trip():
+    from traffic.v1 import control_pb2_grpc, decoder_pb2 as dp
+
+    class Control(control_pb2_grpc.ControlServiceServicer):
+        request = None
+
+        async def ListDecoders(self, request, context):
+            return dp.DecoderList(running=True, runtime_id="runtime-a")
+
+        async def ReloadDecoders(self, request, context):
+            self.request = request
+            if request.runtime_id == "wrong":
+                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "runtime mismatch")
+            return dp.DecoderList(generation="new")
+
+    server = grpc.aio.server()
+    control = Control()
+    control_pb2_grpc.add_ControlServiceServicer_to_server(control, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    c = GatewayClient(f"127.0.0.1:{port}")
+    try:
+        assert (await c.list_decoders()).runtime_id == "runtime-a"
+        assert (await c.reload_decoders()).generation == "new"
+        assert not control.request.restart and not control.request.activate
+        await c.reload_decoders(restart=True, runtime_id="runtime-a", activate=True)
+        assert control.request == dp.ReloadDecodersRequest(
+            restart=True, runtime_id="runtime-a", activate=True)
+        with pytest.raises(grpc.aio.AioRpcError) as err:
+            await c.reload_decoders(runtime_id="wrong")
+        assert err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    finally:
+        await c.close()
+        await server.stop(0)

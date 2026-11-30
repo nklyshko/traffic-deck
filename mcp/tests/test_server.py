@@ -41,6 +41,8 @@ def test_write_tools_hidden_in_readonly_mode():
     names = {t.name for t in asyncio.run(S.mcp.list_tools())}
     assert S.READONLY is True
     assert "list_sessions" in names and "get_flow" in names
+    assert "list_decoders" in names
+    assert "reload_decoders" not in names
     assert "rename_session" not in names
     assert "set_session_group" not in names
     # Capture control is behind the same gate: these start real processes on the
@@ -66,7 +68,52 @@ def test_capture_tools_appear_once_writes_are_enabled():
                          env={**os.environ, "MCP_READONLY": "0"})
     names = set(json.loads(out.stdout))
     assert {"list_capture_sources", "describe_capture_source", "start_capture",
-            "stop_capture", "rename_session"} <= names
+            "stop_capture", "rename_session", "list_decoders", "reload_decoders"} <= names
+
+
+def test_decoder_tools_preserve_descriptors_diagnostics_and_runtime(monkeypatch):
+    import asyncio
+    from traffic.v1 import decoder_pb2 as dp
+
+    result = dp.DecoderList(
+        api_version=1, running=True, runtime_id="runtime-a", generation="gen-1",
+        status="configuration changed; sync required",
+        decoders=[dp.DecoderDescriptor(name="xmpp", source="local:xmpp.py",
+                    transports=[dp.DECODER_TRANSPORT_TCP, dp.DECODER_TRANSPORT_WS],
+                    match=[dp.DecoderMatchRules(host=["example.test"], needs_rpc=True)],
+                    ws_frames=["text"])],
+        diagnostics=[dp.DecoderDiagnostic(source="local:bad.py", error="import failed")])
+
+    class Fake:
+        async def list_decoders(self):
+            return result
+
+        async def reload_decoders(self, **kwargs):
+            self.request = kwargs
+            return result
+
+    fake = Fake()
+    monkeypatch.setattr(S, "client", lambda: fake)
+    out = asyncio.run(S.list_decoders())
+    assert out["runtime_id"] == "runtime-a" and out["running"] is True
+    assert out["generation"] == "gen-1" and "sync required" in out["status"]
+    assert out["decoders"][0]["transports"] == ["DECODER_TRANSPORT_TCP", "DECODER_TRANSPORT_WS"]
+    assert out["decoders"][0]["match"][0]["needs_rpc"] is True
+    assert out["diagnostics"][0]["error"] == "import failed"
+    assert asyncio.run(S.reload_decoders(True, "runtime-a", True)) == out
+    assert fake.request == {"restart": True, "runtime_id": "runtime-a", "activate": True}
+
+
+def test_decoder_tool_does_not_hide_gateway_errors(monkeypatch):
+    import asyncio
+
+    class Fake:
+        async def reload_decoders(self, **kwargs):
+            raise RuntimeError("host unavailable")
+
+    monkeypatch.setattr(S, "client", lambda: Fake())
+    with pytest.raises(RuntimeError, match="host unavailable"):
+        asyncio.run(S.reload_decoders())
 
 
 # --- capture control ------------------------------------------------------

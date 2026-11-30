@@ -32,6 +32,7 @@ esac
 DEFAULT_COMPONENTS="capture_chrome capture_firefox capture_mitmproxy capture_android tui mcp"
 [[ "$(uname -s)" = Darwin ]] && DEFAULT_COMPONENTS+=" capture_pktap"
 COMPONENTS="${COMPONENTS:-$DEFAULT_COMPONENTS}"
+[[ " $COMPONENTS " = *" decoder_host "* ]] || COMPONENTS+=" decoder_host"
 # Not PYTHON_VERSION: that name is commonly set already (Python's Docker images, CI), and
 # would silently pick the interpreter. An exact release, so two installs of one commit get
 # the same interpreter rather than whichever 3.12 the local uv knows of. That needs a uv
@@ -78,6 +79,8 @@ project_dir() {
   case "$1" in
     capture_*) echo "capture/$1" ;;
     proto) echo "proto/python" ;;
+    decoder_sdk) echo "decoders/sdk" ;;
+    decoder_host) echo "decoders/host" ;;
     *) echo "$1" ;;
   esac
 }
@@ -119,13 +122,12 @@ done
 mkdir -p "$stage/out/wheels" "$stage/out/requirements" "$stage/out/bin"
 # Every component needs the stubs and every capture app the SDK, so a filter can't leave
 # them out. pktap is built on capture_chrome's pickers, so it brings that wheel along.
-builds="proto capture_sdk $COMPONENTS"
+builds="proto capture_sdk decoder_sdk $COMPONENTS"
 [[ " $COMPONENTS " = *" capture_pktap "* && " $COMPONENTS " != *" capture_chrome "* ]] && builds+=" capture_chrome"
 for c in $builds; do
   dir="$stage/src/$(project_dir "$c")"
   [[ -d "$dir" ]] || die "unknown component: $c"
-  sed -i.orig "s/^version = \"0\.0\.0\"$/version = \"$version\"/" "$dir/pyproject.toml"
-  rm "$dir/pyproject.toml.orig"
+  uv run --no-project --python 3.12 python "$ROOT/scripts/stamp_version.py" "$dir/pyproject.toml" "$version" "$dirty"
 done
 for c in $builds; do
   dir="$stage/src/$(project_dir "$c")"
@@ -235,6 +237,7 @@ fill_venv() {
   local pkgs=("trafficdeck-${c//_/-}" trafficdeck-proto)
   [[ "$c" = capture_* ]] && pkgs+=(trafficdeck-capture-sdk)
   [[ "$c" = capture_pktap ]] && pkgs+=(trafficdeck-capture-chrome)
+  [[ "$c" = decoder_host ]] && pkgs+=(trafficdeck-decoder-sdk)
   # --no-index, or a same-named package on PyPI could stand in for a first-party wheel.
   uv pip install --quiet --compile-bytecode --python "$env/bin/python" --no-deps --no-index \
     --find-links "$PREFIX/wheels" "${pkgs[@]}"

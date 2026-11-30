@@ -8,6 +8,7 @@ package decode
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -37,22 +38,55 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			// custom protocol is still decoded — on the HTTP/1.1 upgrade flow, via the WS path.
 			continue
 		}
-		meta := decoders.StreamMeta{
-			ConnectionID: tcp,
-			ServerHost:   info.serverHost,
-			ServerPort:   info.serverPort,
-			SNI:          info.sni,
-		}
-		matched := decoders.Match(meta)
-		if len(matched) == 0 || info.tlsStreamIdx == "" {
+		meta := tcpConnMeta(info.sni, info.serverHost, info.serverPort, info.clientAddr)
+		if info.tlsStreamIdx == "" {
 			continue
 		}
 		turns, err := followTLSRaw(ctx, tsharkPath, pcapPath, keylogPath, info.tlsStreamIdx)
 		if err != nil || len(turns) == 0 {
 			continue
 		}
-		msgs := decoders.DecodeTurns(matched[0], turns)
-		if len(msgs) == 0 {
+		meta.ClientAddr = info.clientAddr
+		for _, turn := range turns {
+			if !turn.FromClient {
+				break
+			}
+			n := min(len(turn.Data), maxDecoderPeek-len(meta.FirstClientBytes))
+			meta.FirstClientBytes = append(meta.FirstClientBytes, turn.Data[:n]...)
+			if len(meta.FirstClientBytes) >= maxDecoderPeek {
+				break
+			}
+		}
+		matched := decoders.Match(meta)
+		if len(matched) == 0 {
+			continue
+		}
+		sess := matched[0].NewSession(meta)
+		var msgs []decoders.Message
+		var decErr error
+		if sess == nil {
+			decErr = errors.New("decoder returned nil session")
+		}
+		for _, turn := range CoalesceTurns(turns) {
+			if decErr != nil {
+				break
+			}
+			if turn.TSUnixMicros == 0 {
+				turn.TSUnixMicros = info.tsMicros
+			}
+			out, err := sess.Feed(turn, "")
+			msgs = append(msgs, out...)
+			if err != nil {
+				decErr = err
+				break
+			}
+		}
+		if sess != nil {
+			if err := sess.Close(); decErr == nil {
+				decErr = err
+			}
+		}
+		if len(msgs) == 0 && decErr == nil {
 			continue
 		}
 		f := customFlow(info, tcp, matched[0].Name())
@@ -66,6 +100,11 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			}
 		}
 		f.RequestBytes = uint64(len(f.RequestBody))
+		if decErr != nil {
+			u := DecoderFailure(f, matched[0].Name(), decErr)
+			u.SNI = info.sni
+			st.ds.Undecoded = append(st.ds.Undecoded, u)
+		}
 		st.ds.Flows = append(st.ds.Flows, f)
 		for _, m := range msgs {
 			st.ds.Messages = append(st.ds.Messages, &Message{

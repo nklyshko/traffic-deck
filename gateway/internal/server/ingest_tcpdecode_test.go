@@ -2,26 +2,42 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
 )
 
-// lineDecoder frames newline-terminated records; it claims only fake.test, by any of the
-// names a pushed flow can carry.
-type lineDecoder struct{}
-
-func (lineDecoder) Name() string { return "line" }
-func (lineDecoder) Matches(m decoders.StreamMeta) bool {
-	return m.SNI == "fake.test" || m.Host == "fake.test" || m.ServerHost == "198.51.100.9"
+func installPushedDecoder(t *testing.T, d *trafficv1.DecoderDescriptor, factory func(decoders.ConnMeta) decoders.Session) {
+	t.Helper()
+	if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{Descriptor: d, NewSession: factory}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := decoders.ReplaceRemote(nil); err != nil {
+			t.Error(err)
+		}
+	})
 }
-func (lineDecoder) NewSession() decoders.Session { return &lineSession{bufs: map[bool][]byte{}} }
+
+func installLineDecoder(t *testing.T) {
+	t.Helper()
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "line",
+		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
+		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"fake.test"}}, {IpPrefix: []string{"198.51.100.9"}}}},
+		func(decoders.ConnMeta) decoders.Session { return &lineSession{bufs: map[bool][]byte{}} })
+}
 
 type lineSession struct{ bufs map[bool][]byte }
 
-func (s *lineSession) Feed(fromClient bool, data []byte) []decoders.Message {
-	buf := append(s.bufs[fromClient], data...)
+func (s *lineSession) Close() error { return nil }
+func (s *lineSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	fromClient := turn.FromClient
+	buf := append(s.bufs[fromClient], turn.Data...)
 	var out []decoders.Message
 	for {
 		i := bytes.IndexByte(buf, '\n')
@@ -32,10 +48,176 @@ func (s *lineSession) Feed(fromClient bool, data []byte) []decoders.Message {
 		buf = buf[i+1:]
 	}
 	s.bufs[fromClient] = buf
-	return out
+	return out, nil
 }
 
-func init() { decoders.Register(lineDecoder{}) }
+type pushedPipelineSession struct {
+	turns    []decoders.Turn
+	frames   []string
+	closed   int
+	failAt   int
+	closeErr error
+	buffer   bool
+}
+
+func (s *pushedPipelineSession) Feed(turn decoders.Turn, frame string) ([]decoders.Message, error) {
+	turn.Data = append([]byte(nil), turn.Data...)
+	s.turns = append(s.turns, turn)
+	s.frames = append(s.frames, frame)
+	if len(s.turns) == s.failAt {
+		return nil, errors.New("feed failed\nstack")
+	}
+	if s.buffer {
+		return nil, nil
+	}
+	return []decoders.Message{{FromClient: turn.FromClient, TSUnixMicros: turn.TSUnixMicros, Payload: append([]byte("D:"), turn.Data...), Fields: map[string]string{"pipeline.field": "kept"}}}, nil
+}
+func (s *pushedPipelineSession) Close() error { s.closed++; return s.closeErr }
+
+func installPushedPipeline(t *testing.T, transport trafficv1.DecoderTransport, sess *pushedPipelineSession, meta *decoders.ConnMeta, text bool) {
+	t.Helper()
+	d := &trafficv1.DecoderDescriptor{Name: "pushed-pipeline", Transports: []trafficv1.DecoderTransport{transport}, Match: []*trafficv1.DecoderMatchRules{{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC!")}}}}}
+	if text {
+		d.WsFrames = []string{"text"}
+	}
+	installPushedDecoder(t, d, func(m decoders.ConnMeta) decoders.Session { *meta = m; return sess })
+}
+func pushPipelineMessage(id, opcode, payload string, ts int64, fromClient bool) *trafficv1.Message {
+	return &trafficv1.Message{FlowId: id, Opcode: opcode, TsUnixMicros: ts, FromClient: fromClient,
+		Payload: &trafficv1.Body{Content: &trafficv1.Body_Inline{Inline: []byte(payload)}, Size: uint64(len(payload))}}
+}
+
+func TestPushedConnMetaPreservesProvenanceAndEndpoint(t *testing.T) {
+	pf := pushedTCP("meta", "resolved.test:8443", "[2001:db8::44]:8443", map[string]string{tlsSNIKey: "tls.test", hostnameSourceKey: "dns"})
+	pf.SrcAddr = "[2001:db8::1]:1234"
+	m := pushedConnMeta(pf)
+	if m.Transport != decoders.TCP || m.ServerIP != "2001:db8::44" || m.ServerPort != 8443 || m.ClientAddr != pf.SrcAddr || !reflect.DeepEqual(m.Names, []decoders.Name{{Name: "tls.test", Source: "sni"}, {Name: "resolved.test", Source: "dns"}}) {
+		t.Fatalf("metadata %+v", m)
+	}
+	pf.DstAddr, pf.Authority = "unresolved.test:443", "192.0.2.44:443"
+	pf.Metadata = map[string]string{hostnameSourceKey: "ip"}
+	m = pushedConnMeta(pf)
+	if m.ServerIP != "" || len(m.Names) != 0 || decoderSNI(m) != "" || m.ServerPort != 443 {
+		t.Fatalf("hostname became IP or IP became name: %+v", m)
+	}
+}
+
+func TestPushedTCPNilSessionKeepsRawAndPersistsFailure(t *testing.T) {
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "nil-session",
+		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
+		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"nil.test"}}}},
+		func(decoders.ConnMeta) decoders.Session { return nil })
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	i := &Ingest{st: st}
+	pf := pushedTCP("nil-flow", "nil.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "nil.test"})
+	i.claimPushedTCP(pf, sid)
+	raw := &decode.Message{FlowID: pf.Id, FromClient: true, Payload: []byte("payload")}
+	if msgs := i.decodePushedMessage(raw); len(msgs) != 1 || msgs[0] != raw {
+		t.Fatal("nil session lost raw message")
+	}
+	aid, err := i.pushAnalysis(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := i.persistPushedDecoders(ctx, sid, aid, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	failures, err := st.ListUndecoded(ctx, sid)
+	if err != nil || len(failures) != 1 || failures[0].Reason != decode.UndecodedDecoderFailed || failures[0].SNI != "nil.test" {
+		t.Fatalf("nil session failure %+v err=%v", failures, err)
+	}
+}
+
+func TestPushedTCPPrefixReplayTimestampsAndFailurePersistence(t *testing.T) {
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	sess := &pushedPipelineSession{failAt: 3}
+	var meta decoders.ConnMeta
+	installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, sess, &meta, false)
+	pf := pushedTCP("prefix-flow", "192.0.2.44:443", "192.0.2.44:443", map[string]string{hostnameSourceKey: "ip", connOutcomeKey: "tcp_passthrough"})
+	pf.ConnectionId = "conn-prefix"
+	pf.SrcAddr = "192.0.2.1:1234"
+	for _, batch := range []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "MA", 10, true)}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "GIC!", 20, true)}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "bad", 30, false)}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "after", 40, true)}},
+	} {
+		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sess.closed != 0 {
+		t.Fatal("decoder closed at end of one-frame push RPC")
+	}
+	if string(meta.FirstClientBytes) != "MAGIC!" || len(meta.Names) != 0 || len(sess.turns) != 3 || sess.turns[0].TSUnixMicros != 10 || sess.turns[1].TSUnixMicros != 20 {
+		t.Fatalf("metadata/replay %+v %+v", meta, sess.turns)
+	}
+	if err := ing.persistPushedDecoders(ctx, sid, ing.pushAnalyses[sid], nil, true); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessages(ctx, sid, pf.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 4 || string(msgs[0].Payload.GetInline()) != "D:MA" || msgs[0].TsUnixMicros != 10 || string(msgs[2].Payload.GetInline()) != "bad" || string(msgs[3].Payload.GetInline()) != "after" {
+		t.Fatalf("messages %+v", msgs)
+	}
+	failures, err := st.ListUndecoded(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failures) != 1 || failures[0].Reason != decode.UndecodedDecoderFailed || failures[0].Detail != "pushed-pipeline: feed failed" || failures[0].BytesUp != 11 || failures[0].BytesDown != 3 {
+		t.Fatalf("failure %+v", failures)
+	}
+	up, _, err := st.GetBodyBytes(ctx, sid, pf.Id, false)
+	if err != nil || string(up) != "MAGIC!after" {
+		t.Fatalf("raw %q %v", up, err)
+	}
+	flow, err := st.GetFlow(ctx, sid, pf.Id)
+	if err != nil || flow.Protocol != "PUSHED-PIPELINE" || flow.Metadata[connOutcomeKey] != "" {
+		t.Fatalf("flow %+v %v", flow, err)
+	}
+	if sess.closed != 1 || len(ing.tcpStates) != 0 || len(ing.wsStates) != 0 {
+		t.Fatalf("teardown closed=%d states=%d/%d", sess.closed, len(ing.tcpStates), len(ing.wsStates))
+	}
+}
+
+func TestPushedWSTextPrefixCloseFailurePreservesBufferedRaw(t *testing.T) {
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	sess := &pushedPipelineSession{buffer: true, closeErr: errors.New("close failed\nstack")}
+	var meta decoders.ConnMeta
+	installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, sess, &meta, true)
+	pf := &trafficv1.Flow{Id: "ws-prefix", ConnectionId: "ws-conn", Protocol: "HTTP/1.1", Authority: "unrelated.test", Path: "/socket", Websocket: true, SrcAddr: "192.0.2.1:1234", DstAddr: "192.0.2.44:443"}
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "ping", "control", 1, true), pushPipelineMessage(pf.Id, "text", "MAGIC!partial", 2, true)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.turns) != 1 || sess.frames[0] != "text" || string(meta.FirstClientBytes) != "MAGIC!partial" || len(meta.Names) != 1 || meta.Names[0].Source == "sni" || sess.closed != 0 {
+		t.Fatalf("WS match/feed %+v %+v", meta, sess)
+	}
+	if err := ing.persistPushedDecoders(ctx, sid, ing.pushAnalyses[sid], nil, true); err != nil {
+		t.Fatal(err)
+	}
+	failures, err := st.ListUndecoded(ctx, sid)
+	if err != nil || len(failures) != 1 || failures[0].Detail != "pushed-pipeline: close failed" {
+		t.Fatalf("failure %+v %v", failures, err)
+	}
+	up, _, err := st.GetBodyBytes(ctx, sid, pf.Id, false)
+	if err != nil || string(up) != "MAGIC!partial" || sess.closed != 1 {
+		t.Fatalf("buffered raw %q close=%d %v", up, sess.closed, err)
+	}
+}
 
 func pushedTCP(id, authority, dst string, meta map[string]string) *trafficv1.Flow {
 	return &trafficv1.Flow{Id: id, Protocol: "TCP", Websocket: true, Authority: authority,
@@ -46,6 +228,7 @@ func pushedTCP(id, authority, dst string, meta map[string]string) *trafficv1.Flo
 // a decoder claims it by its SNI, by the name the source inferred, or by the address, and
 // the flow keeps the protocol's name — and loses its "undecoded" outcome — on every push.
 func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
+	installLineDecoder(t)
 	for _, tc := range []struct {
 		name string
 		pf   *trafficv1.Flow
@@ -78,17 +261,18 @@ func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
 // Chunks are framed per direction across pushes, as mitmproxy delivers a stream in
 // arbitrary pieces; an unclaimed connection is left to store its chunks raw.
 func TestPushedTCPChunksAreReframedPerDirection(t *testing.T) {
+	installLineDecoder(t)
 	i := &Ingest{}
 	i.claimPushedTCP(pushedTCP("a", "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"}))
-	if msgs, _, _ := i.decodePushedTCP("a", true, []byte("hel")); len(msgs) != 0 {
+	if msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", FromClient: true, Payload: []byte("hel")}); len(msgs) != 0 {
 		t.Fatalf("a partial record produced %d messages", len(msgs))
 	}
-	if msgs, _, _ := i.decodePushedTCP("a", false, []byte("pong\n")); len(msgs) != 1 || string(msgs[0].Payload) != "pong" {
+	if msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", Payload: []byte("pong\n")}); len(msgs) != 1 || string(msgs[0].Payload) != "pong" {
 		t.Fatalf("server record = %+v", msgs)
 	}
-	msgs, name, ok := i.decodePushedTCP("a", true, []byte("lo\nworld\n"))
-	if !ok || name != "line" || len(msgs) != 2 || string(msgs[0].Payload) != "hello" || string(msgs[1].Payload) != "world" {
-		t.Fatalf("client records = %+v (decoder %q, ok %v)", msgs, name, ok)
+	msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", FromClient: true, Payload: []byte("lo\nworld\n")})
+	if len(msgs) != 2 || msgs[0].Opcode != "line" || string(msgs[0].Payload) != "hello" || string(msgs[1].Payload) != "world" {
+		t.Fatalf("client records = %+v", msgs)
 	}
 
 	other := pushedTCP("z", "mtalk.google.com", "142.250.1.1:5228", map[string]string{tlsSNIKey: "mtalk.google.com"})
@@ -96,7 +280,8 @@ func TestPushedTCPChunksAreReframedPerDirection(t *testing.T) {
 	if other.Protocol != "TCP" {
 		t.Fatalf("unclaimed flow became %q", other.Protocol)
 	}
-	if _, _, ok := i.decodePushedTCP("z", true, []byte("x\n")); ok {
+	raw := &decode.Message{FlowID: "z", FromClient: true, Payload: []byte("x\n")}
+	if msgs := i.decodePushedMessage(raw); len(msgs) != 1 || msgs[0] != raw {
 		t.Fatal("an unclaimed connection's chunk was decoded")
 	}
 }

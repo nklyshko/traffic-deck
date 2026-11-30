@@ -1,32 +1,11 @@
 package decode
 
 import (
-	"encoding/binary"
 	"encoding/hex"
-	"strings"
 	"testing"
 
-	"github.com/vmihailenco/msgpack/v5"
-
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
-	_ "github.com/nklyshko/traffic-deck/gateway/decoders/max" // register the MAX decoder
 )
-
-// maxFrame builds a plain (uncompressed) MAX frame over a msgpack body.
-func maxFrame(t *testing.T, cmd byte, opcode uint16, body interface{}) []byte {
-	t.Helper()
-	payload, err := msgpack.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := make([]byte, 10)
-	h[0] = 1
-	h[1] = cmd
-	binary.BigEndian.PutUint16(h[2:4], 1) // seq
-	binary.BigEndian.PutUint16(h[4:6], opcode)
-	binary.BigEndian.PutUint32(h[6:10], uint32(len(payload))) // comp flag 0
-	return append(h, payload...)
-}
 
 func bytesEqual(a, b []byte) bool {
 	if len(a) != len(b) {
@@ -42,8 +21,8 @@ func bytesEqual(a, b []byte) bool {
 
 // parseFollowRaw turns tshark follow output into directional turns.
 func TestParseFollowRaw(t *testing.T) {
-	c := maxFrame(t, 1, 0x1, "hi") // client->server (non-indented)
-	s := maxFrame(t, 2, 0x2, "yo") // server->client (tab-indented)
+	c := frameMsg([]byte("hi")) // client->server (non-indented)
+	s := frameMsg([]byte("yo")) // server->client (tab-indented)
 	out := "\n" +
 		"===================================================================\n" +
 		"Follow: tls,raw\n" +
@@ -108,22 +87,36 @@ func TestCustomFlowCarriesStreamTimestamp(t *testing.T) {
 	}
 }
 
-// parsed turns feed the registered MAX decoder end to end.
-func TestParsedTurnsDecodeMAX(t *testing.T) {
-	frame := maxFrame(t, 5, 0x10, map[string]interface{}{"hello": "world"})
+// Keep transport framing independent from the Python MAX implementation and its oracle.
+func TestParsedTurnsDecodeCustomFixture(t *testing.T) {
+	installEchoDecoder(t)
+	frame := frameMsg([]byte(`{"hello":"world"}`))
 	out := "Node 0: a\nNode 1: b\n" + hex.EncodeToString(frame) + "\n"
 	turns := parseFollowRaw(out)
 
-	d := decoders.Match(decoders.StreamMeta{SNI: "api.oneme.ru"})
+	meta := tcpConnMeta("fixture.echo.test", "192.0.2.10", "443", "192.0.2.1:1234")
+	d := decoders.Match(meta)
 	if len(d) == 0 {
-		t.Fatal("MAX decoder not registered/matched")
+		t.Fatal("fixture decoder not registered/matched")
 	}
-	msgs := decoders.DecodeTurns(d[0], turns)
+	sess := d[0].NewSession(meta)
+	t.Cleanup(func() {
+		if err := sess.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var msgs []decoders.Message
+	for _, turn := range turns {
+		out, err := sess.Feed(turn, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs = append(msgs, out...)
+	}
 	if len(msgs) != 1 {
 		t.Fatalf("decode: n=%d", len(msgs))
 	}
-	if msgs[0].Fields["max.opcode"] != "op0x10" ||
-		!strings.Contains(string(msgs[0].Payload), `"hello":"world"`) {
+	if msgs[0].Fields["echo.op"] != "echo" || string(msgs[0].Payload) != `{"hello":"world"}` {
 		t.Fatalf("msg = %+v", msgs[0])
 	}
 }

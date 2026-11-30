@@ -455,6 +455,7 @@ class SessionsScreen(Screen):
         Binding("a", "new_capture", "Capture"),
         Binding("s", "stop_capture", "Stop"),
         Binding("X", "toggle_mcp", "MCP"),
+        Binding("S", "services", "Services"),
         Binding("L", "logs", "Logs"),
         Binding("U", "check_updates", "Updates"),
         Binding("r", "refresh", "Refresh"),
@@ -556,6 +557,9 @@ class SessionsScreen(Screen):
         else:
             info = await self.app.client.start_service("mcp")
             self.notify(f"MCP server listening at {info.url} — {info.detail}", timeout=10)
+
+    def action_services(self) -> None:
+        self.app.push_screen(ServicesScreen())
 
     def action_logs(self) -> None:
         """Open the log browser: the gateway's own log and each spawned child's."""
@@ -3103,6 +3107,130 @@ def _fmt_size(n: int) -> str:
             return f"{int(size)}{unit}" if unit == "B" else f"{size:.1f}{unit}"
         size /= 1024
     return f"{size:.1f}G"
+
+
+class ServicesScreen(Screen):
+    """Decoder host management never installs or syncs package dependencies."""
+
+    BINDINGS = [
+        Binding("escape", "app.pop_screen", "Back", show=False),
+        Binding("r", "refresh", "Refresh"),
+        Binding("l", "reload", "Reload decoders"),
+        Binding("R", "restart", "Restart host"),
+    ]
+    DEFAULT_CSS = """
+    ServicesScreen #service-settings { padding: 1 2; }
+    ServicesScreen Static { height: auto; margin-bottom: 1; }
+    ServicesScreen #decoder-actions { height: 3; margin-bottom: 1; }
+    ServicesScreen Button { margin-right: 1; }
+    ServicesScreen #decoders { height: auto; max-height: 16; margin-bottom: 1; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._busy = False
+        self._loaded = False
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with VerticalScroll(id="service-settings"):
+            yield Static("Loading services…", id="service-status", markup=False)
+            yield Static("Decoders", classes="section-title")
+            yield Static("Loading decoder state…", id="decoder-status", markup=False)
+            yield Static("", id="decoder-error", markup=False)
+            with Horizontal(id="decoder-actions"):
+                yield Button("Refresh (r)", id="decoder-refresh")
+                yield Button("Reload (l)", id="decoder-reload")
+                yield Button("Restart (R)", id="decoder-restart", variant="error")
+            table = NavDataTable(id="decoders", cursor_type="row")
+            table.add_columns("Decoder", "Transports", "Source", "WS frames")
+            yield table
+            yield Static("", id="decoder-diagnostics", markup=False)
+            yield Static("Reload adds new names; changed modules need a restart. "
+                         "Package changes require an explicit CLI sync.", markup=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.title = "TrafficDeck"
+        self.sub_title = "services"
+        self.load_services()
+        self.load_decoders()
+
+    @work(exclusive=True, group="service-status")
+    async def load_services(self) -> None:
+        try:
+            services = await self.app.client.list_services()
+            text = "\n".join(f"{s.label or s.name}: {'running' if s.running else 'stopped'}"
+                             f" — {s.detail}" for s in services) or "No services."
+        except Exception as exc:  # noqa: BLE001
+            text = f"Services unavailable: {rpc_message(exc)}"
+        self.query_one("#service-status", Static).update(Text(text))
+
+    def action_refresh(self) -> None:
+        self.load_services()
+        if not self._busy:
+            self.load_decoders()
+
+    def action_reload(self) -> None:
+        if not self._busy:
+            self.load_decoders(reload=True)
+
+    @work(group="decoder-confirm")
+    async def action_restart(self) -> None:
+        if self._busy:
+            return
+        confirmed = await self.app.push_screen_wait(ConfirmScreen(
+            "Restart the decoder host? Active decoder connections will fail. "
+            "The prepared environment stays the same; dependencies are not synced."))
+        if confirmed and not self._busy:
+            self.load_decoders(reload=True, restart=True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "decoder-refresh":
+            self.action_refresh()
+        elif event.button.id == "decoder-reload":
+            self.action_reload()
+        elif event.button.id == "decoder-restart":
+            self.action_restart()
+
+    @work(exclusive=True, group="decoder-load")
+    async def load_decoders(self, reload: bool = False, restart: bool = False) -> None:
+        self._busy = True
+        for button in self.query("#decoder-actions Button"):
+            button.disabled = True
+        error = self.query_one("#decoder-error", Static)
+        error.update(Text("Restarting decoder host…" if restart else "Loading decoder state…"))
+        try:
+            result = (await self.app.client.reload_decoders(restart=restart) if reload
+                      else await self.app.client.list_decoders())
+            status = (f"{'running' if result.running else 'stopped'} — {result.status}\n"
+                      f"Runtime: {result.runtime_id or '—'}\n"
+                      f"Generation: {result.generation or '—'}")
+            self.query_one("#decoder-status", Static).update(Text(status))
+            table = self.query_one("#decoders", DataTable)
+            table.clear()
+            for d in result.decoders:
+                transports = ", ".join({0: "TCP", 1: "WS"}.get(t, str(t)) for t in d.transports)
+                table.add_row(Text(d.name), transports, Text(d.source), ", ".join(d.ws_frames))
+            diagnostics = "\n".join(
+                f"{d.name or 'Discovery'} · {d.source}: {d.error}" for d in result.diagnostics)
+            self.query_one("#decoder-diagnostics", Static).update(Text(
+                ("Discovery diagnostics\n" + diagnostics) if diagnostics else "No discovery diagnostics."))
+            if not result.decoders:
+                status += "\nNo custom decoders loaded."
+                self.query_one("#decoder-status", Static).update(Text(status))
+            self._loaded = True
+            error.update("")
+        except Exception as exc:  # noqa: BLE001
+            if not self._loaded:
+                self.query_one("#decoder-status", Static).update("Decoder state unavailable.")
+            error.update(Text(f"Decoder request failed: {rpc_message(exc)}. "
+                              + ("Last loaded state is shown. " if self._loaded else "")
+                              + "Refresh to retry.", style="red"))
+        finally:
+            self._busy = False
+            for button in self.query("#decoder-actions Button"):
+                button.disabled = False
 
 
 class LogsScreen(Screen):

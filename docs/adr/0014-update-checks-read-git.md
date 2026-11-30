@@ -48,8 +48,8 @@ RPC.** The manifest is already how a module describes itself declaratively, and 
 readable whether or not the module is running:
 
     name = "acme"
-    source_dir  = "/home/you/src/acme"
-    update_hint = "run ~/src/acme/update.sh"
+    source_dir  = "/path/to/acme"
+    update_hint = "run /path/to/acme/update.sh"
 
 `update_hint` is free text shown with the notification, because *how* to update is
 module-specific: a bundle install is updated by its `update.sh`, a lone checkout by

@@ -25,7 +25,7 @@ Decode custom protocols live **in-process in Go**, with no tshark re-run:
    schedule; AES-128/256-GCM and ChaCha20-Poly1305; handshake records are skipped by
    trying the application traffic secret and ignoring AEAD failures).
 4. Feed each matched connection's decrypted bytes to the decoder's stateful `Session`
-   ([0004](0004-compiled-in-go-decoders.md)), emitting frames through the same live path
+   (originally ADR-0004, now [replaced by 0016](0016-python-decoder-host.md#replaced-decision-adr-0004)), emitting frames through the same live path
    as WebSocket.
 
 The whole live pipeline is gated by `GATEWAY_LIVE_DECODE` (default on); when off,

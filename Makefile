@@ -1,7 +1,7 @@
 # Build/run helpers for the TrafficDeck gateway. The toolchain is mise-managed (`go`,
 # `buf`, …); run `mise install` once if it's missing. The generated gRPC stubs are
-# committed, so `make build` needs only the Go toolchain — regenerate with `make gen`
-# after editing proto/.
+# committed; regenerate with `make gen` after editing proto/. Building also prepares the
+# Python decoder host through uv; an installed host needs no uv at runtime.
 #
 #   make            build the gateway and web viewer -> ./trafficdeck ./trafficdeck-web
 #   make run        build + run the gateway server
@@ -30,9 +30,11 @@ PKTAP_CMD   ?= $(if $(wildcard $(PKTAP_INSTALLED)),trafficdeck pktap,$(CURDIR)/c
 
 .PHONY: build web-ui run test vet gen clean help install install-pktap
 
-build: web-ui ## build the gateway and web viewer binaries
+build: web-ui ## build the gateway, decoder host and web viewer binaries
 	@echo "==> building $(GATEWAY_BIN) (a first build can take minutes)"
 	@cd $(GATEWAY_DIR) && $(GO) build -o ../$(GATEWAY_BIN) ./cmd/gateway
+	@echo "==> preparing the development decoder host"
+	@./$(GATEWAY_BIN) decoders sync --no-activate
 	@echo "==> building $(WEB_BIN)"
 	@cd $(WEB_DIR) && $(GO) build -o ../$(WEB_BIN) .
 	@echo "==> done: ./$(GATEWAY_BIN) ./$(WEB_BIN)"
@@ -51,9 +53,11 @@ web-ui: ## build the SPA bundle embedded in the web viewer
 run: build ## build, then run the gateway server
 	./$(GATEWAY_BIN) serve
 
-test: ## run the gateway and web viewer test suites
+test: ## run the gateway, decoder SDK/host and web viewer test suites
 	cd $(GATEWAY_DIR) && $(GO) test ./...
 	cd $(WEB_DIR) && $(GO) test ./...
+	uv run --directory decoders/sdk --locked --group dev python -m pytest
+	uv run --directory decoders/host --locked --group dev python -m pytest
 
 vet: ## go vet the gateway and web viewer
 	cd $(GATEWAY_DIR) && $(GO) vet ./...
