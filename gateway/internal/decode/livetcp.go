@@ -1,6 +1,6 @@
 package decode
 
-// Live decoding, fully in-process in Go and authoritative by default. Instead of
+// Live decoding is authoritative by default. Instead of
 // re-running `tshark -z follow,tls,raw` over the growing capture, we tap the same live
 // pcap byte stream, reassemble TCP with gopacket, decrypt TLS from the key-log
 // (internal/tlsdecrypt: SSL 3.0 – TLS 1.3), and feed each connection's decrypted
@@ -16,6 +16,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -168,6 +169,8 @@ type Sinks struct {
 	OnFlow      func(*Flow, bool)
 	OnMsg       func(*Message)
 	OnUndecoded func(*UndecodedConn)
+	// CoarseCustom batches adjacent TCP segments for finite imports, not live captures.
+	CoarseCustom bool
 }
 
 // LiveDecode reads a live pcap byte stream from r, reassembles TCP and QUIC, decrypts TLS
@@ -186,12 +189,13 @@ func LiveDecode(r io.Reader, keylogPath string, sinks Sinks) error {
 		onUndecoded = func(*UndecodedConn) {}
 	}
 	lt := &liveTCP{
-		keylog:      tlsdecrypt.NewKeylog(keylogPath),
-		onFlow:      sinks.OnFlow,
-		onMsg:       onMsg,
-		onUndecoded: onUndecoded,
-		quic:        map[string]*quicConnState{},
-		udp:         map[string]*udpConv{},
+		keylog:       tlsdecrypt.NewKeylog(keylogPath),
+		onFlow:       sinks.OnFlow,
+		onMsg:        onMsg,
+		onUndecoded:  onUndecoded,
+		coarseCustom: sinks.CoarseCustom,
+		quic:         map[string]*quicConnState{},
+		udp:          map[string]*udpConv{},
 	}
 	asm := reassembly.NewAssembler(reassembly.NewStreamPool(lt))
 	linkType := reader.LinkType()
@@ -304,12 +308,13 @@ func packetOf(data []byte, linkType gplayers.LinkType, rawLinkType uint32) gopac
 
 // liveTCP is the gopacket StreamFactory: shared key-log + sinks for all connections.
 type liveTCP struct {
-	keylog      *tlsdecrypt.Keylog
-	onFlow      func(*Flow, bool)
-	onMsg       func(*Message)
-	onUndecoded func(*UndecodedConn)
-	quic        map[string]*quicConnState // QUIC connections keyed by canonical UDP 4-tuple
-	udp         map[string]*udpConv       // non-QUIC UDP conversations, same key
+	keylog       *tlsdecrypt.Keylog
+	onFlow       func(*Flow, bool)
+	onMsg        func(*Message)
+	onUndecoded  func(*UndecodedConn)
+	coarseCustom bool
+	quic         map[string]*quicConnState // QUIC connections keyed by canonical UDP 4-tuple
+	udp          map[string]*udpConv       // non-QUIC UDP conversations, same key
 
 	// curOffset is the capture offset of the packet being processed, which a connection
 	// first seen on it keeps as where to read it back from. Packet loop only.
@@ -463,10 +468,14 @@ type tcpStream struct {
 	sess        decoders.Session
 	decName     string // the decoder framing this stream; the row's Opcode, there being no
 	//                    transport frame type on a raw TCP stream
-	flow     *Flow
-	httpSess *httpStream
-	h2Sess   *h2Stream
-	preBuf   []appChunk // decrypted bytes buffered until classification (needs client bytes)
+	flow          *Flow
+	httpSess      *httpStream
+	h2Sess        *h2Stream
+	preBuf        []appChunk // decrypted bytes buffered until classification
+	peek          []byte
+	preBytes      int
+	decErr        error
+	customPending decoders.Turn
 
 	// HTTP CONNECT proxy tunnel: while inConnect, bytes are the plaintext handshake to the
 	// proxy (buffered here until complete); after a 2xx the connection restarts decoding the
@@ -680,6 +689,23 @@ func parseStatusCode(head []byte) int {
 }
 
 func (s *tcpStream) ReassemblyComplete(_ reassembly.AssemblerContext) bool {
+	if !s.decided && len(s.preBuf) > 0 {
+		s.releasePeek()
+	}
+	s.flushCustom()
+	if s.sess != nil {
+		if err := s.sess.Close(); err != nil && s.decErr == nil {
+			s.decErr = err
+		}
+	}
+	if s.decErr != nil {
+		if !s.flowEmitted {
+			s.lt.onFlow(s.flow, true)
+			s.flowEmitted = true
+		}
+		s.flow.Error = decoderError(s.decName, s.decErr)
+		s.lt.undecoded(s, UndecodedDecoderFailed, s.flow.Error)
+	}
 	if s.httpSess != nil {
 		s.httpSess.close() // EOF the HTTP parser goroutines so they drain + exit
 	}
@@ -757,24 +783,65 @@ func (s *tcpStream) onApp(fromClient bool, plain []byte) {
 		return
 	}
 	if !s.decided {
-		// Buffer (copy: the decryptor reuses its plaintext buffer). Classification needs
-		// the first client bytes — to match a custom decoder and to spot an HTTP/2 preface.
-		s.preBuf = append(s.preBuf, appChunk{fromClient, append([]byte(nil), plain...), s.curTS})
-		if !fromClient {
+		// Only the peek is held; a large decrypted record must not grow this window.
+		n := min(len(plain), maxDecoderPeek-s.preBytes)
+		if n > 0 {
+			s.preBuf = append(s.preBuf, appChunk{fromClient, append([]byte(nil), plain[:n]...), s.curTS})
+			s.preBytes += n
+			if fromClient {
+				s.peek = append(s.peek, plain[:n]...)
+			}
+		}
+		http := bytes.HasPrefix(s.peek, []byte("PRI * HTTP/2.0\r\n")) || looksLikeHTTP1Request(s.peek)
+		if fromClient && !http && s.preBytes < maxDecoderPeek &&
+			(httpPrefixPending(s.peek) || len(s.peek) < max(1, decoderPeekBytes())) {
 			return
 		}
-		s.classify(plain)
-		buffered := s.preBuf
-		s.preBuf = nil
-		cur := s.curTS
-		for _, c := range buffered {
-			s.curTS = c.ts // dispatch reads curTS (into the byteStreams), so restore each chunk's
-			s.dispatch(c.fromClient, c.data)
+		s.releasePeek()
+		if n < len(plain) {
+			s.dispatch(fromClient, plain[n:])
 		}
-		s.curTS = cur
 		return
 	}
 	s.dispatch(fromClient, plain)
+}
+
+func (s *tcpStream) releasePeek() {
+	if s.decided {
+		return
+	}
+	cur := s.curTS
+	if len(s.preBuf) > 0 {
+		s.curTS = s.preBuf[0].ts
+	}
+	s.classify(s.peek)
+	buffered := s.preBuf
+	s.preBuf, s.peek, s.preBytes = nil, nil, 0
+	for _, c := range buffered {
+		s.curTS = c.ts
+		s.dispatch(c.fromClient, c.data)
+	}
+	s.curTS = cur
+}
+
+// A fragmented request line must not become a custom protocol just because a host
+// rule matches before the HTTP version arrives.
+func httpPrefixPending(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	if bytes.HasPrefix([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), b) {
+		return true
+	}
+	for _, method := range http1Methods {
+		if bytes.HasPrefix(method, b) {
+			return true
+		}
+		if bytes.HasPrefix(b, method) && !bytes.Contains(b, []byte("\n")) && !bytes.Contains(b, []byte(" HTTP/1.")) {
+			return true
+		}
+	}
+	return false
 }
 
 // classify decides how to decode the connection from its first decrypted client bytes.
@@ -803,10 +870,13 @@ func (s *tcpStream) classify(firstClient []byte) {
 		s.isHTTP = true
 		return
 	}
-	if m := decoders.Match(decoders.StreamMeta{
-		ServerHost: s.serverHost, ServerPort: s.serverPort, SNI: s.conn.SNI(),
-	}); len(m) > 0 {
-		s.sess, s.decName = m[0].NewSession(), m[0].Name()
+	meta := tcpConnMeta(s.conn.SNI(), s.serverHost, s.serverPort, s.clientAddr)
+	meta.FirstClientBytes = firstClient
+	if m := decoders.Match(meta); len(m) > 0 {
+		s.sess, s.decName = m[0].NewSession(meta), m[0].Name()
+		if s.sess == nil {
+			s.decErr = errors.New("decoder returned nil session")
+		}
 		s.flow = customFlowMeta(s.conn.SNI(), s.serverHost, s.serverPort, s.clientAddr, m[0].Name())
 		s.flow.Proxy = s.proxy // a custom protocol tunnelled through a CONNECT proxy
 		// Time the connection from the packet that opened it, falling back to wall-clock
@@ -881,7 +951,47 @@ func (s *tcpStream) feedCustom(fromClient bool, plain []byte) {
 			}
 		}
 	}
-	for _, msg := range s.sess.Feed(fromClient, plain) {
+	turn := decoders.Turn{FromClient: fromClient, Data: plain, TSUnixMicros: tsMicros(s.curTS)}
+	if s.lt.coarseCustom {
+		if len(s.customPending.Data) > 0 && s.customPending.FromClient != fromClient {
+			s.flushCustom()
+		}
+		for len(plain) > 0 {
+			n := min(len(plain), maxDecoderPeek-len(s.customPending.Data))
+			s.customPending.FromClient, s.customPending.TSUnixMicros = fromClient, turn.TSUnixMicros
+			s.customPending.Data = append(s.customPending.Data, plain[:n]...)
+			plain = plain[n:]
+			if len(s.customPending.Data) == maxDecoderPeek {
+				s.flushCustom()
+			}
+		}
+		return
+	}
+	s.feedCustomTurn(turn)
+}
+
+func (s *tcpStream) flushCustom() {
+	if len(s.customPending.Data) == 0 {
+		return
+	}
+	s.feedCustomTurn(s.customPending)
+	s.customPending = decoders.Turn{}
+}
+
+func (s *tcpStream) feedCustomTurn(turn decoders.Turn) {
+	if s.decErr != nil {
+		return
+	}
+	msgs, err := s.sess.Feed(turn, "")
+	if err != nil {
+		s.decErr = err
+		s.flow.Error = decoderError(s.decName, err)
+		if !s.flowEmitted {
+			s.lt.onFlow(s.flow, true)
+			s.flowEmitted = true
+		}
+	}
+	for _, msg := range msgs {
 		if !s.flowEmitted {
 			s.lt.onFlow(s.flow, true)
 			s.flowEmitted = true
@@ -891,7 +1001,7 @@ func (s *tcpStream) feedCustom(fromClient bool, plain []byte) {
 		s.lt.onMsg(&Message{
 			ID:           uuid.NewString(),
 			FlowID:       s.flow.ID,
-			TSUnixMicros: tsMicros(s.curTS),
+			TSUnixMicros: msg.TSUnixMicros,
 			FromClient:   msg.FromClient,
 			Opcode:       s.decName,
 			Payload:      msg.Payload,

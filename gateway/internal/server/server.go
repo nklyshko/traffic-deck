@@ -468,7 +468,7 @@ func streamBytes(srv grpc.ServerStreamingServer[trafficv1.BodyChunk], body []byt
 // Register attaches all implemented services to s, sharing one live hub between the ingest
 // (producer) and viewer (subscriber) sides. gatewayAddr is where spawned capture sources
 // connect back for ingest. Returns the source manager so the caller can reap it on shutdown.
-func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatewayAddr string, liveDecode, tsharkVerify, updateCheck bool) (*sourcemgr.Manager, *sourcemgr.Services) {
+func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatewayAddr string, liveDecode, tsharkVerify, updateCheck bool, decoderHosts ...*sourcemgr.DecoderHost) (*sourcemgr.Manager, *sourcemgr.Services) {
 	hub := newLiveHub()
 	dataRoot, _ := obj.LocalPath("") // FSStore root; session bundles live here
 	// Built-in registries, then merge in any third-party modules from plugins/ (their
@@ -491,7 +491,11 @@ func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatew
 	viewer.obj = obj
 	trafficv1.RegisterViewerServiceServer(s, viewer)
 	trafficv1.RegisterIngestServiceServer(s, ingest)
-	trafficv1.RegisterControlServiceServer(s, NewControl(st, obj, dataRoot, tshark, mgr, svcs, newUpdateChecker(updateCheck)))
+	control := NewControl(st, obj, dataRoot, tshark, mgr, svcs, newUpdateChecker(updateCheck))
+	if len(decoderHosts) > 0 {
+		control.decoders = decoderHosts[0]
+	}
+	trafficv1.RegisterControlServiceServer(s, control)
 	return mgr, svcs
 }
 

@@ -8,7 +8,7 @@ reasoning at the time. Format: Context → Decision → Consequences.
 | [0001](0001-embedded-per-session-sqlite.md) | Embedded per-session SQLite bundles + a global catalog (no DB server) |
 | [0002](0002-tshark-for-dissection.md) | Use `tshark` for protocol dissection and TLS decryption *(superseded in part by 0009)* |
 | [0003](0003-per-frame-pdml-decode.md) | Parse per-frame PDML, not flat fields *(batch decoder only, per 0009)* |
-| [0004](0004-compiled-in-go-decoders.md) | Custom protocols as compiled-in Go decoder modules |
+| 0004 | Compiled-in Go decoders — *replaced and summarized in [0016](0016-python-decoder-host.md#replaced-decision-adr-0004)* |
 | [0005](0005-message-shaped-records.md) | WebSocket and custom frames are message records on one timeline |
 | [0006](0006-in-process-tls-decryption.md) | In-process Go TLS decryption for live custom-protocol decode *(generalized by 0009)* |
 | [0007](0007-android-per-app-capture.md) | Android per-app capture via a Frida key-log and UID→NFLOG |
@@ -20,5 +20,6 @@ reasoning at the time. Format: Context → Decision → Consequences.
 | [0013](0013-source-name-and-shape.md) | A session records its source as a name plus a delivery shape |
 | [0014](0014-update-checks-read-git.md) | Update checks read git; a module declares a source directory, not a version *(installed comparison in 0017)* |
 | [0015](0015-agents-drive-capture-over-mcp.md) | An agent starts and stops captures through the MCP server *(deadline rationale narrowed by 0017)* |
+| [0016](0016-python-decoder-host.md) | Custom decoders are Python modules in a gateway-managed decoder host |
 | [0017](0017-frozen-install.md) | A frozen install lives in a self-contained prefix; the running binary picks its code |
 | [0018](0018-web-viewer-bridge.md) | The web viewer is a separate binary that bridges HTTP to the gateway's gRPC |

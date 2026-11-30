@@ -96,9 +96,11 @@ Both decoders produce the same model:
 - HTTP request/response pairs become `Flow`s; WebSocket and custom-protocol frames
   become **message records** bound to their flow, rendered as one directional timeline.
   See [ADR-0005](adr/0005-message-shaped-records.md).
-- Custom decoders are compiled-in Go modules that self-register; each is a stateful
-  framer fed the connection's decrypted byte stream. See
-  [ADR-0004](adr/0004-compiled-in-go-decoders.md).
+- Custom decoders are Python modules loaded by the gateway-managed decoder host. Go
+  evaluates their declarative rules and routes claimed TCP/WS connections over one
+  multiplexed gRPC stream; each Python session frames that connection's payloads.
+  There is no compiled-in Go decoder registration API. See
+  [ADR-0016](adr/0016-python-decoder-host.md).
 - A flow records the connection it rode on (`connection_id`: a TCP stream number, or
   `quic:<n>` for HTTP/3) and, for HTTP/2 and HTTP/3, its stream within that connection
   (`stream_id`) — so multiplexed requests can be grouped back onto their connection.

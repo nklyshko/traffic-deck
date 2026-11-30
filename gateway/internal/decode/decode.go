@@ -360,7 +360,7 @@ func DecodeNative(ctx context.Context, pcapPath, keylogPath string) (*Dataset, e
 		ds.Undecoded = append(ds.Undecoded, u)
 		mu.Unlock()
 	}
-	if err := LiveDecode(f, keylogPath, Sinks{OnFlow: onFlow, OnMsg: onMsg, OnUndecoded: onUndecoded}); err != nil {
+	if err := LiveDecode(f, keylogPath, Sinks{OnFlow: onFlow, OnMsg: onMsg, OnUndecoded: onUndecoded, CoarseCustom: true}); err != nil {
 		return nil, err
 	}
 	return ds, nil

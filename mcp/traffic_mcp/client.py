@@ -12,6 +12,7 @@ import grpc
 from traffic.v1 import (
     control_pb2,
     control_pb2_grpc,
+    decoder_pb2,
     viewer_pb2,
     viewer_pb2_grpc,
 )
@@ -136,6 +137,15 @@ class GatewayClient:
             viewer_pb2.GetMessageBodyRequest(session_id=session_id, message_id=message_id, raw=raw)
         )
         return b"".join([c.payload async for c in call])
+
+    async def list_decoders(self):
+        return await self._c().ListDecoders(control_pb2.Empty())
+
+    async def reload_decoders(self, restart: bool = False, runtime_id: str = "",
+                              activate: bool = False):
+        return await self._c().ReloadDecoders(decoder_pb2.ReloadDecodersRequest(
+            restart=restart, runtime_id=runtime_id, activate=activate),
+            timeout=self.SPAWN_DEADLINE)
 
     async def list_tags(self):
         resp = await self._c().ListTags(control_pb2.ListTagsRequest())

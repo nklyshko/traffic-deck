@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal, TypedDict
 
 import grpc
+from google.protobuf.json_format import MessageToDict
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.utilities import func_metadata as _func_metadata
 from pydantic import ConfigDict, model_validator
@@ -735,6 +736,31 @@ async def gateway_status() -> dict:
         "capturing": [{"id": s.id, "label": s.label, "flow_count": s.flow_count}
                       for s in sessions if _STATUS.get(s.status) == "open"],
     }
+
+
+def _decoder_list_dict(result) -> dict:
+    return MessageToDict(result, preserving_proto_field_name=True,
+                         always_print_fields_with_no_presence=True)
+
+
+@mcp.tool()
+async def list_decoders() -> dict:
+    """List custom decoders, match rules, sources and discovery diagnostics, plus the
+    active runtime, environment generation, running state and pending-config status.
+    This only inspects the host; it does not install packages or start it."""
+    return _decoder_list_dict(await client().list_decoders())
+
+
+@_write_tool()
+async def reload_decoders(restart: bool = False, runtime_id: str = "",
+                          activate: bool = False) -> dict:
+    """Re-scan for new decoder names; changed modules need restart=True. Restart loses
+    active decoder connections and uses the same prepared environment, without syncing
+    or installing dependencies. activate=True selects an already prepared generation;
+    runtime_id must identify the target gateway's runtime. Returns the updated decoder
+    list and diagnostics. Requires MCP_READONLY=0."""
+    return _decoder_list_dict(await client().reload_decoders(
+        restart=restart, runtime_id=runtime_id, activate=activate))
 
 
 @mcp.tool()

@@ -18,7 +18,7 @@ traffic unless you want one.
 ## Features
 
 - **Protocols** — HTTP/1.1, HTTP/2, HTTP/3 + QUIC, WebSocket, and custom binary protocols
-  over TLS ([compiled-in Go decoders](docs/decoders.md); first decoder: **MAX** /
+  over TCP/TLS and WebSocket ([loadable Python decoders](docs/decoders.md); external decoder: **MAX** /
   `ru.oneme`).
 - **Fingerprinting** — what a client's stack looks like on the wire, from the raw frames:
   **JA3/JA4** with a [**named client**](docs/fingerprints.md) (`Chrome 150`,

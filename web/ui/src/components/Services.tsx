@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import * as api from '../lib/api'
 import { formatBytes, formatDateTime, num, type Tone } from '../lib/format'
 import { classifyLogLine, type LogLine } from '../lib/logs'
-import type { LogInfo, ServiceInfo } from '../lib/types'
+import type { DecoderList, LogInfo, ServiceInfo } from '../lib/types'
 import { Banner, Button, cx, Modal, Pill, SectionLabel, Spinner } from './ui'
 
 const TAIL_BYTES = 200_000
@@ -30,6 +30,82 @@ function ServiceCard({ service: s, busy, onToggle }: { service: ServiceInfo; bus
         : <Banner tone="amber">{s.detail}</Banner>)}
     </div>
   )
+}
+
+export function DecoderStatus({ data, error, busy, onRefresh, onReload, onRestart }: {
+  data: DecoderList | null; error: string; busy: boolean
+  onRefresh: () => void; onReload: () => void; onRestart: () => void
+}) {
+  const [confirmRestart, setConfirmRestart] = useState(false)
+  return (
+    <section aria-label="Decoders" className="space-y-2.5">
+      <div className="flex items-center gap-2 flex-wrap">
+        <SectionLabel>Decoders</SectionLabel>
+        {data && <Pill size="sm" tone={data.running ? 'green' : 'grey'}>{data.running ? 'running' : 'stopped'}</Pill>}
+        <span className="flex-1" />
+        <Button size="sm" disabled={busy} onClick={onRefresh}>Refresh</Button>
+        <Button size="sm" disabled={busy} onClick={onReload}>Reload</Button>
+        <Button size="sm" disabled={busy} onClick={() => setConfirmRestart(true)}>Restart</Button>
+      </div>
+      {error && <Banner>{error}{data && ' Last loaded decoder state is shown.'}</Banner>}
+      {busy && <div role="status" className="flex items-center gap-2 text-12 text-muted"><Spinner />Loading decoder state…</div>}
+      {confirmRestart && <div className="space-y-2 rounded-lg border border-edge-card bg-raised p-3">
+        <p className="text-12 text-body">Restart the decoder host? Active decoder connections will fail. The prepared environment stays the same; dependencies are not synced.</p>
+        <div className="flex gap-2">
+          <Button size="sm" variant="stop" disabled={busy} onClick={() => { setConfirmRestart(false); onRestart() }}>Restart host</Button>
+          <Button size="sm" disabled={busy} onClick={() => setConfirmRestart(false)}>Cancel</Button>
+        </div>
+      </div>}
+      {data && <div className="space-y-3 rounded-lg border border-edge-card bg-raised px-3.5 py-3">
+        {data.status && <p className="text-12 text-body break-words">{data.status}</p>}
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-12">
+          <dt className="text-muted">Runtime</dt><dd className="font-mono break-all text-ink">{data.runtimeId || '—'}</dd>
+          <dt className="text-muted">Generation</dt><dd className="font-mono break-all text-ink">{data.generation || '—'}</dd>
+        </dl>
+        {(data.decoders ?? []).length === 0 ? <p className="text-12 text-muted">No custom decoders loaded.</p> : <ul className="space-y-3">
+          {data.decoders!.map((d, i) => <li key={`${d.name}-${i}`} className="space-y-0.5 text-12">
+            <div className="flex gap-2 items-baseline flex-wrap"><span className="font-semibold text-ink">{d.name || 'Unnamed decoder'}</span><span className="text-muted">{(d.transports ?? []).map((t) => t.replace('DECODER_TRANSPORT_', '')).join(', ') || '—'}</span></div>
+            <p className="text-muted break-all">Source: {d.source || '—'}</p>
+            {!!d.wsFrames?.length && <p className="text-muted">WS frames: {d.wsFrames.join(', ')}</p>}
+            {!!d.match?.length && <details><summary className="text-muted cursor-pointer">Match rules</summary><pre className="mt-1 whitespace-pre-wrap break-all text-11 text-body">{JSON.stringify(d.match, null, 2)}</pre></details>}
+          </li>)}
+        </ul>}
+        {!!data.diagnostics?.length && <div className="space-y-2">
+          <SectionLabel>Discovery diagnostics</SectionLabel>
+          {data.diagnostics.map((d, i) => <div key={i} className="text-12 space-y-0.5">
+            <p className="text-body break-all">{[d.name, d.source].filter(Boolean).join(' · ') || 'Unknown source'}</p>
+            <p className="text-red-fg whitespace-pre-wrap break-words">{d.error || 'Unknown discovery error'}</p>
+          </div>)}
+        </div>}
+      </div>}
+      <p className="text-12 text-muted">Reload adds new decoder names. Changed modules need a restart. Package changes require an explicit CLI sync.</p>
+    </section>
+  )
+}
+
+function DecoderSection() {
+  const [data, setData] = useState<DecoderList | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(true)
+  useEffect(() => {
+    let active = true
+    api.listDecoders().then((result) => { if (active) setData(result) }, (e: Error) => { if (active) setError(e.message) })
+      .finally(() => { if (active) setBusy(false) })
+    return () => { active = false }
+  }, [])
+  const load = async (action: 'refresh' | 'reload' | 'restart') => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      setData(await (action === 'refresh' ? api.listDecoders() : api.reloadDecoders({ restart: action === 'restart' })))
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <DecoderStatus data={data} error={error} busy={busy} onRefresh={() => void load('refresh')} onReload={() => void load('reload')} onRestart={() => void load('restart')} />
 }
 
 const LINE_TONE: Partial<Record<Tone, string>> = { red: 'text-red-fg', amber: 'text-amber-fg', blue: 'text-blue-fg', grey: 'text-faint' }
@@ -116,6 +192,7 @@ export function ServicesModal({ onClose }: { onClose: () => void }) {
         {services === null ? (!error && <Spinner />) : services.length === 0 ? <p className="text-12 text-muted">No services.</p>
           : services.map((s) => <ServiceCard key={s.name} service={s} busy={!!busy} onToggle={() => void toggle(s)} />)}
       </div>
+      <DecoderSection />
       <div className="space-y-2.5">
         <div className="flex items-center justify-between"><SectionLabel>Logs</SectionLabel><span className="text-11 text-faint">click to open the tail</span></div>
         {logs === null ? (!error && <Spinner />) : logs.length === 0 ? <p className="text-12 text-muted">No logs.</p> : (

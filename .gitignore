@@ -10,6 +10,7 @@
 /gateway/gateway
 /trafficdeck
 /trafficdeck-web
+/.decoder-build/
 
 # Web UI build output; .gitkeep is what lets the bridge compile without a bundle
 /web/dist/*

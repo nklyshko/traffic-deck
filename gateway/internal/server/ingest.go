@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"path"
 	"slices"
@@ -89,16 +90,23 @@ type Ingest struct {
 
 // tcpPushState is one pushed raw-TCP flow's decoder, chosen at its first push.
 type tcpPushState struct {
-	dec  decoders.Decoder // nil if none claims the connection
-	sess decoders.Session
+	dec                    *decoders.Decoder
+	sess                   decoders.Session
+	meta                   decoders.ConnMeta
+	flow                   *decode.Flow
+	sid                    string
+	decided, closed, dirty bool
+	pending                []*decode.Message
+	peek                   []byte
+	err                    error
 }
 
 // wsPushState is one pushed WebSocket flow's decoder framing state.
 type wsPushState struct {
-	meta    decoders.WSMeta
-	decided bool
-	dec     decoders.WSDecoder // nil once decided if none claims the connection
-	sess    decoders.Session
+	state decode.WSDecoderState
+	flow  *decode.Flow
+	sid   string
+	dirty bool
 }
 
 func NewIngest(st *store.Store, obj objstore.Store, tshark string, hub *liveHub, liveDecode, tsharkVerify bool) *Ingest {
@@ -171,10 +179,16 @@ func (i *Ingest) pushAnalysis(ctx context.Context, sid string) (string, error) {
 	return aid, nil
 }
 
-// recordWSMeta remembers a pushed WebSocket upgrade flow's host/path so a WSDecoder can be
-// matched for its binary frames. Raw-TCP flows (protocol "TCP") are left to store as-is.
-func (i *Ingest) recordWSMeta(pf *trafficv1.Flow) {
+// Raw-TCP flows already use the TCP host session; only upgraded connections need
+// a WebSocket descriptor match on their delivered data frames.
+func (i *Ingest) recordWSMeta(pf *trafficv1.Flow, sessionID ...string) {
 	if !pf.GetWebsocket() || pf.GetProtocol() == "TCP" {
+		return
+	}
+	i.tcpDecMu.Lock()
+	_, rawTCP := i.tcpStates[pf.GetId()]
+	i.tcpDecMu.Unlock()
+	if rawTCP {
 		return
 	}
 	i.wsDecMu.Lock()
@@ -183,8 +197,18 @@ func (i *Ingest) recordWSMeta(pf *trafficv1.Flow) {
 		i.wsStates = map[string]*wsPushState{}
 	}
 	if _, ok := i.wsStates[pf.GetId()]; !ok {
-		i.wsStates[pf.GetId()] = &wsPushState{meta: decoders.WSMeta{
-			Host: pf.GetAuthority(), Path: pf.GetPath(), SNI: pf.GetMetadata()[tlsSNIKey]}}
+		meta := pushedConnMeta(pf)
+		meta.Transport, meta.Path = decoders.WS, pf.GetPath()
+		if pf.GetAuthority() != "" {
+			meta.Names = append(meta.Names, decoders.Name{Name: pf.GetAuthority(), Source: "authority"})
+		}
+		i.wsStates[pf.GetId()] = &wsPushState{state: decode.WSDecoderState{Meta: meta}, flow: protoToDecodeFlow(pf)}
+	}
+	st := i.wsStates[pf.GetId()]
+	st.flow = mergePushedFlow(st.flow, pf)
+	st.dirty = true
+	if len(sessionID) > 0 {
+		st.sid = sessionID[0]
 	}
 }
 
@@ -202,7 +226,7 @@ const (
 // server, and the address dialled. The decision is made on the connection's first push
 // and re-applied to every later one (the source re-pushes it when it closes), so the flow
 // keeps the protocol's name and loses its "undecoded" outcome for good.
-func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow) {
+func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID ...string) {
 	if pf.GetProtocol() != "TCP" {
 		return
 	}
@@ -213,11 +237,18 @@ func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow) {
 	}
 	st, ok := i.tcpStates[pf.GetId()]
 	if !ok {
-		st = &tcpPushState{}
-		if m := decoders.Match(pushedStreamMeta(pf)); len(m) > 0 {
-			st.dec, st.sess = m[0], m[0].NewSession()
+		st = &tcpPushState{meta: pushedConnMeta(pf), flow: protoToDecodeFlow(pf)}
+		// Pushed TCP has already passed the source's HTTP classification. Names can
+		// claim it now; an unnamed connection gets its prefix with the first chunks.
+		if m := decoders.Match(st.meta); len(m) > 0 {
+			st.dec = m[0]
 		}
 		i.tcpStates[pf.GetId()] = st
+	}
+	st.flow = mergePushedFlow(st.flow, pf)
+	st.dirty = true
+	if len(sessionID) > 0 {
+		st.sid = sessionID[0]
 	}
 	if st.dec == nil {
 		return
@@ -226,60 +257,227 @@ func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow) {
 	delete(pf.Metadata, connOutcomeKey)
 }
 
-// pushedStreamMeta describes a pushed raw-TCP flow to the decoder registry. Its authority
-// is a name only when the source says one named it; a bare address is ServerHost alone.
-func pushedStreamMeta(pf *trafficv1.Flow) decoders.StreamMeta {
-	m := decoders.StreamMeta{ConnectionID: pf.GetConnectionId(), SNI: pf.GetMetadata()[tlsSNIKey]}
+// An authority inferred from an IP is not a hostname. Keep the source's provenance
+// and actual endpoint separate so host rules cannot accidentally match an address.
+func pushedConnMeta(pf *trafficv1.Flow) decoders.ConnMeta {
+	m := decoders.ConnMeta{Transport: decoders.TCP, ClientAddr: pf.GetSrcAddr()}
+	if sni := pf.GetMetadata()[tlsSNIKey]; sni != "" {
+		m.Names = append(m.Names, decoders.Name{Name: sni, Source: "sni"})
+	}
 	if host, port, err := net.SplitHostPort(pf.GetDstAddr()); err == nil {
-		m.ServerHost, m.ServerPort = host, port
+		if net.ParseIP(host) != nil {
+			m.ServerIP = host
+		}
+		n, _ := strconv.ParseUint(port, 10, 16)
+		m.ServerPort = uint32(n)
 	}
 	if src := pf.GetMetadata()[hostnameSourceKey]; src != "" && src != "ip" {
 		host := pf.GetAuthority()
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		m.Host = host
+		if host != "" && net.ParseIP(host) == nil && !(src == "sni" && host == pf.GetMetadata()[tlsSNIKey]) {
+			m.Names = append(m.Names, decoders.Name{Name: host, Source: src})
+		}
 	}
 	return m
 }
 
-// decodePushedTCP frames a pushed raw-TCP chunk through the decoder that claimed its flow,
-// returning the decoder's name for the messages' opcode (as the pcap path records them).
-// ok=false means no decoder handles the flow (store the chunk as-is). The source awaits
-// each push, so a flow's chunks arrive in order and the session's framing stays in sync.
-func (i *Ingest) decodePushedTCP(flowID string, fromClient bool, payload []byte) ([]decoders.Message, string, bool) {
-	i.tcpDecMu.Lock()
-	defer i.tcpDecMu.Unlock()
-	st := i.tcpStates[flowID]
-	if st == nil || st.dec == nil {
-		return nil, "", false
+func decoderSNI(meta decoders.ConnMeta) string {
+	for _, n := range meta.Names {
+		if n.Source == "sni" {
+			return n.Name
+		}
 	}
-	return st.sess.Feed(fromClient, payload), st.dec.Name(), true
+	return ""
 }
 
-// decodePushedWSBinary frames a pushed binary WebSocket payload through the WSDecoder that
-// claims its flow. ok=false means no decoder handles it (store the raw frame). The addon
-// awaits each push, so frames for a flow arrive in order — the stateful session stays synced.
-func (i *Ingest) decodePushedWSBinary(flowID string, fromClient bool, payload []byte) ([]decoders.Message, bool) {
-	i.wsDecMu.Lock()
-	defer i.wsDecMu.Unlock()
-	st := i.wsStates[flowID]
-	if st == nil {
-		return nil, false
+func pushedDecoded(pm *decode.Message, frames []decoders.Message, opcode string) []*decode.Message {
+	var out []*decode.Message
+	for _, fr := range frames {
+		out = append(out, &decode.Message{ID: uuid.NewString(), FlowID: pm.FlowID,
+			FrameNumber: pm.FrameNumber, TSUnixMicros: fr.TSUnixMicros, FromClient: fr.FromClient,
+			Opcode: opcode, Payload: fr.Payload, Raw: pm.Payload, Metadata: fr.Fields})
 	}
+	return out
+}
+
+func mergePushedFlow(old *decode.Flow, pf *trafficv1.Flow) *decode.Flow {
+	f := protoToDecodeFlow(pf)
+	// The source re-pushes final status/headers, but owns none of the decoder's raw
+	// bodies or failure state. Never overwrite these with that later partial record.
+	if len(old.RequestBody) > 0 {
+		f.RequestBody, f.RequestBytes = old.RequestBody, old.RequestBytes
+	}
+	if len(old.ResponseBody) > 0 {
+		f.ResponseBody = old.ResponseBody
+	}
+	if old.Error != "" {
+		f.Error = old.Error
+	}
+	f.Metadata = maps.Clone(f.Metadata)
+	return f
+}
+
+func appendPushedRaw(f *decode.Flow, pm *decode.Message) {
+	if pm.FromClient {
+		f.RequestBody = append(f.RequestBody, pm.Payload...)
+		f.RequestBytes = uint64(len(f.RequestBody))
+	} else {
+		f.ResponseBody = append(f.ResponseBody, pm.Payload...)
+	}
+}
+
+func (st *tcpPushState) release() []*decode.Message {
 	if !st.decided {
-		if m := decoders.MatchWS(st.meta); len(m) > 0 {
+		st.meta.FirstClientBytes = st.peek
+		if m := decoders.Match(st.meta); len(m) > 0 {
 			st.dec = m[0]
+			st.sess = st.dec.NewSession(st.meta)
+			if st.sess == nil {
+				st.err = errors.New("decoder returned nil session")
+			}
 		}
 		st.decided = true
 	}
-	if st.dec == nil {
-		return nil, false
+	var out []*decode.Message
+	for _, pm := range st.pending {
+		if st.dec == nil || st.err != nil {
+			out = append(out, pm)
+			continue
+		}
+		frames, err := st.sess.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, "")
+		out = append(out, pushedDecoded(pm, frames, st.dec.Name())...)
+		if err != nil {
+			st.err = err
+			out = append(out, pm)
+		}
 	}
-	if st.sess == nil {
-		st.sess = st.dec.NewSession()
+	st.pending = nil
+	if st.dec != nil {
+		st.flow.Protocol = strings.ToUpper(st.dec.Name())
+		delete(st.flow.Metadata, connOutcomeKey)
 	}
-	return st.sess.Feed(fromClient, payload), true
+	return out
+}
+
+func (i *Ingest) decodePushedMessage(pm *decode.Message) []*decode.Message {
+	i.tcpDecMu.Lock()
+	if st := i.tcpStates[pm.FlowID]; st != nil {
+		st.dirty = true
+		appendPushedRaw(st.flow, pm)
+		st.pending = append(st.pending, pm)
+		if !st.decided && pm.FromClient {
+			n := min(len(pm.Payload), (64<<10)-len(st.peek))
+			st.peek = append(st.peek, pm.Payload[:n]...)
+		}
+		var out []*decode.Message
+		if st.decided || !pm.FromClient || len(st.peek) >= min(max(decoders.MaxPeekBytes(), 1), 64<<10) {
+			out = st.release()
+		}
+		i.tcpDecMu.Unlock()
+		return out
+	}
+	i.tcpDecMu.Unlock()
+	i.wsDecMu.Lock()
+	defer i.wsDecMu.Unlock()
+	st := i.wsStates[pm.FlowID]
+	if st == nil {
+		return []*decode.Message{pm}
+	}
+	frames, ok, err := st.state.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, pm.Opcode)
+	if !ok {
+		return []*decode.Message{pm}
+	}
+	st.dirty = true
+	appendPushedRaw(st.flow, pm)
+	out := pushedDecoded(pm, frames, pm.Opcode)
+	if err != nil {
+		out = append(out, pm)
+	}
+	return out
+}
+
+// A push RPC is often only one frame long. Decoder sessions belong to the capture,
+// not that RPC, and are closed only when the capture is finalized.
+func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls *liveSession, closeSessions bool) error {
+	var flows []*decode.Flow
+	var msgs []*decode.Message
+	var failures []*decode.UndecodedConn
+	i.tcpDecMu.Lock()
+	for id, st := range i.tcpStates {
+		if st.sid != sid || (!st.dirty && !closeSessions) {
+			continue
+		}
+		if closeSessions && !st.closed {
+			msgs = append(msgs, st.release()...)
+			if st.sess != nil {
+				if err := st.sess.Close(); err != nil && st.err == nil {
+					st.err = err
+				}
+			}
+			st.closed = true
+		}
+		if st.err != nil {
+			u := decode.DecoderFailure(st.flow, st.dec.Name(), st.err)
+			u.SNI = decoderSNI(st.meta)
+			failures = append(failures, u)
+		}
+		f := *st.flow
+		f.Metadata = maps.Clone(f.Metadata)
+		flows = append(flows, &f)
+		st.dirty = false
+		if closeSessions {
+			delete(i.tcpStates, id)
+		}
+	}
+	i.tcpDecMu.Unlock()
+	i.wsDecMu.Lock()
+	for id, st := range i.wsStates {
+		if st.sid != sid || (!st.dirty && !closeSessions) {
+			continue
+		}
+		if closeSessions {
+			st.state.Close()
+		}
+		if st.state.Err != nil {
+			u := decode.DecoderFailure(st.flow, st.state.Dec.Name(), st.state.Err)
+			u.SNI = decoderSNI(st.state.Meta)
+			failures = append(failures, u)
+		}
+		f := *st.flow
+		f.Metadata = maps.Clone(f.Metadata)
+		flows = append(flows, &f)
+		st.dirty = false
+		if closeSessions {
+			delete(i.wsStates, id)
+		}
+	}
+	i.wsDecMu.Unlock()
+	if len(flows) > 0 {
+		if _, err := i.st.InsertFlows(ctx, sid, aid, flows); err != nil {
+			return err
+		}
+		for _, f := range flows {
+			if ls != nil {
+				ls.publish(flowToProto(f), false)
+			}
+		}
+	}
+	if len(msgs) > 0 {
+		if _, err := i.st.InsertMessages(ctx, sid, msgs); err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			if ls != nil {
+				ls.publishMessage(wsMsgToProto(m))
+			}
+		}
+	}
+	if len(failures) > 0 {
+		return i.st.RecordUndecoded(ctx, sid, failures)
+	}
+	return nil
 }
 
 func pcapKey(sid string) string   { return path.Join("sessions", sid, "capture.pcap") }
@@ -417,7 +615,7 @@ func (i *Ingest) PushFlows(stream grpc.ClientStreamingServer[trafficv1.FlowBatch
 			if pf.GetId() == "" {
 				pf.Id = uuid.NewString() // keep persisted + live ids in sync
 			}
-			i.claimPushedTCP(pf) // before it is stored: a claimed stream is stored as its protocol
+			i.claimPushedTCP(pf, sid) // before it is stored: a claimed stream is stored as its protocol
 			dflows = append(dflows, protoToDecodeFlow(pf))
 		}
 		if _, err := i.st.InsertFlows(ctx, sid, aid, dflows); err != nil {
@@ -426,12 +624,12 @@ func (i *Ingest) PushFlows(stream grpc.ClientStreamingServer[trafficv1.FlowBatch
 		for _, pf := range flows {
 			ls.markInBundle(pf.GetId())
 			ls.publish(pf, true)
-			i.recordWSMeta(pf)
+			i.recordWSMeta(pf, sid)
 		}
 
 		// WebSocket / raw-TCP frames: their flow_id references a flow pushed earlier
 		// (same or prior batch), so the parent flow is already persisted. A registered
-		// WSDecoder reframes binary frames into protocol messages (carrying the original
+		// The decoder host session reframes data frames into protocol messages (carrying the original
 		// bytes in Raw); unclaimed frames are stored as-is.
 		msgs := batch.GetMessages()
 		var store []*decode.Message
@@ -440,42 +638,10 @@ func (i *Ingest) PushFlows(stream grpc.ClientStreamingServer[trafficv1.FlowBatch
 			if pm.GetId() == "" {
 				pm.Id = uuid.NewString()
 			}
-			payload := pm.GetPayload().GetInline()
-			if pm.GetOpcode() == "binary" {
-				if frames, name, ok := i.decodePushedTCP(pm.GetFlowId(), pm.GetFromClient(), payload); ok {
-					for _, fr := range frames {
-						dm := &decode.Message{
-							ID: uuid.NewString(), FlowID: pm.GetFlowId(),
-							// A raw stream has no frame types of its own, so the transport's
-							// opcode is the decoder's name — as the pcap path records it.
-							FromClient: fr.FromClient, Opcode: name,
-							TSUnixMicros: pm.GetTsUnixMicros(), Payload: fr.Payload, Raw: payload,
-							Metadata: fr.Fields,
-						}
-						store = append(store, dm)
-						pub = append(pub, wsMsgToProto(dm))
-					}
-					continue
-				}
-				if frames, ok := i.decodePushedWSBinary(pm.GetFlowId(), pm.GetFromClient(), payload); ok {
-					for _, fr := range frames {
-						dm := &decode.Message{
-							ID: uuid.NewString(), FlowID: pm.GetFlowId(),
-							// The WebSocket opcode the protocol frame arrived in ("binary"),
-							// not the protocol's own — that is in Metadata, which this path
-							// was dropping outright.
-							FromClient: fr.FromClient, Opcode: pm.GetOpcode(),
-							TSUnixMicros: pm.GetTsUnixMicros(), Payload: fr.Payload, Raw: payload,
-							Metadata: fr.Fields,
-						}
-						store = append(store, dm)
-						pub = append(pub, wsMsgToProto(dm))
-					}
-					continue
-				}
+			for _, dm := range i.decodePushedMessage(protoToDecodeMessage(pm)) {
+				store = append(store, dm)
+				pub = append(pub, wsMsgToProto(dm))
 			}
-			store = append(store, protoToDecodeMessage(pm))
-			pub = append(pub, pm)
 		}
 		if len(store) > 0 {
 			if _, err := i.st.InsertMessages(ctx, sid, store); err != nil {
@@ -484,6 +650,9 @@ func (i *Ingest) PushFlows(stream grpc.ClientStreamingServer[trafficv1.FlowBatch
 			for _, pm := range pub {
 				ls.publishMessage(pm)
 			}
+		}
+		if err := i.persistPushedDecoders(ctx, sid, aid, ls, false); err != nil {
+			return status.Errorf(codes.Internal, "persist pushed decoders: %v", err)
 		}
 		accepted += uint32(len(flows)) + uint32(len(msgs))
 	}
@@ -629,6 +798,14 @@ func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.Se
 
 	// Stop live decode (if any); ls holds the live flows not yet persisted.
 	ls := i.hub.stop(sid)
+	i.pushMu.Lock()
+	pushAID := i.pushAnalyses[sid]
+	i.pushMu.Unlock()
+	if pushAID != "" {
+		if err := i.persistPushedDecoders(ctx, sid, pushAID, nil, true); err != nil {
+			return nil, status.Errorf(codes.Internal, "close pushed decoders: %v", err)
+		}
+	}
 
 	// Narrow a per-process capture to the browser that was launched. This runs before the
 	// size is recorded and before any batch decode, so the stored pcap, the size reported

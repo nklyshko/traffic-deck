@@ -1,0 +1,182 @@
+package sourcemgr
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nklyshko/traffic-deck/gateway/decoders"
+	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"google.golang.org/grpc"
+)
+
+type helperDecoder struct {
+	trafficv1.UnimplementedDecoderServiceServer
+}
+
+func (helperDecoder) ListDecoders(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderList, error) {
+	return &trafficv1.DecoderList{ApiVersion: 1, Decoders: []*trafficv1.DecoderDescriptor{{Name: "helper", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"helper.test"}}}}}}, nil
+}
+func (helperDecoder) Reload(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderReloadResponse, error) {
+	return &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1}, Stale: []string{"helper"}}, nil
+}
+func (helperDecoder) Decode(stream grpc.BidiStreamingServer[trafficv1.DecodeRequest, trafficv1.DecodeResponse]) error {
+	for {
+		request, err := stream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out := &trafficv1.DecodeResponse{}
+		switch op := request.Op.(type) {
+		case *trafficv1.DecodeRequest_Open:
+			out.ConnId = op.Open.ConnId
+		case *trafficv1.DecodeRequest_Chunk:
+			out.ConnId = op.Chunk.ConnId
+			out.Seq = op.Chunk.Seq
+			out.Messages = []*trafficv1.DecoderMessage{{Payload: op.Chunk.Data, FromClient: op.Chunk.FromClient, TsUnixMicros: op.Chunk.TsUnixMicros}}
+		case *trafficv1.DecodeRequest_Close:
+			out.ConnId = op.Close.ConnId
+			out.Seq = op.Close.Seq
+		}
+		if err := stream.Send(out); err != nil {
+			return err
+		}
+	}
+}
+
+func TestDecoderHostHelperProcess(t *testing.T) {
+	if os.Getenv("TD_DECODER_HELPER") != "1" {
+		return
+	}
+	address := os.Getenv("DECODER_HOST_ADDR")
+	network := "tcp"
+	if strings.HasPrefix(address, "unix:") {
+		network = "unix"
+		address = strings.TrimPrefix(address, "unix:")
+	}
+	lis, err := net.Listen(network, address)
+	if err != nil {
+		os.Exit(3)
+	}
+	srv := grpc.NewServer()
+	trafficv1.RegisterDecoderServiceServer(srv, helperDecoder{})
+	_ = srv.Serve(lis)
+	os.Exit(0)
+}
+func helperHost(t *testing.T) *DecoderHost {
+	t.Helper()
+	t.Setenv("TRAFFIC_DECK_HOME", t.TempDir())
+	t.Setenv("GATEWAY_DECODERS", "")
+	t.Setenv("TD_DECODER_HELPER", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TRAFFICDECK_SERVICE_DECODERS", exe+" -test.run=^TestDecoderHostHelperProcess$")
+	host := NewDecoderHost()
+	t.Cleanup(host.Close)
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := host.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return host
+}
+func TestDecoderHostLifecycleAndCachedClaims(t *testing.T) {
+	host := helperHost(t)
+	ctx := context.Background()
+	state, err := host.List(ctx)
+	if err != nil || !state.Running || len(state.Decoders) != 1 {
+		t.Fatalf("state=%v err=%v", state, err)
+	}
+	matched := decoders.Match(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
+	if len(matched) != 1 {
+		t.Fatalf("claims %d", len(matched))
+	}
+	session := matched[0].NewSession(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
+	messages, err := session.Feed(decoders.Turn{FromClient: true, Data: []byte("hello"), TSUnixMicros: 123}, "")
+	if err != nil || len(messages) != 1 || string(messages[0].Payload) != "hello" || messages[0].TSUnixMicros != 123 {
+		t.Fatalf("messages=%v err=%v", messages, err)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Reload(ctx, &trafficv1.ReloadDecodersRequest{Restart: true, RuntimeId: "wrong"}); err == nil {
+		t.Fatal("accepted wrong runtime")
+	}
+	host.Close()
+	state, _ = host.List(ctx)
+	if state.Running {
+		t.Fatal("still running")
+	}
+	matched = decoders.Match(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
+	if len(matched) != 1 {
+		t.Fatal("lost cached declaration")
+	}
+	session = matched[0].NewSession(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
+	if _, err := session.Feed(decoders.Turn{Data: []byte("later")}, ""); err == nil {
+		t.Fatal("offline decoder did not fail")
+	}
+}
+func TestDecoderHostRestartAfterExit(t *testing.T) {
+	host := helperHost(t)
+	host.mu.Lock()
+	first := host.cmd.Process.Pid
+	_ = host.cmd.Process.Kill()
+	host.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		cmd := host.cmd
+		restarted := cmd != nil && cmd.Process.Pid != first
+		host.mu.Unlock()
+		if restarted {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	state, _ := host.List(context.Background())
+	t.Fatalf("host did not restart: %v", state)
+}
+func TestDecoderHostDisabled(t *testing.T) {
+	t.Setenv("GATEWAY_DECODERS", "off")
+	host := NewDecoderHost()
+	defer host.Close()
+	if err := host.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := host.List(context.Background())
+	if state.Running || !strings.Contains(state.Status, "disabled") {
+		t.Fatalf("%v", state)
+	}
+	if _, err := host.Reload(context.Background(), &trafficv1.ReloadDecodersRequest{Restart: true}); err == nil {
+		t.Fatal("restart bypassed disabled mode")
+	}
+}
+func TestDecoderHostLongHomeUsesLoopback(t *testing.T) {
+	host := helperHost(t)
+	host.Close()
+	// A fresh host sees the longer home, forcing the bounded local TCP fallback.
+	home := filepath.Join(t.TempDir(), strings.Repeat("long", 35))
+	t.Setenv("TRAFFIC_DECK_HOME", home)
+	next := NewDecoderHost()
+	defer next.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := next.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := next.List(ctx)
+	if !state.Running {
+		t.Fatal(state)
+	}
+}

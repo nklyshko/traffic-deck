@@ -1,6 +1,6 @@
 # Configuration
 
-Everything is configured by environment variable. To make a setting permanent without
+Gateway settings are configured by environment variable. To make a setting permanent without
 touching a shell rc, put it in `~/.traffic-deck/config.toml` — the keys are the same env var
 names, and the environment still wins over the file:
 
@@ -8,11 +8,12 @@ names, and the environment still wins over the file:
 # ~/.traffic-deck/config.toml  ($TRAFFIC_DECK_HOME/config.toml)
 GATEWAY_VIEWER = "web"          # bare `trafficdeck` brings up the web viewer, not the TUI
 GATEWAY_MCP = false             # values may be strings, bools or numbers
-DATA_ROOT = "/Users/me/captures"
+DATA_ROOT = "/path/to/captures"
 ```
 
-Keys are matched case-insensitively (`gateway_viewer` works too), settings are flat (there
-are no `[sections]`), and an unknown key is ignored. A malformed file is logged and skipped
+Gateway keys are matched case-insensitively (`gateway_viewer` works too), settings are flat,
+and an unknown key is ignored. The separate `[decoders]` package-declaration table is managed
+by the decoder workspace commands (see below). A malformed file is logged and skipped
 rather than fatal — a typo in config must not stop the gateway from starting. Precedence is
 **env → file → built-in default**, so `GATEWAY_VIEWER=tui trafficdeck` still overrides the
 file for one run.
@@ -33,6 +34,18 @@ file for one run.
 | `GATEWAY_UPDATE_HINT` | `make install` installed, `git pull && make build` in a checkout | what a viewer tells you to run when **TrafficDeck itself** is behind. Set it when something else owns updating this tree — a bundle installer that lays TrafficDeck down beside other checkouts and rebuilds them together sets it to its own script (`run ~/.local/bin/traffic-deck-bundle/update.sh`), so the notification offers one action rather than a different one per component. A [module](modules.md) says this for itself with `update_hint` in its manifest; TrafficDeck has no manifest, and one claiming this checkout is deduplicated away, so this setting is the only way in. Never executed — it is text. |
 | `GATEWAY_LOG_FILE` | `<DATA_ROOT>/logs/gateway.log` | rolling log file; logs are teed to stderr. Set `off` for stderr only. |
 | `GATEWAY_VIEWER` | `tui`, or the install's `make install VIEWER=…` | what bare `trafficdeck` runs in the foreground: `tui` or [`web`](web.md) (built-in, and they win over a module of that name, which `name:process` still selects); a [module](modules.md) viewer by name (`acme`, or `acme:ui` when a module declares several) — its command, `cwd`, `env`, `url` and `screen` come from the manifest; a bare command line (`myviewer --flag`, assumed full-screen, split on spaces, no shell quoting); or `none` — nothing in the foreground, the gateway stays up until Ctrl-C while a module (or you) serves the UI. The viewer inherits the terminal and gets `GATEWAY_ADDR`; when it exits, the gateway shuts down. |
+
+### Decoders
+
+The `[decoders]` table has `packages`, `editable`, and `dependencies` string arrays. Package
+commands preserve other settings. `trafficdeck decoders sync` prepares a runtime-specific
+environment; editing this table does not trigger downloads at startup. See
+[custom decoders](decoders.md) for SDK export, external repositories and the authoring loop.
+
+Host launch environment knobs (env only): `GATEWAY_DECODERS=off` disables the host;
+`GATEWAY_DECODER_TIMEOUT=10s` bounds a request; `TRAFFICDECK_SERVICE_DECODERS` overrides the
+launcher. `DECODER_HOST_ADDR` is allocated by the gateway and should not normally be set by
+users. The `decoders` child log is available through the gateway log catalog.
 
 ### Logging
 

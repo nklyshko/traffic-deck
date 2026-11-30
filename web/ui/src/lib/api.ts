@@ -1,5 +1,5 @@
 import type {
-  CaptureSourceInfo, Comment, Flow, FlowPage, Group, LogInfo, ServiceInfo, Session, SessionArtifacts, SourceDescriptor, Tag, UpdateStatus, WsMessage,
+  CaptureSourceInfo, Comment, DecoderList, Flow, FlowPage, Group, LogInfo, ReloadDecodersRequest, ServiceInfo, Session, SessionArtifacts, SourceDescriptor, Tag, UpdateStatus, WsMessage,
 } from './types'
 import { num } from './format'
 
@@ -101,6 +101,8 @@ export const updateGroup = (g: Group) => rpc<Group>('UpdateGroup', { id: g.id, n
 export const deleteGroup = (id: string) => rpc('DeleteGroup', { id })
 export const deleteComment = (sessionId: string, id: string) => rpc('DeleteComment', { sessionId, id })
 
+export const listDecoders = () => rpc<DecoderList>('ListDecoders')
+export const reloadDecoders = (request: ReloadDecodersRequest = {}) => rpc<DecoderList>('ReloadDecoders', request)
 export const listServices = () => rpc<{ services?: ServiceInfo[] }>('ListServices').then((r) => r.services ?? [])
 export const startService = (name: string) => rpc('StartService', { name })
 export const stopService = (name: string) => rpc('StopService', { name })

@@ -437,6 +437,88 @@ async def focus(pilot, selector):
     await pilot.pause()
 
 
+async def test_services_decoder_status_reload_restart_and_errors():
+    from traffic.v1 import decoder_pb2 as dp
+    app = make_app()
+    requests = []
+    state = dp.DecoderList(running=True, runtime_id="runtime-a", generation="gen-1",
+        status="configuration changed; sync required",
+        decoders=[dp.DecoderDescriptor(name="xmpp", source="[local]/xmpp.py", transports=[0, 1])],
+        diagnostics=[dp.DecoderDiagnostic(source="[local]/bad.py", error="import failed")])
+
+    async def list_decoders():
+        return state
+
+    async def reload_decoders(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 3:
+            raise RuntimeError("host unavailable")
+        return state
+
+    app.client.list_decoders = list_decoders
+    app.client.reload_decoders = reload_decoders
+    async with app.run_test(size=(120, 42)) as pilot:
+        await settle(pilot)
+        await pilot.press("S")
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, screens.ServicesScreen)
+        status = str(screen.query_one("#decoder-status", Static).content)
+        assert "runtime-a" in status and "gen-1" in status and "sync required" in status
+        table = screen.query_one("#decoders", DataTable)
+        assert table.row_count == 1
+        assert str(table.get_row_at(0)[2]) == "[local]/xmpp.py"
+        assert "[local]/bad.py" in str(screen.query_one("#decoder-diagnostics", Static).content)
+        await pilot.click("#decoder-reload")
+        await settle(pilot)
+        assert requests == [{"restart": False}]
+        await pilot.click("#decoder-restart")
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("n")
+        await settle(pilot)
+        assert len(requests) == 1
+        await pilot.click("#decoder-restart")
+        await settle(pilot)
+        await pilot.press("y")
+        await settle(pilot)
+        assert requests[-1] == {"restart": True}
+        await pilot.click("#decoder-reload")
+        await settle(pilot)
+        assert "host unavailable" in str(screen.query_one("#decoder-error", Static).content)
+        assert "Last loaded state" in str(screen.query_one("#decoder-error", Static).content)
+        assert table.row_count == 1
+        await pilot.click("#decoder-refresh")
+        await settle(pilot)
+        assert not str(screen.query_one("#decoder-error", Static).content)
+
+
+async def test_services_decoder_initial_error_can_retry_to_empty():
+    from traffic.v1 import decoder_pb2 as dp
+    app = make_app()
+    calls = []
+
+    async def list_decoders():
+        calls.append(True)
+        if len(calls) == 1:
+            raise RuntimeError("offline")
+        return dp.DecoderList(status="disabled")
+
+    app.client.list_decoders = list_decoders
+    async with app.run_test(size=(100, 38)) as pilot:
+        await settle(pilot)
+        await pilot.press("S")
+        await settle(pilot)
+        screen = app.screen
+        assert "offline" in str(screen.query_one("#decoder-error", Static).content)
+        assert "unavailable" in str(screen.query_one("#decoder-status", Static).content)
+        await pilot.press("r")
+        await settle(pilot)
+        status = str(screen.query_one("#decoder-status", Static).content)
+        assert "stopped" in status and "No custom decoders" in status
+        assert screen.query_one("#decoders", DataTable).row_count == 0
+
+
 # --- tests ----------------------------------------------------------------
 
 async def test_sessions_screen_lists():
