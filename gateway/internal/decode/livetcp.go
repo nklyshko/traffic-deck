@@ -445,8 +445,8 @@ func (f *liveTCP) New(netFlow, tcpFlow gopacket.Flow, _ *gplayers.TCP, _ reassem
 	return s
 }
 
-// tcpStream is one reassembled TCP connection: its TLS decryptor, and — once classified
-// from its first decrypted bytes — either a custom-decoder session or an HTTP/1.1 parser.
+// tcpStream is one reassembled TCP connection: its TLS decryptor, native protocol
+// parser, or (only after native recognition fails) a custom decoder session.
 type tcpStream struct {
 	lt                                 *liveTCP
 	connID                             string // this connection's id; goes on every flow it carries
@@ -459,7 +459,7 @@ type tcpStream struct {
 	reset       atomic.Bool // a TCP RST was seen (set on the packet loop, read by the HTTP parser)
 	sniffed     bool        // checked the first client bytes look like TLS
 	plaintext   bool        // first client bytes weren't TLS → parse the stream as cleartext HTTP
-	decided     bool        // classified the connection from its first decrypted client bytes
+	decided     bool        // native handling or its custom/undecoded fallback has been selected
 	matched     bool        // a custom decoder claimed it
 	isHTTP      bool        // decoding as HTTP/1.1
 	isH2        bool        // decoding as HTTP/2
@@ -473,6 +473,7 @@ type tcpStream struct {
 	h2Sess        *h2Stream
 	preBuf        []appChunk // decrypted bytes buffered until classification
 	peek          []byte
+	serverPeek    []byte
 	preBytes      int
 	decErr        error
 	customPending decoders.Turn
@@ -495,6 +496,16 @@ type tcpStream struct {
 	// (see byteStream.WriteTS) because the HTTP/2 parsers run asynchronously.
 	curTS time.Time
 }
+
+// Native handlers report recognition independently of whether they emit any flows.
+// Only nativeNotRecognized permits a custom decoder claim.
+type nativeRecognition uint8
+
+const (
+	nativeNotRecognized nativeRecognition = iota
+	nativeNeedMore
+	nativeRecognized
+)
 
 // appChunk is one decrypted application record buffered before classification, with the
 // capture time of the packet it came from so the replay after classification times each
@@ -659,7 +670,8 @@ func (s *tcpStream) feedConnect(fromClient bool, data []byte) {
 				s.serverHost, s.serverPort = host, port
 			}
 			s.sniffed, s.decided, s.plaintext = false, false, false
-			s.preBuf, s.connReq, s.connResp = nil, nil, nil
+			s.preBuf, s.peek, s.serverPeek, s.preBytes = nil, nil, nil, 0
+			s.connReq, s.connResp = nil, nil
 			s.route(true, leftClient)  // the tunnelled client bytes (typically a TLS ClientHello)
 			s.route(false, leftServer) // and any server bytes already past the response header
 			return
@@ -741,9 +753,16 @@ func (s *tcpStream) ReassemblyComplete(_ reassembly.AssemblerContext) bool {
 	if s.dropped && s.conn.Unsupported() {
 		s.lt.undecoded(s, UndecodedUnsupported, s.conn.UnsupportedReason())
 	}
+	if s.decided && !s.matched && !s.isHTTP && !s.isH2 {
+		rec := s.undecodedRecord(UndecodedUnparsed, "")
+		if s.midstreamTLS {
+			rec.Reason, rec.Detail = UndecodedHandshake, "TLS records with no handshake: the connection began before the capture"
+		}
+		s.lt.reportUndecoded(rec)
+	}
 	if s.isHTTP && !s.isH2 && !s.matched {
-		// HTTP/1.1 is the fallback for bytes nothing else claimed; whether any request came
-		// out is known only once its parser drains (see LiveDecode).
+		// Recognition is not successful flow decoding. Wait for native HTTP parsing
+		// to drain before indexing a recognized connection with no request.
 		if s.httpFlows != nil {
 			rec := s.undecodedRecord(UndecodedUnparsed, "")
 			if s.midstreamTLS {
@@ -775,9 +794,8 @@ func hostLabel(sni, host string) string {
 	return host
 }
 
-// onApp receives application bytes — decrypted from the TLS layer, or raw for a cleartext
-// connection. It buffers until the first client bytes arrive, classifies the connection
-// (custom decoder / HTTP/2 / HTTP/1.1), then dispatches each chunk to the chosen decoder.
+// onApp receives plaintext after transport/TLS handling. Both directions must pass
+// native recognition before custom matching; fragmented native prefixes stay buffered.
 func (s *tcpStream) onApp(fromClient bool, plain []byte) {
 	if s.dropped {
 		return
@@ -790,11 +808,13 @@ func (s *tcpStream) onApp(fromClient bool, plain []byte) {
 			s.preBytes += n
 			if fromClient {
 				s.peek = append(s.peek, plain[:n]...)
+			} else {
+				s.serverPeek = append(s.serverPeek, plain[:n]...)
 			}
 		}
-		http := bytes.HasPrefix(s.peek, []byte("PRI * HTTP/2.0\r\n")) || looksLikeHTTP1Request(s.peek)
-		if fromClient && !http && s.preBytes < maxDecoderPeek &&
-			(httpPrefixPending(s.peek) || len(s.peek) < max(1, decoderPeekBytes())) {
+		result := s.offerNative(s.peek)
+		if result != nativeRecognized && s.preBytes < maxDecoderPeek &&
+			(result == nativeNeedMore || (fromClient && len(s.peek) < max(1, decoderPeekBytes()))) {
 			return
 		}
 		s.releasePeek()
@@ -807,16 +827,15 @@ func (s *tcpStream) onApp(fromClient bool, plain []byte) {
 }
 
 func (s *tcpStream) releasePeek() {
-	if s.decided {
-		return
-	}
 	cur := s.curTS
 	if len(s.preBuf) > 0 {
 		s.curTS = s.preBuf[0].ts
 	}
-	s.classify(s.peek)
+	if !s.decided {
+		s.classify(s.peek)
+	}
 	buffered := s.preBuf
-	s.preBuf, s.peek, s.preBytes = nil, nil, 0
+	s.preBuf, s.peek, s.serverPeek, s.preBytes = nil, nil, nil, 0
 	for _, c := range buffered {
 		s.curTS = c.ts
 		s.dispatch(c.fromClient, c.data)
@@ -824,50 +843,34 @@ func (s *tcpStream) releasePeek() {
 	s.curTS = cur
 }
 
-// A fragmented request line must not become a custom protocol just because a host
-// rule matches before the HTTP version arrives.
-func httpPrefixPending(b []byte) bool {
-	if len(b) == 0 {
-		return false
+// Native handlers own recognition. A claim is permanent even if the parser later
+// fails or emits no flows; only an explicit rejection permits custom matching.
+func (s *tcpStream) offerNative(firstClient []byte) nativeRecognition {
+	h2 := recognizeHTTP2(firstClient, s.serverPeek)
+	if h2 == nativeRecognized {
+		s.decided, s.isH2 = true, true
+		s.h2Sess = newH2Stream(s)
+		return nativeRecognized
 	}
-	if bytes.HasPrefix([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), b) {
-		return true
+	h1 := recognizeHTTP1(firstClient, s.serverPeek)
+	if h1 == nativeRecognized {
+		s.decided, s.isHTTP = true, true
+		s.httpSess = newHTTPStream(s)
+		return nativeRecognized
 	}
-	for _, method := range http1Methods {
-		if bytes.HasPrefix(method, b) {
-			return true
-		}
-		if bytes.HasPrefix(b, method) && !bytes.Contains(b, []byte("\n")) && !bytes.Contains(b, []byte(" HTTP/1.")) {
-			return true
-		}
+	if h1 == nativeNeedMore || h2 == nativeNeedMore {
+		return nativeNeedMore
 	}
-	return false
+	return nativeNotRecognized
 }
 
-// classify decides how to decode the connection from its first decrypted client bytes.
-//
-// Detection is by content, not just the connection's host. A host that speaks a custom
-// binary protocol (e.g. MAX) commonly also serves plain HTTP/2 and HTTP/1.1 on *other*
-// connections — static assets, images, a WebSocket upgrade. Matching the custom decoder by
-// host alone would commit those HTTP connections to a decoder that frames none of their
-// bytes, so no flow is ever emitted and they are silently dropped. So sniff HTTP first and
-// fall back to a host-matched custom decoder only for a genuinely non-HTTP byte stream (a
-// raw MAX transport opens straight with binary frames, never an HTTP request-line or the
-// h2 preface, so this split is unambiguous); the tshark path's decodeCustomStreams skips
-// HTTP-dissected streams the same way, so the two agree. A WebSocket-transported
-// custom protocol still decodes: the HTTP/1.1 path hands the upgraded connection to a WS
-// decoder (e.g. MAX-over-WebSocket) after the 101.
 func (s *tcpStream) classify(firstClient []byte) {
+	result := s.offerNative(firstClient)
 	s.decided = true
-	// HTTP/2 (ALPN h2) opens with the client connection preface.
-	if bytes.HasPrefix(firstClient, []byte("PRI * HTTP/2.0\r\n")) {
-		s.h2Sess = newH2Stream(s)
-		s.isH2 = true
-		return
-	}
-	if looksLikeHTTP1Request(firstClient) {
-		s.httpSess = newHTTPStream(s)
-		s.isHTTP = true
+	// EOF or the peek limit can end an unresolved native prefix. It remains
+	// undecoded, rather than being offered to a custom hostname rule. TLS records
+	// captured without a handshake likewise aren't plaintext custom payloads.
+	if result != nativeNotRecognized || s.midstreamTLS {
 		return
 	}
 	meta := tcpConnMeta(s.conn.SNI(), s.serverHost, s.serverPort, s.clientAddr)
@@ -888,37 +891,6 @@ func (s *tcpStream) classify(firstClient []byte) {
 		log.Printf("live decode: matched %s decoder for %s (%s)", m[0].Name(), s.conn.SNI(), s.serverHost)
 		return
 	}
-	s.httpSess = newHTTPStream(s)
-	s.isHTTP = true
-}
-
-// http1Methods are the HTTP/1.x request methods a decrypted client stream may open with —
-// used to tell a plaintext HTTP/1.1 connection (including a WebSocket upgrade) apart from a
-// binary custom protocol on the same host.
-var http1Methods = [][]byte{
-	[]byte("GET "), []byte("POST "), []byte("PUT "), []byte("HEAD "), []byte("DELETE "),
-	[]byte("OPTIONS "), []byte("PATCH "), []byte("CONNECT "), []byte("TRACE "),
-}
-
-// looksLikeHTTP1Request reports whether b begins with an HTTP/1.x request line
-// (METHOD SP request-target SP "HTTP/1."). The version token is checked too so a binary
-// custom-protocol frame that merely starts with these bytes isn't mistaken for HTTP.
-func looksLikeHTTP1Request(b []byte) bool {
-	hasMethod := false
-	for _, m := range http1Methods {
-		if bytes.HasPrefix(b, m) {
-			hasMethod = true
-			break
-		}
-	}
-	if !hasMethod {
-		return false
-	}
-	line := b
-	if i := bytes.IndexByte(b, '\n'); i >= 0 {
-		line = b[:i]
-	}
-	return bytes.Contains(line, []byte(" HTTP/1."))
 }
 
 func (s *tcpStream) dispatch(fromClient bool, plain []byte) {
