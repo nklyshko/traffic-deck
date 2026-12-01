@@ -1,0 +1,52 @@
+"""Replace this example framing with your protocol; keep matching narrowly scoped."""
+from trafficdeck_decoder_sdk import Chunk, ConnMeta, Decoder, MatchRules, Message, Prefix, Session, Transport
+
+MAGIC = b"TDDEMO\x00\x01"
+HEADER_SIZE = len(MAGIC) + 4
+MAX_PAYLOAD = 1024 * 1024
+
+
+class ExampleSession(Session):
+    def __init__(self) -> None:
+        # TCP directions are independent streams; interleaving must not join their bytes.
+        self._buffers = {True: bytearray(), False: bytearray()}
+
+    def feed(self, chunk: Chunk) -> list[Message]:
+        buf = self._buffers[chunk.from_client]
+        buf.extend(chunk.data)
+        messages = []
+        offset = 0
+        while len(buf) - offset >= HEADER_SIZE:
+            if buf[offset:offset + len(MAGIC)] != MAGIC:
+                raise ValueError("invalid example protocol magic")
+            length = int.from_bytes(buf[offset + len(MAGIC):offset + HEADER_SIZE], "big")
+            if length > MAX_PAYLOAD:
+                raise ValueError("example payload exceeds 1 MiB limit")
+            end = offset + HEADER_SIZE + length
+            if len(buf) < end:
+                break
+            messages.append(Message(
+                from_client=chunk.from_client,
+                payload=bytes(buf[offset + HEADER_SIZE:end]),
+                ts_unix_micros=chunk.ts_unix_micros,
+                fields={"example.length": str(length)},
+            ))
+            offset = end
+        # Delete once per chunk, not once per frame, to avoid quadratic copying.
+        if offset:
+            del buf[:offset]
+        if not MAGIC.startswith(bytes(buf[:len(MAGIC)])):
+            raise ValueError("invalid example protocol magic")
+        return messages
+
+
+class ExampleDecoder(Decoder):
+    name = "{{.Name}}"
+    transports = ({{.PythonTransports}})
+    match_rules = (MatchRules(prefix=(Prefix(magic=MAGIC),)),)
+    ws_frames = ("binary",)
+
+    def new_session(self, conn: ConnMeta) -> Session:
+        if conn.transport not in self.transports:
+            raise ValueError("unsupported transport")
+        return ExampleSession()

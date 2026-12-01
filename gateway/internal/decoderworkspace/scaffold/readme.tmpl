@@ -1,0 +1,99 @@
+# {{.Name}}
+
+A TrafficDeck decoder package generated with the bundled decoder SDK. No decoder has
+been enrolled in TrafficDeck, and no running host has been restarted.
+
+## Develop and test
+
+Requires Python 3.12+ and uv. From this directory:
+
+```sh
+uv sync
+uv run pytest
+```
+
+`uv sync` creates this project's `.venv` and `uv.lock`. It may download Python and build/test
+dependencies. The SDK is exported locally into `wheels/`, with provenance in
+`wheels/sdk-export.toml`. Its explicit local index prevents resolution from a public-index
+namesake and avoids depending on a TrafficDeck checkout or installation path.
+No Python host, protobuf bindings, or gRPC implementation is needed in this project.
+
+`wheels/` is generated and Git-ignored. Do not commit wheels or their export manifest.
+Keep source, tests, configuration, and optionally `uv.lock` in Git. After a fresh clone:
+
+```sh
+trafficdeck sdk export ./wheels --sdk decoders
+uv lock --upgrade-package trafficdeck-decoder-sdk
+uv sync
+uv run pytest
+```
+
+The SDK lock refresh accommodates a different compatible SDK build. Export refuses
+conflicting artifacts; deliberately remove only the generated `wheels/` before replacing
+an old export. With uv 0.11.21, local wheel resolution fails in project paths containing
+`#`; use a path without that character if environment preparation reports a truncated path.
+
+## Example protocol
+
+`src/{{.Module}}/decoder.py` exports `ExampleDecoder`. Each frame is:
+
+```text
+8-byte magic TDDEMO\x00\x01 | 4-byte unsigned big-endian payload length | payload
+```
+
+Payloads are limited to 1 MiB. The client must begin with the magic for prefix matching.
+Supported transports: `ExampleDecoder.transports` in the generated implementation. For
+WebSocket, only binary data payloads are accepted. The sample allows multiple frames in a
+chunk and frames split across chunks; it buffers client and server directions independently.
+Its narrow prefix rule deliberately does not claim unrelated traffic. Replace the protocol,
+matching rules, metadata and tests with your own before using real captures.
+
+Run the example without a gateway:
+
+```sh
+uv run python - <<'PY'
+from {{.Module}} import ExampleDecoder
+from {{.Module}}.decoder import MAGIC
+from trafficdeck_decoder_sdk import Chunk, ConnMeta, Transport
+from trafficdeck_decoder_sdk.testing import decode_chunks
+
+decoder = ExampleDecoder()
+transport = decoder.transports[0]
+payload = b"hello"
+wire = MAGIC + len(payload).to_bytes(4, "big") + payload
+messages = decode_chunks(decoder, [Chunk(True, wire,
+    ws_frame="binary" if transport == Transport.WS else "")], ConnMeta(transport=transport))
+print(messages[0].payload.decode())
+PY
+```
+
+## Enroll explicitly
+
+Decoders are trusted code. After reviewing and testing your implementation:
+
+```sh
+trafficdeck decoders add --editable .
+trafficdeck decoders list
+```
+
+Enrollment prepares a separate TrafficDeck-managed environment and may activate a running
+host, interrupting its active decoder sessions. It does not use this project's `.venv`.
+The host supplies its exact compatible runtime SDK; the local SDK export and uv source override
+are development-only. Other runtime imports must be declared in `[project].dependencies`.
+
+After code changes, use `trafficdeck decoders restart`. After dependency changes, use
+`trafficdeck decoders sync`. Restart/activation interrupts active decoder sessions; retained
+bytes and completed messages remain. `reload` discovers additions, not changed imports.
+
+Native protocol handling precedes raw custom matching: HTTP connections cannot be claimed
+by broad hostname rules. WebSocket custom decoding happens after native upgrade/frame parsing.
+
+Optional capture test, after enrollment:
+
+```sh
+trafficdeck decoders test --pcap capture.pcap --keylog key.log --decoder {{.Name}}
+```
+
+The capture must contain your protocol and TLS must be decryptable if present. Capture/key-log
+files can contain secrets; keep them private and out of Git. This test prints messages without
+creating a stored session.

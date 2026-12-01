@@ -61,7 +61,10 @@ No background package updates occur.
 
 ## Authoring a decoder package
 
-Export the public SDK into your repository:
+Start with the [decoder tutorial](decoder-tutorial.md) to generate a tested package using
+`trafficdeck decoders init`, develop it locally, and enroll it explicitly. To assemble a
+package manually, export the public SDK into a generated, Git-ignored `wheels/` directory
+inside your project:
 
 ```sh
 trafficdeck sdk export ./wheels --sdk decoders
@@ -82,20 +85,43 @@ dependencies = ["trafficdeck-decoder-sdk>=1.0,<2"]
 [project.entry-points."trafficdeck.decoders"]
 example = "example_decoder:ExampleDecoder"
 
-[tool.uv]
-find-links = ["wheels"]
+[[tool.uv.index]]
+name = "trafficdeck-sdk"
+url = "wheels"
+format = "flat"
+explicit = true
+
+[tool.uv.sources]
+trafficdeck-decoder-sdk = { index = "trafficdeck-sdk" }
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 ```
 
-Your project can use `uv sync` and its own tests. The relative wheel directory avoids a
-dependency on an app-bundle or TrafficDeck source path. SDK test helpers exercise sessions
-in memory. Other build/test dependencies still need to be declared by your project.
+Your project can use `uv sync` and its own tests. The explicit named flat index restricts
+SDK resolution to the exported source, without pinning a wheel filename or depending on
+an app-bundle or TrafficDeck source path. SDK test helpers exercise sessions in memory.
+Other build/test dependencies still need to be declared by your project.
+
+Add `wheels/` to `.gitignore` for a manually assembled project; `decoders init` does this
+for you. Do not commit SDK wheels or their provenance manifest. `uv.lock` can remain
+tracked. After a fresh clone, reconstruct the export and refresh its SDK lock before
+synchronizing:
+
+```sh
+trafficdeck sdk export ./wheels --sdk decoders
+uv lock --upgrade-package trafficdeck-decoder-sdk
+uv sync
+```
+
+The lock refresh accommodates a different compatible exported SDK build. Immediately
+after `decoders init`, the export already exists and initial setup needs only `uv sync`.
+To replace an existing conflicting export, deliberately remove the generated `wheels/`
+directory first; do not commit artifacts to make another clone work.
 
 At runtime TrafficDeck supplies its exact SDK wheel satisfying your package's compatibility
-range. It does not use your development `.venv`, lockfile, or vendored test SDK. All external
+range. It does not use your development `.venv`, lockfile, or locally exported test SDK. All external
 packages within one host share dependencies; incompatible dependency sets cannot currently
 run together. One package may export several entry points, and several repositories can be
 configured simultaneously.
@@ -137,6 +163,8 @@ Decoders are trusted Python code, not sandboxed plugins.
 
 ## Distribution note
 
-The SDK export mechanism does not grant redistribution rights. The repository currently has
-no declared software license; select a license before publishing SDK wheels or decoder
-repositories containing those wheels to other people.
+SDK wheels and their provenance manifests are generated local development artifacts, not
+files to commit or include in decoder source repositories. Keep decoder distribution
+source-only; TrafficDeck supplies the managed runtime SDK separately. The SDK export
+mechanism does not grant redistribution rights, and this repository currently has no
+declared software license.
