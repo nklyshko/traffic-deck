@@ -117,6 +117,7 @@ tui/run.sh     # the TUI, GATEWAY_ADDR overridable
 | [MCP server](docs/mcp.md) | tools, paging, running it |
 | [Configuration](docs/configuration.md) | every environment variable |
 | [Custom decoders](docs/decoders.md) | decoding a non-HTTP binary protocol |
+| [Decoder tutorial](docs/decoder-tutorial.md) | scaffold, test, and enroll a Python decoder package |
 | [Sharing sessions](docs/sessions.md) | export/import a session bundle |
 | [TLS fingerprint names](docs/fingerprints.md) | naming clients from JA3/JA4 |
 | [Third-party modules](docs/modules.md) | plugging in your own capture source or viewer |

@@ -55,10 +55,23 @@ func runSDK(args []string) {
 }
 func runDecoders(args []string) {
 	if len(args) == 0 {
-		log.Fatal("usage: trafficdeck decoders list|add|sync|update|reload|restart|test")
+		log.Fatal("usage: trafficdeck decoders init|list|add|sync|update|reload|restart|test")
 	}
 	ctx := context.Background()
 	switch args[0] {
+	case "init":
+		dir, opts, err := parseDecoderInit(args[1:])
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		result, err := workspace().Init(ctx, dir, opts)
+		if err != nil {
+			log.Fatal(err)
+		}
+		printDecoderInit(result)
 	case "add":
 		fs := flag.NewFlagSet("decoders add", flag.ExitOnError)
 		editable := fs.Bool("editable", false, "install a local checkout editable")
