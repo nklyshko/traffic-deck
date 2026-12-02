@@ -57,7 +57,12 @@ Each runtime has separately locked generations under `$TRAFFIC_DECK_HOME/decoder
 A pending configuration does not replace a working generation on startup. If a new runtime
 has no prepared custom environment, it reports that sync is required and runs the default
 host with an empty protocol registry.
-No background package updates occur.
+No background package updates occur. `make install` finishes by running the newly installed
+binary's `decoders sync --no-activate`, preparing custom decoders for its runtime without
+restarting a live gateway. This step may download dependencies. If it fails, the application
+remains installed and the installer prints a warning and an exact retry command; preserved
+package declarations and previous runtime generations are not removed. The prepared generation
+is used when the new gateway starts. A running gateway keeps its current host.
 
 ## Authoring a decoder package
 

@@ -290,3 +290,12 @@ rm "$PREFIX/.incomplete"
 mkdir -p "$BINDIR"
 ln -sf "$PREFIX/bin/trafficdeck" "$BINDIR/trafficdeck"
 echo "installed ${commit:0:12} into $PREFIX"
+
+# Use the completed install's runtime, never PATH's older binary. Do not interrupt captures.
+echo "preparing custom decoders for the installed runtime (may download dependencies)"
+if "$PREFIX/bin/trafficdeck" decoders sync --no-activate; then
+  echo "custom decoder environment prepared; running gateways were not restarted"
+else
+  echo "install: application installed, but custom decoder sync failed; custom decoders may be unavailable" >&2
+  printf 'install: retry: %q decoders sync --no-activate\n' "$PREFIX/bin/trafficdeck" >&2
+fi

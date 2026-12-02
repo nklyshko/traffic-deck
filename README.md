@@ -84,6 +84,9 @@ Wireshark's ChmodBPF helper.
 - On macOS, after `make install-pktap`, `trafficdeck pktap` starts the per-process Chrome source
   (it asks for sudo).
 - The install brings its own Python, and every Frida version Android captures can use.
+- After installation, it syncs custom decoders for the new runtime without restarting running
+  gateways. Sync may download dependencies. A failure leaves the application installed and prints
+  a warning with the command to retry.
 - Both copies share `~/.traffic-deck` and keep separate data. Running both at once needs a different
   `GATEWAY_ADDR` and `MCP_PORT` on one of them. Going back to an older install after a newer one has
   migrated your data isn't supported. See [ADR-0017](docs/adr/0017-frozen-install.md).
