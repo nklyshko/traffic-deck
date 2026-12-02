@@ -92,8 +92,8 @@ class Prefix:
         if self.mask and len(self.mask) != len(self.magic):
             raise ValueError("mask and magic must have equal length")
         _int(self.offset, "offset", 0, (1 << 32) - 1)
-        if self.offset + len(self.magic) > (1 << 32) - 1:
-            raise ValueError("prefix end exceeds uint32")
+        if self.offset + len(self.magic) > 65536:
+            raise ValueError("prefix end exceeds 65536")
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,7 @@ class MatchRules:
                 raise ValueError("host must be a DNS suffix, not a URL or wildcard")
         for prefix in self.ip_prefix:
             _str(prefix, "ip_prefix", nonempty=True)
-            parts = prefix.rstrip(".").split(".")
+            parts = prefix.removesuffix(".").split(".")
             if len(parts) > 4 or any(not p.isascii() or not p.isdigit() or int(p) > 255 for p in parts):
                 raise ValueError("ip_prefix must be a dotted IPv4 prefix")
         for path in self.path_prefix:
@@ -128,7 +128,7 @@ class MatchRules:
             _int(port, "port", 1, 65535)
         if type(self.needs_rpc) is not bool:
             raise ValueError("needs_rpc must be bool")
-        _int(self.peek_bytes, "peek_bytes", 0, (1 << 32) - 1)
+        _int(self.peek_bytes, "peek_bytes", 0, 65536)
 
 
 @dataclass(frozen=True)

@@ -45,8 +45,9 @@ func installPipelineDecoder(t *testing.T, d *trafficv1.DecoderDescriptor, factor
 	})
 }
 func pipelineDescriptor(transport trafficv1.DecoderTransport, peek uint32) *trafficv1.DecoderDescriptor {
+	// NUL distinguishes this fixture from an unfinished HTTP method token.
 	return &trafficv1.DecoderDescriptor{Name: "pipeline-test", Transports: []trafficv1.DecoderTransport{transport},
-		Match: []*trafficv1.DecoderMatchRules{{PeekBytes: peek, Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC!")}}, Host: []string{"pipeline.test"}}}}
+		Match: []*trafficv1.DecoderMatchRules{{PeekBytes: peek, Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC\x00")}}, Host: []string{"pipeline.test"}}}}
 }
 func pipelineStream(msgs *[]*Message, failures *[]*UndecodedConn) *tcpStream {
 	lt := &liveTCP{onFlow: func(*Flow, bool) {}, onMsg: func(m *Message) { *msgs = append(*msgs, m) }, onUndecoded: func(u *UndecodedConn) { *failures = append(*failures, u) }}
@@ -74,9 +75,9 @@ func TestLiveDecoderNilSessionIsFailure(t *testing.T) {
 	var msgs []*Message
 	var failures []*UndecodedConn
 	s := pipelineStream(&msgs, &failures)
-	s.onApp(true, []byte("MAGIC!payload"))
+	s.onApp(true, []byte("MAGIC\x00payload"))
 	s.ReassemblyComplete(nil)
-	if len(msgs) != 0 || len(failures) != 1 || failures[0].Reason != UndecodedDecoderFailed || string(s.flow.RequestBody) != "MAGIC!payload" {
+	if len(msgs) != 0 || len(failures) != 1 || failures[0].Reason != UndecodedDecoderFailed || string(s.flow.RequestBody) != "MAGIC\x00payload" {
 		t.Fatalf("nil session lost failure/raw data: %+v %+v", s.flow, failures)
 	}
 }
@@ -85,7 +86,7 @@ func TestWSDecoderNilSessionIsFailure(t *testing.T) {
 	opens := 0
 	installPipelineDecoder(t, pipelineDescriptor(trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, 0), func(decoders.ConnMeta) decoders.Session { opens++; return nil })
 	s := &WSDecoderState{Meta: decoders.ConnMeta{Transport: decoders.WS}}
-	if _, handled, err := s.Feed(decoders.Turn{FromClient: true, Data: []byte("MAGIC!")}, "binary"); !handled || err == nil {
+	if _, handled, err := s.Feed(decoders.Turn{FromClient: true, Data: []byte("MAGIC\x00")}, "binary"); !handled || err == nil {
 		t.Fatalf("nil session handled=%v err=%v", handled, err)
 	}
 	s.Feed(decoders.Turn{Data: []byte("after")}, "binary")
@@ -107,20 +108,20 @@ func TestLiveDecoderPrefixPeekWaitReplayAndTime(t *testing.T) {
 		t.Fatal("short prefix dispatched")
 	}
 	s.curTS = time.Unix(101, 0)
-	s.onApp(true, []byte("GIC!payload"))
+	s.onApp(true, []byte("GIC\x00payload"))
 	s.curTS = time.Unix(102, 0)
 	s.onApp(false, []byte("reply"))
 	s.ReassemblyComplete(nil)
-	if len(meta.Names) != 0 || string(meta.FirstClientBytes) != "MAGIC!payload" {
+	if len(meta.Names) != 0 || string(meta.FirstClientBytes) != "MAGIC\x00payload" {
 		t.Fatalf("metadata %+v", meta)
 	}
-	if len(sess.turns) != 3 || string(sess.turns[0].Data) != "MA" || string(sess.turns[1].Data) != "GIC!payload" || sess.turns[2].FromClient {
+	if len(sess.turns) != 3 || string(sess.turns[0].Data) != "MA" || string(sess.turns[1].Data) != "GIC\x00payload" || sess.turns[2].FromClient {
 		t.Fatalf("replay %+v", sess.turns)
 	}
 	if len(msgs) != 3 || msgs[0].TSUnixMicros != 100_000_000 || msgs[1].TSUnixMicros != 101_000_000 {
 		t.Fatalf("timestamps %+v", msgs)
 	}
-	if string(s.flow.RequestBody) != "MAGIC!payload" || string(s.flow.ResponseBody) != "reply" || sess.closes != 1 || len(failures) != 0 {
+	if string(s.flow.RequestBody) != "MAGIC\x00payload" || string(s.flow.ResponseBody) != "reply" || sess.closes != 1 || len(failures) != 0 {
 		t.Fatalf("raw/close/failure %+v %d %+v", s.flow, sess.closes, failures)
 	}
 }
@@ -195,14 +196,14 @@ func TestLiveDecoderFailureKeepsMessagesRawAndCloses(t *testing.T) {
 			var msgs []*Message
 			var failures []*UndecodedConn
 			s := pipelineStream(&msgs, &failures)
-			s.onApp(true, []byte("MAGIC!"))
+			s.onApp(true, []byte("MAGIC\x00"))
 			s.onApp(false, []byte("second"))
 			s.onApp(true, []byte("after"))
 			s.ReassemblyComplete(nil)
 			if len(failures) != 1 || failures[0].Reason != UndecodedDecoderFailed || bytes.Contains([]byte(failures[0].Detail), []byte("stack")) || bytes.Contains([]byte(failures[0].Detail), []byte("private")) {
 				t.Fatalf("failure %+v", failures)
 			}
-			if len(msgs) < 2 || string(s.flow.RequestBody) != "MAGIC!after" || string(s.flow.ResponseBody) != "second" || sess.closes != 1 || !s.flow.BodyDone {
+			if len(msgs) < 2 || string(s.flow.RequestBody) != "MAGIC\x00after" || string(s.flow.ResponseBody) != "second" || sess.closes != 1 || !s.flow.BodyDone {
 				t.Fatalf("preservation %+v %+v closes %d", msgs, s.flow, sess.closes)
 			}
 		})
@@ -236,7 +237,7 @@ func TestNativeBatchCoalescesAdjacentDirections(t *testing.T) {
 	var failures []*UndecodedConn
 	s := pipelineStream(&msgs, &failures)
 	s.lt.coarseCustom = true
-	for i, p := range []string{"MAGIC!", "a", "b"} {
+	for i, p := range []string{"MAGIC\x00", "a", "b"} {
 		s.curTS = time.Unix(int64(i+1), 0)
 		s.onApp(true, []byte(p))
 	}
@@ -249,7 +250,7 @@ func TestNativeBatchCoalescesAdjacentDirections(t *testing.T) {
 	for _, turn := range sess.turns {
 		got = append(got, string(turn.Data))
 	}
-	if !reflect.DeepEqual(got, []string{"MAGIC!ab", "c", "d"}) || sess.turns[0].TSUnixMicros != 3_000_000 {
+	if !reflect.DeepEqual(got, []string{"MAGIC\x00ab", "c", "d"}) || sess.turns[0].TSUnixMicros != 3_000_000 {
 		t.Fatalf("coarse %+v", sess.turns)
 	}
 }
@@ -263,15 +264,15 @@ func TestStitchWSTextPrefixMetadataAndCloseFailure(t *testing.T) {
 	ds := &Dataset{}
 	st := newStitcher(ds, nil)
 	st.add(layers{fTCPStream: {"5"}, fFrameTime: {"100"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fIPDst: {"10.0.0.2"}, fTCPDstPort: {"443"}, fH1Method: {"GET"}, fH1Host: {"unrelated.test"}, fH1URI: {"/ws"}})
-	st.add(layers{fTCPStream: {"5"}, fFrameTime: {"101"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSOpcode: {"1"}, fWSPayload: {hexOf("MAGIC!text")}})
+	st.add(layers{fTCPStream: {"5"}, fFrameTime: {"101"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSOpcode: {"1"}, fWSPayload: {hexOf("MAGIC\x00text")}})
 	st.finish()
-	if len(ds.Messages) != 1 || ds.Messages[0].Opcode != "text" || string(ds.Messages[0].Payload) != "D:MAGIC!text" || ds.Messages[0].TSUnixMicros != 101_000_000 {
+	if len(ds.Messages) != 1 || ds.Messages[0].Opcode != "text" || string(ds.Messages[0].Payload) != "D:MAGIC\x00text" || ds.Messages[0].TSUnixMicros != 101_000_000 {
 		t.Fatalf("messages %+v", ds.Messages)
 	}
-	if string(meta.FirstClientBytes) != "MAGIC!text" || len(meta.Names) != 1 || meta.Names[0].Source == "sni" {
+	if string(meta.FirstClientBytes) != "MAGIC\x00text" || len(meta.Names) != 1 || meta.Names[0].Source == "sni" {
 		t.Fatalf("fake SNI or absent prefix %+v", meta)
 	}
-	if len(ds.Undecoded) != 1 || ds.Undecoded[0].Reason != UndecodedDecoderFailed || string(ds.Flows[0].RequestBody) != "MAGIC!text" || sess.closes != 1 {
+	if len(ds.Undecoded) != 1 || ds.Undecoded[0].Reason != UndecodedDecoderFailed || string(ds.Flows[0].RequestBody) != "MAGIC\x00text" || sess.closes != 1 {
 		t.Fatalf("closure %+v", ds.Undecoded)
 	}
 }

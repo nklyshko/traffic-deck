@@ -14,7 +14,12 @@ import (
 
 func installPushedDecoder(t *testing.T, d *trafficv1.DecoderDescriptor, factory func(decoders.ConnMeta) decoders.Session) {
 	t.Helper()
-	if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{Descriptor: d, NewSession: factory}}); err != nil {
+	installPushedRegistration(t, decoders.RemoteRegistration{Descriptor: d, NewSession: factory})
+}
+
+func installPushedRegistration(t *testing.T, registration decoders.RemoteRegistration) {
+	t.Helper()
+	if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{registration}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -99,6 +104,64 @@ func TestPushedConnMetaPreservesProvenanceAndEndpoint(t *testing.T) {
 	m = pushedConnMeta(pf)
 	if m.ServerIP != "" || len(m.Names) != 0 || decoderSNI(m) != "" || m.ServerPort != 443 {
 		t.Fatalf("hostname became IP or IP became name: %+v", m)
+	}
+}
+
+func TestPushFlowsTCPRPCRejectionKeepsRaw(t *testing.T) {
+	var peeks []string
+	opens := 0
+	installPushedRegistration(t, decoders.RemoteRegistration{
+		Descriptor: &trafficv1.DecoderDescriptor{Name: "rpc-reject",
+			Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
+			Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"rpc.test"}, NeedsRpc: true, PeekBytes: 6}}},
+		// An empty provisional peek can claim a connection that its real bytes reject.
+		MatchRPC: func(m decoders.ConnMeta) bool {
+			peeks = append(peeks, string(m.FirstClientBytes))
+			return len(m.FirstClientBytes) == 0
+		},
+		NewSession: func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} },
+	})
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	pf := pushedTCP("rpc-flow", "rpc.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "rpc.test", connOutcomeKey: "tcp_passthrough"})
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "MA", 10, true)}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "GIC!", 20, true)}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "reply", 30, false)}},
+		{SessionId: sid, Flows: []*trafficv1.Flow{pushedTCP(pf.Id, "rpc.test", pf.DstAddr, map[string]string{connOutcomeKey: "tcp_passthrough"})}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(peeks, []string{"MAGIC!"}) || opens != 0 {
+		t.Fatalf("match peeks=%q sessions=%d, want one final peek and no session", peeks, opens)
+	}
+	flow, err := st.GetFlow(ctx, sid, pf.Id)
+	if err != nil || flow.Protocol != "TCP" || flow.Metadata[connOutcomeKey] != "tcp_passthrough" {
+		t.Fatalf("rejected flow %+v err=%v", flow, err)
+	}
+	msgs, err := st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 3 {
+		t.Fatalf("raw messages %+v err=%v", msgs, err)
+	}
+	for n, want := range []string{"MA", "GIC!", "reply"} {
+		if string(msgs[n].Payload.GetInline()) != want || msgs[n].TsUnixMicros != int64((n+1)*10) || msgs[n].FromClient != (n < 2) || msgs[n].Opcode != "binary" {
+			t.Errorf("message %d = %+v, want raw %q with original timestamp/direction", n, msgs[n], want)
+		}
+	}
+	up, _, err := st.GetBodyBytes(ctx, sid, pf.Id, false)
+	if err != nil || string(up) != "MAGIC!" {
+		t.Fatalf("raw client bytes %q err=%v", up, err)
+	}
+	down, _, err := st.GetBodyBytes(ctx, sid, pf.Id, true)
+	if err != nil || string(down) != "reply" {
+		t.Fatalf("raw server bytes %q err=%v", down, err)
+	}
+	failures, err := st.ListUndecoded(ctx, sid)
+	if err != nil || len(failures) != 0 {
+		t.Fatalf("rejection became a decoder failure: %+v err=%v", failures, err)
 	}
 }
 
@@ -224,9 +287,6 @@ func pushedTCP(id, authority, dst string, meta map[string]string) *trafficv1.Flo
 		DstAddr: dst, Metadata: meta}
 }
 
-// A raw-TCP connection mitmproxy forwarded is decoded like one the pcap path decrypted:
-// a decoder claims it by its SNI, by the name the source inferred, or by the address, and
-// the flow keeps the protocol's name — and loses its "undecoded" outcome — on every push.
 func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
 	installLineDecoder(t)
 	for _, tc := range []struct {
@@ -241,18 +301,39 @@ func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
 			map[string]string{hostnameSourceKey: "ip", connOutcomeKey: "tcp_passthrough"})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			i := &Ingest{}
-			i.claimPushedTCP(tc.pf)
-			if tc.pf.Protocol != "LINE" || tc.pf.Metadata[connOutcomeKey] != "" {
-				t.Fatalf("claimed flow = protocol %q outcome %q, want LINE and none",
-					tc.pf.Protocol, tc.pf.Metadata[connOutcomeKey])
+			ctx := context.Background()
+			st, sid := queryTestStore(t)
+			defer st.Close()
+			ing := &Ingest{st: st, hub: newLiveHub()}
+			push := func(batch *trafficv1.FlowBatch) {
+				t.Helper()
+				batch.SessionId = sid
+				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
+					t.Fatal(err)
+				}
 			}
-			// The source re-pushes the flow when the connection closes, as "TCP" again.
+			push(&trafficv1.FlowBatch{Flows: []*trafficv1.Flow{tc.pf}})
+			flow, err := st.GetFlow(ctx, sid, tc.pf.Id)
+			// A name is only a prefilter: an RPC matcher still needs its final byte peek.
+			if err != nil || flow.Protocol != "TCP" || flow.Metadata[connOutcomeKey] != "tcp_passthrough" {
+				t.Fatalf("undecided flow %+v err=%v", flow, err)
+			}
+			push(&trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(tc.pf.Id, "binary", "hello\n", 10, true)}})
+			flow, err = st.GetFlow(ctx, sid, tc.pf.Id)
+			if err != nil || flow.Protocol != "LINE" || flow.Metadata[connOutcomeKey] != "" {
+				t.Fatalf("decided flow %+v err=%v", flow, err)
+			}
 			again := pushedTCP(tc.pf.Id, tc.pf.Authority, tc.pf.DstAddr,
 				map[string]string{connOutcomeKey: "tcp_passthrough"})
-			i.claimPushedTCP(again)
-			if again.Protocol != "LINE" || again.Metadata[connOutcomeKey] != "" {
-				t.Fatalf("re-pushed flow = protocol %q outcome %q", again.Protocol, again.Metadata[connOutcomeKey])
+			again.DurationMicros = 123
+			push(&trafficv1.FlowBatch{Flows: []*trafficv1.Flow{again}})
+			flow, err = st.GetFlow(ctx, sid, tc.pf.Id)
+			if err != nil || flow.Protocol != "LINE" || flow.Metadata[connOutcomeKey] != "" || flow.DurationMicros != 123 {
+				t.Fatalf("re-pushed flow %+v err=%v", flow, err)
+			}
+			up, _, err := st.GetBodyBytes(ctx, sid, tc.pf.Id, false)
+			if err != nil || string(up) != "hello\n" {
+				t.Fatalf("re-pushed raw bytes %q err=%v", up, err)
 			}
 		})
 	}

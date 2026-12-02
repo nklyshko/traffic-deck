@@ -39,6 +39,51 @@ class Echo(Decoder):
         return [Message(chunk.from_client, chunk.data, "text/plain", chunk.ts_unix_micros, {"test": "value"})]
 
 
+class ClosingEcho(Echo):
+    def __init__(self):
+        self.closed = Queue()
+
+    def new_session(self, conn):
+        decoder = self
+
+        class Session(Echo):
+            def close(self):
+                decoder.closed.put(conn.path)
+                if conn.path == "close-error":
+                    raise ValueError("close failed")
+
+        return Session()
+
+
+@pytest.fixture
+def grpc_host(tmp_path):
+    host = DecoderService(Registry(tmp_path, builtins=[ClosingEcho], entry_points=lambda: []), max_sessions=2)
+    server, port = create_server(host, "127.0.0.1:0")
+    server.start()
+    channel = grpc.insecure_channel(f"127.0.0.1:{port}", options=(
+        ("grpc.max_receive_message_length", 16 << 20),
+    ))
+    try:
+        yield host, rpc.DecoderServiceStub(channel)
+    finally:
+        channel.close()
+        server.stop(0).wait()
+
+
+def test_explicit_close_releases_session_once_over_grpc(grpc_host):
+    host, stub = grpc_host
+    responses = list(stub.Decode(iter([
+        opened("a", path="a"), opened("b", path="b"), close("a", 1),
+        chunk("b", 1, b"ok"), close("b", 2), close("a", 2),
+    ]), timeout=10))
+    assert not any(response.error for response in responses[:5])
+    assert responses[3].messages[0].payload == b"ok"
+    assert responses[5].error == "ValueError: connection is not open"
+    closed = host.registry.decoders["echo"].decoder.closed
+    assert [closed.get_nowait(), closed.get_nowait()] == ["a", "b"]
+    assert closed.empty()
+
+
 def service(tmp_path, **kwargs):
     return DecoderService(Registry(tmp_path, builtins=[Echo], entry_points=lambda: []), **kwargs)
 
@@ -53,6 +98,100 @@ def chunk(conn_id, seq, data=b"", **kwargs):
 
 def close(conn_id, seq):
     return pb.DecodeRequest(close=pb.DecoderClose(conn_id=conn_id, seq=seq))
+
+
+@pytest.mark.parametrize(("bad", "error"), [
+    (close("a", 1), "ValueError: close failed"),
+    (chunk("a", 1, b"raise"), "ValueError: feed failed"),
+    (chunk("a", 1, b"invalid"), "ValueError: feed must return list[Message]"),
+    (chunk("a", 2), "ValueError: connection sequence is not consecutive"),
+    (opened("a"), "ValueError: connection is already open"),
+    (chunk("a", 1, b"bad", ws_frame="binary"), "ValueError: TCP chunk must not specify a WebSocket frame kind"),
+])
+def test_connection_failure_releases_once_despite_close_error_over_grpc(grpc_host, bad, error):
+    host, stub = grpc_host
+    responses = list(stub.Decode(iter([
+        opened("a", path="close-error"), opened("b", path="b"), bad,
+        chunk("b", 1, b"ok"), chunk("a", 2), close("b", 2),
+    ]), timeout=10))
+    assert responses[2].error == error
+    assert not responses[2].messages
+    assert responses[3].messages[0].payload == b"ok"
+    assert responses[4].error == "ValueError: connection is not open"
+    assert not responses[5].error
+    closed = host.registry.decoders["echo"].decoder.closed
+    assert [closed.get_nowait(), closed.get_nowait()] == ["close-error", "b"]
+    assert closed.empty()
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["eof", "cancel"])
+def test_stream_teardown_releases_all_sessions_despite_close_error_over_grpc(grpc_host, cancel):
+    host, stub = grpc_host
+    requests = Queue()
+
+    def iterator():
+        while (request := requests.get()) is not None:
+            yield request
+
+    responses = stub.Decode(iterator(), timeout=10)
+    try:
+        requests.put(opened("a", path="close-error"))
+        requests.put(opened("b", path="b"))
+        assert not next(responses).error
+        assert not next(responses).error
+        if cancel:
+            responses.cancel()
+        requests.put(None)
+        if cancel:
+            with pytest.raises(grpc.RpcError):
+                next(responses)
+        else:
+            assert list(responses) == []
+        closed = host.registry.decoders["echo"].decoder.closed
+        assert [closed.get(timeout=2), closed.get(timeout=2)] == ["close-error", "b"]
+        assert closed.empty()
+        reopened = list(stub.Decode(iter([
+            opened("c", path="c"), opened("d", path="d"), close("c", 1), close("d", 1),
+        ]), timeout=10))
+        assert not any(response.error for response in reopened)
+        assert [closed.get_nowait(), closed.get_nowait()] == ["c", "d"]
+        assert closed.empty()
+    finally:
+        responses.cancel()
+        requests.put(None)
+
+
+@pytest.mark.parametrize("output", ["payload", "batch", "fields", "envelope"])
+def test_oversized_output_is_connection_scoped_over_grpc(grpc_host, output):
+    host, stub = grpc_host
+    decoder = host.registry.decoders["echo"].decoder
+    original_new_session = decoder.new_session
+
+    def new_session(conn):
+        session = original_new_session(conn)
+        if conn.path == "large":
+            def feed(chunk):
+                if output == "batch":
+                    return [Message(True, b"x" * (1 << 20)) for _ in range(17)]
+                if output == "fields":
+                    return [Message(True, b"", fields={"field": "x" * (17 << 20)})]
+                if output == "envelope":
+                    return [Message(True, b"x" * ((16 << 20) - 512))]
+                return [Message(True, b"x" * (17 << 20))]
+            session.feed = feed
+        return session
+
+    decoder.new_session = new_session
+    conn_id = "a" * 1024 if output == "envelope" else "a"
+    responses = list(stub.Decode(iter([
+        opened(conn_id, path="large"), opened("b", path="b"),
+        chunk(conn_id, 1, b"expand"), chunk("b", 1, b"ok"), close("b", 2),
+    ]), timeout=10))
+    assert responses[2].error == "ValueError: decoder response exceeds 16 MiB"
+    assert not responses[2].messages
+    assert responses[3].messages[0].payload == b"ok"
+    assert not responses[4].error
+    assert [decoder.closed.get_nowait(), decoder.closed.get_nowait()] == ["large", "b"]
 
 
 def test_multiplex_ack_and_conversion(tmp_path):

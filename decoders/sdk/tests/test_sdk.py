@@ -46,6 +46,23 @@ def test_public_contract_and_chunk_helpers():
         split_chunk(chunk, 0)
 
 
+@pytest.mark.parametrize("magic,offset", [(b"a", 65535), (b"a" * 65536, 0)])
+def test_prefix_end_is_bounded_by_match_peek_limit(magic, offset):
+    decoder = Example()
+    decoder.match_rules = [MatchRules(prefix=[Prefix(magic, offset=offset)])]
+    validate_decoder(decoder)
+    with pytest.raises(ValueError, match="prefix"):
+        Prefix(magic + b"a", offset=offset)
+
+
+def test_peek_bytes_is_bounded_by_match_peek_limit():
+    decoder = Example()
+    decoder.match_rules = [MatchRules(peek_bytes=65536)]
+    validate_decoder(decoder)
+    with pytest.raises(ValueError, match="peek_bytes"):
+        MatchRules(peek_bytes=65537)
+
+
 @pytest.mark.parametrize("factory", [
     lambda: Prefix(b""), lambda: Prefix(b"a", mask=b"bb"), lambda: Prefix(b"a", offset=-1),
     lambda: Prefix(b"ab", offset=2**32 - 1), lambda: Prefix("a"),

@@ -58,7 +58,7 @@ func recognizeHTTP1Line(b []byte, request bool) nativeRecognition {
 	}
 	line, _, complete := bytes.Cut(b, []byte("\n"))
 	if !complete {
-		method, _, hasSpace := bytes.Cut(line, []byte(" "))
+		method, _, _ := bytes.Cut(line, []byte(" "))
 		if !httpguts.ValidHeaderFieldName(string(method)) {
 			return nativeNotRecognized
 		}
@@ -70,17 +70,9 @@ func recognizeHTTP1Line(b []byte, request bool) nativeRecognition {
 				return nativeNotRecognized
 			}
 		}
-		if hasSpace {
-			return nativeNeedMore
-		}
-		// A bare custom protocol marker can itself be a valid HTTP token. Only
-		// recognizable method prefixes warrant waiting without a request target.
-		for _, methodName := range []string{"GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE"} {
-			if strings.HasPrefix(methodName, string(method)) {
-				return nativeNeedMore
-			}
-		}
-		return nativeNotRecognized
+		// Methods are extensible: a token without its delimiter can still become
+		// an HTTP request in the next packet, even if it also matches a decoder.
+		return nativeNeedMore
 	}
 	line = bytes.TrimSuffix(line, []byte("\r"))
 	head := append(append([]byte(nil), line...), []byte("\r\n\r\n")...)
