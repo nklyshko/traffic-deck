@@ -302,7 +302,7 @@ func (w *Workspace) Select(ctx context.Context) (Launch, error) {
 			result.Status = "unavailable"
 			return result, fmt.Errorf("selected decoder generation unavailable: %w", err)
 		}
-		result.Argv = []string{python, "-m", "trafficdeck_decoders.host"}
+		result.Argv = []string{python, "-I", "-m", "trafficdeck_decoders.host"}
 		result.Generation = active.Generation
 		result.ActiveHash = meta.DesiredHash
 		result.Status = "ready"
@@ -319,7 +319,7 @@ func (w *Workspace) Select(ctx context.Context) (Launch, error) {
 		result.Status = "unavailable"
 		return result, err
 	}
-	result.Argv = []string{w.python(), "-m", "trafficdeck_decoders.host"}
+	result.Argv = []string{w.python(), "-I", "-m", "trafficdeck_decoders.host"}
 	result.Status = "builtin"
 	if d.custom() {
 		result.Status = "sync-required"
@@ -483,7 +483,7 @@ func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
 	if _, err = command(ctx, dir, env, "uv", "pip", "check", "--python", python); err != nil {
 		return Launch{}, err
 	}
-	out, err := command(ctx, dir, append(env, "TRAFFIC_DECK_HOME="+w.home, "DECODER_RUNTIME_ID="+id, "DECODER_GENERATION="+gen), python, "-m", "trafficdeck_decoders.host", "--probe")
+	out, err := command(ctx, dir, append(env, "TRAFFIC_DECK_HOME="+w.home, "DECODER_RUNTIME_ID="+id, "DECODER_GENERATION="+gen), python, "-I", "-m", "trafficdeck_decoders.host", "--probe")
 	if err != nil {
 		return Launch{}, fmt.Errorf("decoder discovery probe: %w", err)
 	}
@@ -516,7 +516,7 @@ func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
 		return Launch{}, err
 	}
 	success = true
-	return Launch{Argv: []string{python, "-m", "trafficdeck_decoders.host"}, RuntimeID: id, Generation: gen, Status: "ready", DesiredHash: desired, ActiveHash: desired}, nil
+	return Launch{Argv: []string{python, "-I", "-m", "trafficdeck_decoders.host"}, RuntimeID: id, Generation: gen, Status: "ready", DesiredHash: desired, ActiveHash: desired}, nil
 }
 func editableName(path string) (string, error) {
 	var p struct {

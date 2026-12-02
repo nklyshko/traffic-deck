@@ -139,7 +139,11 @@ boundaries across SNI, authority, and inferred names. Prefix rules support offse
 port and transport restrict the OR of identity rules. Code matching is opt-in with
 `needs_rpc`; it sees only connection metadata and bounded initial client bytes, not a
 provisional claim over an arbitrary stream. WebSocket data messages default to binary;
-a decoder must opt into text.
+a decoder must opt into text. TCP recognition retains any valid incomplete HTTP method
+token, including extension methods, until more bytes distinguish it from HTTP. If it
+remains ambiguous at EOF or the 64 KiB peek limit, it stays undecoded rather than being
+claimed by a custom prefix or hostname rule. Prefix ends and requested peek lengths must
+fit within that same 64 KiB window; SDK validation rejects larger declarations.
 
 ```sh
 trafficdeck decoders test --pcap capture.pcap --keylog key.log --decoder max
@@ -154,7 +158,12 @@ application-level encryption keys are not supplied by the decoder SDK.
 `decoder_failed` identifies a claimed connection whose decoder raised an error, exceeded a
 limit/timeout, or lost its host. Completed messages and available raw bytes remain available.
 An unavailable host's cached declarative claims still identify failed connections. Code-only
-claims cannot be evaluated while it is down. Restart uses bounded exponential backoff and
+claims cannot be evaluated while it is down. A serialized decoder response is limited to
+16 MiB, including all messages, fields, and the RPC envelope; excessive output fails only
+its connection. The host calls an optional session `close()` once when the connection is
+closed, fails, or loses its RPC stream. Explicit close errors reach the caller; cleanup
+errors during stream teardown do not prevent other sessions from being released.
+Restart uses bounded exponential backoff and
 stops after five failures in ten minutes; explicit restart resets that limit.
 
 The host log is `decoders` in the gateway log catalog. `GATEWAY_DECODER_TIMEOUT` accepts a Go

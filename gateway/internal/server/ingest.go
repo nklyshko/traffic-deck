@@ -88,7 +88,8 @@ type Ingest struct {
 	tcpStates map[string]*tcpPushState
 }
 
-// tcpPushState is one pushed raw-TCP flow's decoder, chosen at its first push.
+// Matching waits for the byte peek: a name-only provisional claim could disagree
+// with an RPC matcher and leave a decoder without a session.
 type tcpPushState struct {
 	dec                    *decoders.Decoder
 	sess                   decoders.Session
@@ -221,11 +222,8 @@ const (
 	connOutcomeKey    = filter.ConnOutcomeKey
 )
 
-// claimPushedTCP lets a custom decoder claim a pushed raw-TCP connection, as the pcap path
-// does for one it decrypted: matched on the SNI, the best name the source had for the
-// server, and the address dialled. The decision is made on the connection's first push
-// and re-applied to every later one (the source re-pushes it when it closes), so the flow
-// keeps the protocol's name and loses its "undecoded" outcome for good.
+// The source re-pushes final status as TCP. Preserve a binding decoder decision
+// without re-matching, but leave undecided connections' protocol and outcome alone.
 func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID ...string) {
 	if pf.GetProtocol() != "TCP" {
 		return
@@ -238,23 +236,17 @@ func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID ...string) {
 	st, ok := i.tcpStates[pf.GetId()]
 	if !ok {
 		st = &tcpPushState{meta: pushedConnMeta(pf), flow: protoToDecodeFlow(pf)}
-		// Pushed TCP has already passed the source's HTTP classification. Names can
-		// claim it now; an unnamed connection gets its prefix with the first chunks.
-		if m := decoders.Match(st.meta); len(m) > 0 {
-			st.dec = m[0]
-		}
 		i.tcpStates[pf.GetId()] = st
+	}
+	if st.dec != nil {
+		pf.Protocol = strings.ToUpper(st.dec.Name())
+		delete(pf.Metadata, connOutcomeKey)
 	}
 	st.flow = mergePushedFlow(st.flow, pf)
 	st.dirty = true
 	if len(sessionID) > 0 {
 		st.sid = sessionID[0]
 	}
-	if st.dec == nil {
-		return
-	}
-	pf.Protocol = strings.ToUpper(st.dec.Name())
-	delete(pf.Metadata, connOutcomeKey)
 }
 
 // An authority inferred from an IP is not a hostname. Keep the source's provenance
@@ -615,7 +607,7 @@ func (i *Ingest) PushFlows(stream grpc.ClientStreamingServer[trafficv1.FlowBatch
 			if pf.GetId() == "" {
 				pf.Id = uuid.NewString() // keep persisted + live ids in sync
 			}
-			i.claimPushedTCP(pf, sid) // before it is stored: a claimed stream is stored as its protocol
+			i.claimPushedTCP(pf, sid)
 			dflows = append(dflows, protoToDecodeFlow(pf))
 		}
 		if _, err := i.st.InsertFlows(ctx, sid, aid, dflows); err != nil {

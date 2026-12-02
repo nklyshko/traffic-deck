@@ -10,7 +10,8 @@ from trafficdeck_decoder_sdk import API_VERSION, Chunk, ConnMeta, Name, Transpor
 
 from .discovery import Registry, safe_error
 
-MAX_MESSAGE_BYTES = 64 << 20
+# Match remote.MaxMessageBytes: a larger response would terminate every connection's stream.
+MAX_MESSAGE_BYTES = 16 << 20
 MAX_SESSIONS = 1024
 
 
@@ -87,6 +88,16 @@ class DecoderService(rpc.DecoderServiceServicer):
 
     def Decode(self, request_iterator, context):
         sessions: dict[str, _Connection] = {}
+
+        def release(conn_id):
+            state = sessions.pop(conn_id, None)
+            if state is not None:
+                # Retire state before plugin cleanup, which may itself fail.
+                self._active_sessions -= 1
+                closer = getattr(state.session, "close", None)
+                if callable(closer):
+                    closer()
+
         try:
             for request in request_iterator:
                 op = request.WhichOneof("op")
@@ -99,7 +110,7 @@ class DecoderService(rpc.DecoderServiceServicer):
                         if not conn_id:
                             raise ValueError("request requires a conn_id and operation")
                         if request.ByteSize() > MAX_MESSAGE_BYTES:
-                            raise ValueError("request exceeds 64 MiB")
+                            raise ValueError("request exceeds 16 MiB")
                         if op == "open":
                             if conn_id in sessions:
                                 raise ValueError("connection is already open")
@@ -125,8 +136,7 @@ class DecoderService(rpc.DecoderServiceServicer):
                                 raise ValueError("connection sequence is not consecutive")
                             state.seq = data.seq
                             if op == "close":
-                                del sessions[conn_id]
-                                self._active_sessions -= 1
+                                release(conn_id)
                             else:
                                 chunk = Chunk(data.from_client, data.data, data.ts_unix_micros, data.ws_frame)
                                 if state.conn.transport == Transport.WS:
@@ -142,24 +152,31 @@ class DecoderService(rpc.DecoderServiceServicer):
                                     size += len(message.payload) + len(message.content_type.encode()) + 64
                                     size += sum(len(k.encode()) + len(v.encode()) + 16 for k, v in message.fields.items())
                                     if size > MAX_MESSAGE_BYTES:
-                                        raise ValueError("decoder response exceeds 64 MiB")
+                                        raise ValueError("decoder response exceeds 16 MiB")
                                     response.messages.add(
                                         from_client=message.from_client, payload=message.payload,
                                         content_type=message.content_type, ts_unix_micros=message.ts_unix_micros,
                                         fields=message.fields,
                                     )
                                 if response.ByteSize() > MAX_MESSAGE_BYTES:
-                                    raise ValueError("decoder response exceeds 64 MiB")
+                                    raise ValueError("decoder response exceeds 16 MiB")
                         else:
                             raise ValueError("request has no operation")
                     except Exception as exc:
-                        if sessions.pop(conn_id, None) is not None:
-                            self._active_sessions -= 1
+                        try:
+                            release(conn_id)
+                        except Exception:
+                            # Preserve the original failure, not a secondary cleanup error.
+                            pass
                         response.ClearField("messages")
                         response.error = safe_error(exc)
                 # An empty result still acknowledges completion so synchronous callers never hang.
                 yield response
         finally:
             with self._execution:
-                self._active_sessions -= len(sessions)
-                sessions.clear()
+                for conn_id in list(sessions):
+                    try:
+                        release(conn_id)
+                    except Exception:
+                        # A broken stream cannot report cleanup errors; still release its peers.
+                        pass

@@ -4,6 +4,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from trafficdeck_decoder_sdk import Decoder, MatchRules, Transport
 from trafficdeck_decoders.discovery import Registry, fingerprint, safe_error
 
@@ -157,6 +159,30 @@ def test_probe_json_and_import_failure_exit(tmp_path):
     document = json.loads(result.stdout)
     assert document["diagnostics"] and document["status"] == "degraded"
     assert "plugin noise" not in result.stdout
+
+
+@pytest.mark.parametrize("rule,error", [
+    ("MatchRules(prefix=[Prefix(b'a', offset=65536)])", "prefix"),
+    ("MatchRules(prefix=[Prefix(b'a' * 65537)])", "prefix"),
+    ("MatchRules(peek_bytes=65537)", "peek_bytes"),
+    ("MatchRules(ip_prefix=['1.2..'])", "ip_prefix"),
+])
+def test_probe_rejects_invalid_descriptor_without_emitting_decoder(tmp_path, monkeypatch, rule, error):
+    monkeypatch.setenv("TRAFFIC_DECK_HOME", str(tmp_path))
+    path = write_local(tmp_path)
+    path.write_text("from trafficdeck_decoder_sdk import Prefix\n" +
+                    LOCAL.format(name="sample", marker="invalid").replace(
+                        'MatchRules(host=["example.com"])', rule))
+    result = subprocess.run([sys.executable, "-m", "trafficdeck_decoders.host", "--probe"],
+                            text=True, capture_output=True, timeout=10)
+    assert result.returncode == 1, result.stdout + result.stderr
+    document = json.loads(result.stdout)
+    assert document["status"] == "degraded"
+    assert document["decoders"] == []
+    assert len(document["diagnostics"]) == 1
+    diagnostic = document["diagnostics"][0]
+    assert diagnostic["source"] == f"local:{path}"
+    assert error in diagnostic["error"]
 
 
 def test_diagnostic_secret_redaction():

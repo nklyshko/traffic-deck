@@ -186,7 +186,7 @@ func TestCommandHelper(t *testing.T) {
 	fail := func(err error) { fmt.Fprintln(os.Stderr, err); os.Exit(17) }
 	switch kind {
 	case "python":
-		if len(args) > 0 && args[0] == "-I" {
+		if contains(args, "-c") {
 			emit(event{Kind: "abi", Args: args})
 			fmt.Printf("[\"cpython\",\"%s\",\"linux-x86_64\",\"platform\"]\n", os.Getenv("WORKSPACE_ABI"))
 			os.Exit(0)
@@ -254,6 +254,9 @@ func TestCommandHelper(t *testing.T) {
 		}
 		exe, _ := os.Executable()
 		script := "#!/bin/sh\nexec '" + strings.ReplaceAll(exe, "'", "'\\''") + "' -test.run=^TestCommandHelper$ -- python \"$@\"\n"
+		if realPython := os.Getenv("WORKSPACE_REAL_PYTHON"); realPython != "" {
+			script = pythonProxy(realPython)
+		}
 		if err := os.WriteFile(python, []byte(script), 0700); err != nil {
 			fail(err)
 		}
@@ -309,7 +312,7 @@ func TestInstalledSelectionHasNoMutationOrUV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if launch.Status != "builtin" || launch.Generation != "" || !reflect.DeepEqual(launch.Argv, []string{w.python(), "-m", "trafficdeck_decoders.host"}) {
+	if launch.Status != "builtin" || launch.Generation != "" || !reflect.DeepEqual(launch.Argv, []string{w.python(), "-I", "-m", "trafficdeck_decoders.host"}) {
 		t.Fatalf("selection: %+v", launch)
 	}
 	if _, err = os.Stat(w.home); !os.IsNotExist(err) {
