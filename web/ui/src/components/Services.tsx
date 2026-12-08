@@ -63,8 +63,8 @@ export function DecoderStatus({ data, error, busy, onRefresh, onReload, onRestar
           <dt className="text-muted">Generation</dt><dd className="font-mono break-all text-ink">{data.generation || '—'}</dd>
         </dl>
         {(data.decoders ?? []).length === 0 ? <p className="text-12 text-muted">No custom decoders loaded.</p> : <ul className="space-y-3">
-          {data.decoders!.map((d, i) => <li key={`${d.name}-${i}`} className="space-y-0.5 text-12">
-            <div className="flex gap-2 items-baseline flex-wrap"><span className="font-semibold text-ink">{d.name || 'Unnamed decoder'}</span><span className="text-muted">{(d.transports ?? []).map((t) => t.replace('DECODER_TRANSPORT_', '')).join(', ') || '—'}</span></div>
+          {data.decoders!.map((d) => <li key={`${d.name}-${d.transport ?? 'DECODER_TRANSPORT_TCP'}`} className="space-y-0.5 text-12">
+            <div className="flex gap-2 items-baseline flex-wrap"><span className="font-semibold text-ink">{d.name || 'Unnamed decoder'}</span><span className="text-muted">{(d.transport ?? 'DECODER_TRANSPORT_TCP').replace('DECODER_TRANSPORT_', '')}</span></div>
             <p className="text-muted break-all">Source: {d.source || '—'}</p>
             {!!d.wsFrames?.length && <p className="text-muted">WS frames: {d.wsFrames.join(', ')}</p>}
             {!!d.match?.length && <details><summary className="text-muted cursor-pointer">Match rules</summary><pre className="mt-1 whitespace-pre-wrap break-all text-11 text-body">{JSON.stringify(d.match, null, 2)}</pre></details>}
@@ -78,7 +78,7 @@ export function DecoderStatus({ data, error, busy, onRefresh, onReload, onRestar
           </div>)}
         </div>}
       </div>}
-      <p className="text-12 text-muted">Reload adds new decoder names. Changed modules need a restart. Package changes require an explicit CLI sync.</p>
+      <p className="text-12 text-muted">Reload adds new decoder registrations. Changed modules need a restart. Package changes require an explicit CLI sync.</p>
     </section>
   )
 }

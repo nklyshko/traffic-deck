@@ -32,7 +32,12 @@ type InitResult struct {
 }
 
 type scaffoldData struct {
-	Name, Module, PythonTransports string
+	Name, Module  string
+	Registrations []scaffoldRegistration
+}
+
+type scaffoldRegistration struct {
+	Class, Transport, Suffix string
 }
 
 var decoderProjectName = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
@@ -95,14 +100,17 @@ func (w *Workspace) Init(ctx context.Context, target string, opts InitOptions) (
 		return InitResult{}, err
 	}
 	transport := opts.Transport
-	var pythonTransports string
+	tcp := scaffoldRegistration{Class: "ExampleTCPDecoder", Transport: "TCP", Suffix: "tcp"}
+	ws := scaffoldRegistration{Class: "ExampleWebSocketDecoder", Transport: "WS", Suffix: "ws"}
+	var registrations []scaffoldRegistration
 	switch transport {
 	case "", "both":
-		transport, pythonTransports = "both", "Transport.TCP, Transport.WS,"
+		transport = "both"
+		registrations = []scaffoldRegistration{tcp, ws}
 	case "tcp":
-		pythonTransports = "Transport.TCP,"
+		registrations = []scaffoldRegistration{tcp}
 	case "ws":
-		pythonTransports = "Transport.WS,"
+		registrations = []scaffoldRegistration{ws}
 	default:
 		return InitResult{}, errors.New("transport must be tcp, ws, or both")
 	}
@@ -121,7 +129,7 @@ func (w *Workspace) Init(ctx context.Context, target string, opts InitOptions) (
 	if err != nil {
 		return InitResult{}, fmt.Errorf("export decoder SDK: %w", err)
 	}
-	data := scaffoldData{Name: name, Module: module, PythonTransports: pythonTransports}
+	data := scaffoldData{Name: name, Module: module, Registrations: registrations}
 	files := map[string]string{
 		"pyproject.toml":                 "pyproject.tmpl",
 		"README.md":                      "readme.tmpl",

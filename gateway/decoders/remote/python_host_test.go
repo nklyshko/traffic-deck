@@ -28,10 +28,12 @@ func TestPythonHostFailuresStayConnectionScoped(t *testing.T) {
 	const plugin = `from trafficdeck_decoder_sdk import Decoder, MatchRules, Message, Transport
 class Example(Decoder):
     name = "host-regression"
-    transports = (Transport.TCP,)
+    transport = Transport.TCP
     match_rules = (MatchRules(host=["example.test"]),)
     def new_session(self, conn):
         return Session(conn.path)
+class ExampleWebSocket(Example):
+    transport = Transport.WS
 class Session:
     def __init__(self, path): self.path = path
     def feed(self, chunk):
@@ -43,7 +45,7 @@ class Session:
     def close(self):
         if self.path == "close-error":
             raise ValueError("close failed")
-DECODERS = [Example]
+DECODERS = [Example, ExampleWebSocket]
 `
 	if err := os.WriteFile(filepath.Join(home, "decoders", "example.py"), []byte(plugin), 0600); err != nil {
 		t.Fatal(err)
@@ -88,6 +90,14 @@ DECODERS = [Example]
 		m.Path = path
 		return matched[0].NewSession(m)
 	}
+	wsMeta := meta
+	wsMeta.Transport = decoders.WS
+	wsMatches := decoders.Match(wsMeta)
+	if len(wsMatches) != 1 || wsMatches[0].Name() != matched[0].Name() {
+		t.Fatalf("same-name WS registration missing: %v", wsMatches)
+	}
+	ws := wsMatches[0].NewSession(wsMeta)
+	defer ws.Close()
 	large, healthy := open("large"), open("healthy")
 	defer healthy.Close()
 	messages, err := large.Feed(decoders.Turn{FromClient: true, Data: []byte("expand")}, "")
@@ -102,6 +112,10 @@ DECODERS = [Example]
 		}
 	}
 	checkHealthy()
+	wsMessages, err := ws.Feed(decoders.Turn{FromClient: true, Data: []byte("ws peer")}, "binary")
+	if err != nil || len(wsMessages) != 1 || string(wsMessages[0].Payload) != "ws peer" {
+		t.Fatalf("same-name WS peer failed after TCP output error: messages=%+v error=%v", wsMessages, err)
+	}
 	near := open("near-limit")
 	messages, err = near.Feed(decoders.Turn{FromClient: true, Data: []byte("expand")}, "")
 	if err != nil || len(messages) != 1 || len(messages[0].Payload) != (16<<20)-1024 {

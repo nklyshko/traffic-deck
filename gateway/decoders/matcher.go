@@ -30,13 +30,11 @@ func ValidateDescriptor(d *trafficv1.DecoderDescriptor) error {
 	if d == nil || strings.TrimSpace(d.Name) == "" {
 		return fmt.Errorf("decoder name is required")
 	}
-	if len(d.Transports) == 0 {
-		return fmt.Errorf("decoder %s: transports required", d.Name)
+	if !validTransport(d.Transport) {
+		return fmt.Errorf("decoder %s: invalid transport", d.Name)
 	}
-	for _, t := range d.Transports {
-		if !validTransport(t) {
-			return fmt.Errorf("decoder %s: invalid transport", d.Name)
-		}
+	if d.Transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP && len(d.WsFrames) > 0 {
+		return fmt.Errorf("decoder %s: ws_frames requires WS transport", d.Name)
 	}
 	for _, f := range d.WsFrames {
 		if f != "text" && f != "binary" {
@@ -50,10 +48,11 @@ func ValidateDescriptor(d *trafficv1.DecoderDescriptor) error {
 		if r.PeekBytes > MaxPeek {
 			return fmt.Errorf("decoder %s: peek exceeds %d", d.Name, MaxPeek)
 		}
-		for _, t := range r.Transports {
-			if !validTransport(t) || !hasTransport(d.Transports, Transport(t)) {
-				return fmt.Errorf("decoder %s: invalid rule transport", d.Name)
-			}
+		if r.Combine != trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY && r.Combine != trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL {
+			return fmt.Errorf("decoder %s: invalid match combine mode", d.Name)
+		}
+		if d.Transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP && len(r.PathPrefix) > 0 {
+			return fmt.Errorf("decoder %s: path_prefix requires WS transport", d.Name)
 		}
 		for _, p := range r.Port {
 			if p == 0 || p > 65535 {
@@ -87,7 +86,7 @@ func ValidateDescriptor(d *trafficv1.DecoderDescriptor) error {
 
 // ReplaceRemote validates and clones the whole snapshot before publishing it.
 func ReplaceRemote(entries []RemoteRegistration) error {
-	next := make(map[string]*Decoder, len(entries))
+	next := make(map[registrationKey]*Decoder, len(entries))
 	for _, e := range entries {
 		if err := ValidateDescriptor(e.Descriptor); err != nil {
 			return err
@@ -96,10 +95,11 @@ func ReplaceRemote(entries []RemoteRegistration) error {
 			return fmt.Errorf("decoder %s: session factory required", e.Descriptor.Name)
 		}
 		e.Descriptor = proto.Clone(e.Descriptor).(*trafficv1.DecoderDescriptor)
-		if _, exists := next[e.Descriptor.Name]; exists {
-			return fmt.Errorf("duplicate decoder %s", e.Descriptor.Name)
+		key := registrationKey{name: e.Descriptor.Name, transport: Transport(e.Descriptor.Transport)}
+		if _, exists := next[key]; exists {
+			return fmt.Errorf("duplicate decoder %s/%s", e.Descriptor.Name, e.Descriptor.Transport)
 		}
-		next[e.Descriptor.Name] = &Decoder{registration: e}
+		next[key] = &Decoder{registration: e}
 	}
 	registryMu.Lock()
 	registry = next
@@ -125,7 +125,7 @@ func MaxPeekBytes() int {
 	defer registryMu.RUnlock()
 	peek := 0
 	for n, d := range registry {
-		if onlyDecoder != "" && n != onlyDecoder {
+		if n.transport != TCP || (onlyDecoder != "" && n.name != onlyDecoder) {
 			continue
 		}
 		for _, r := range d.registration.Descriptor.Match {
@@ -141,26 +141,16 @@ func MaxPeekBytes() int {
 	}
 	return peek
 }
-func hasTransport(ts []trafficv1.DecoderTransport, t Transport) bool {
-	for _, v := range ts {
-		if int(v) == int(t) {
-			return true
-		}
-	}
-	return false
-}
 
-// MatchesDescriptor deliberately has no cache: RPC matchers can inspect every
-// ConnMeta field, including client address and path, not merely server identity.
-// Descriptors passed directly here must have passed ValidateDescriptor.
+// MatchesDescriptor deliberately has no cross-connection cache: RPC matchers can
+// inspect every ConnMeta field, not merely server identity. Descriptors passed
+// directly here must have passed ValidateDescriptor.
 func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(ConnMeta) bool) bool {
-	if d == nil || !hasTransport(d.Transports, m.Transport) {
+	if d == nil || !validTransport(d.Transport) || d.Transport != trafficv1.DecoderTransport(m.Transport) {
 		return false
 	}
+	rpcCalled, rpcMatches := false, false
 	for _, r := range d.Match {
-		if len(r.Transports) > 0 && !hasTransport(r.Transports, m.Transport) {
-			continue
-		}
 		if len(r.Port) > 0 {
 			ok := false
 			for _, p := range r.Port {
@@ -172,8 +162,27 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 				continue
 			}
 		}
-		identity := len(r.Host)+len(r.IpPrefix)+len(r.Prefix) > 0 || (m.Transport == WS && len(r.PathPrefix) > 0)
-		hit := !identity
+		if !matchesIdentity(r, m) {
+			continue
+		}
+		if !r.NeedsRpc {
+			return true
+		}
+		if !rpcCalled {
+			rpcCalled = true
+			rpcMatches = rpc != nil && rpc(m)
+		}
+		if rpcMatches {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesIdentity(r *trafficv1.DecoderMatchRules, m ConnMeta) bool {
+	groups := make([]bool, 0, 4)
+	if len(r.Host) > 0 {
+		hit := false
 		for _, h := range r.Host {
 			suffix := normalizeHost(h)
 			for _, n := range m.Names {
@@ -183,6 +192,10 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 				}
 			}
 		}
+		groups = append(groups, hit)
+	}
+	if len(r.IpPrefix) > 0 {
+		hit := false
 		if ip, err := netip.ParseAddr(m.ServerIP); err == nil {
 			for _, p := range r.IpPrefix {
 				prefix, err := parseIPPrefix(p)
@@ -191,6 +204,10 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 				}
 			}
 		}
+		groups = append(groups, hit)
+	}
+	if len(r.Prefix) > 0 {
+		hit := false
 		for _, p := range r.Prefix {
 			end := uint64(p.Offset) + uint64(len(p.Magic))
 			if end > uint64(len(m.FirstClientBytes)) {
@@ -211,6 +228,10 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 				hit = true
 			}
 		}
+		groups = append(groups, hit)
+	}
+	if len(r.PathPrefix) > 0 {
+		hit := false
 		if m.Transport == WS {
 			for _, p := range r.PathPrefix {
 				if strings.HasPrefix(m.Path, p) {
@@ -218,11 +239,26 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 				}
 			}
 		}
-		if hit && (!r.NeedsRpc || (rpc != nil && rpc(m))) {
-			return true
-		}
+		groups = append(groups, hit)
 	}
-	return false
+	switch r.Combine {
+	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:
+		for _, hit := range groups {
+			if !hit {
+				return false
+			}
+		}
+		return true
+	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY:
+		for _, hit := range groups {
+			if hit {
+				return true
+			}
+		}
+		return len(groups) == 0
+	default:
+		return false
+	}
 }
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(strings.ToLower(h))

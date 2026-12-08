@@ -14,7 +14,7 @@ func parseDecoderInit(args []string) (string, decoderworkspace.InitOptions, erro
 	var opts decoderworkspace.InitOptions
 	fs := flag.NewFlagSet("decoders init", flag.ContinueOnError)
 	fs.StringVar(&opts.Name, "name", "", "project/decoder name (defaults to directory basename)")
-	fs.StringVar(&opts.Transport, "transport", "both", "supported transport: tcp | ws | both")
+	fs.StringVar(&opts.Transport, "transport", "both", "generate registrations for: tcp | ws | both (independent TCP and WS decoders)")
 	fs.BoolVar(&opts.Sync, "sync", false, "run uv sync to prepare the project's .venv (may download dependencies)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: trafficdeck decoders init <directory> [--name name] [--transport tcp|ws|both] [--sync]")

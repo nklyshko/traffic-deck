@@ -303,10 +303,11 @@ func (s *stitcher) addWebsocket(l layers, tcp, opcode string) {
 					// The WebSocket opcode this protocol frame arrived in, not the
 					// protocol's own — that is in Metadata, where it cannot be confused
 					// with a control frame of the same name.
-					Opcode:   opName,
-					Payload:  fr.Payload,
-					Raw:      payload,
-					Metadata: fr.Fields,
+					Opcode:      opName,
+					Payload:     fr.Payload,
+					Raw:         payload,
+					Metadata:    fr.Fields,
+					DecoderName: s.wsStates[f.ID].Dec.Name(),
 				})
 			}
 			if err == nil {

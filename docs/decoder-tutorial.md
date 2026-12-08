@@ -35,7 +35,9 @@ offline. `uv run pytest` runs the generated tests in that local environment.
 trafficdeck decoders init <directory> [--name <name>] [--transport tcp|ws|both] [--sync]
 ```
 
-Flags work before or after the directory. Transport defaults to `both`. For example,
+Flags work before or after the directory. Transport defaults to `both`, which generates
+independent TCP and WS registrations sharing one runtime name and parser. `both` is a
+scaffolding option, not a transport value or list in the decoder API. For example,
 these are alternative ways to create a TCP-only project and immediately synchronize its
 local development environment:
 
@@ -54,12 +56,16 @@ the absolute directory's basename, not the literal dot. The generated distributi
 and decoder ID are normalized to lowercase hyphenated form, start with a letter, and are
 at most 64 characters. Use `--name` to choose a suitable name independently of the
 folder. Names that would become Python keywords or collide with reserved TrafficDeck
-package names are refused. The Python module replaces hyphens with underscores; the
-decoder class is always `ExampleDecoder`.
+package names are refused. The Python module replaces hyphens with underscores.
+The generated classes are `ExampleTCPDecoder` for TCP and `ExampleWebSocketDecoder`
+for WS, selected by `--transport`.
 
-For `demo-decoder`, the distribution and runtime decoder ID are `demo-decoder`, the
-importable module is `demo_decoder`, and the entry point is
-`demo_decoder:ExampleDecoder`.
+For the default `demo-decoder` project, the distribution and both runtime decoder IDs
+are `demo-decoder`, and the importable module is `demo_decoder`. Its two entry points are
+`demo-decoder-tcp = "demo_decoder:ExampleTCPDecoder"` and
+`demo-decoder-ws = "demo_decoder:ExampleWebSocketDecoder"`. Each class declares one
+`transport`: `Transport.TCP` or `Transport.WS`. Their registry identities are
+`(name, transport)`, so the shared runtime name does not cause a collision.
 
 `--sync` explicitly runs `uv sync` inside the generated project. It still does not enroll
 the decoder or activate a host. If synchronization fails, the generated project is kept:
@@ -93,7 +99,7 @@ demo-decoder/
 
 - `pyproject.toml` uses Hatchling, requires Python `>=3.12`, declares
   `trafficdeck-decoder-sdk>=1.0,<2`, and includes pytest as a development dependency.
-  Its `trafficdeck.decoders` entry point makes the decoder discoverable when enrolled.
+  Its `trafficdeck.decoders` entry points make each registration discoverable when enrolled.
 - The uv configuration names an explicit flat index at the relative `wheels` directory
   and binds `trafficdeck-decoder-sdk` to that index. It selects the locally exported SDK,
   not a public-index namesake, without fixing a wheel filename or depending on a
@@ -101,9 +107,12 @@ demo-decoder/
 - `wheels/sdk-export.toml` records SDK provenance and checksums. The wheel and manifest
   come from the same export mechanism as `trafficdeck sdk export ./wheels --sdk decoders`;
   you do not need to export again after `init`.
-- `src/demo_decoder/__init__.py` exports `ExampleDecoder`.
-  `src/demo_decoder/decoder.py` contains its descriptor and per-connection session parser.
-- `tests/test_decoder.py` exercises the selected transport or transports in memory.
+- `src/demo_decoder/__init__.py` exports the selected independent classes, by default
+  `ExampleTCPDecoder` and `ExampleWebSocketDecoder`. `decoder.py` contains their shared
+  descriptor behavior and per-connection session parser. TCP has empty `ws_frames`;
+  WS explicitly selects binary-only frames, the runtime default.
+- `tests/test_decoder.py` has a transport-specific registration list and exercises each
+  class in memory, including descriptor validation and `decode_chunks` tests for both.
   Start with the generated README for project-specific commands.
 
 ### Keep SDK exports out of Git
@@ -167,6 +176,24 @@ The example declares a client-byte prefix rule for `b'TDDEMO\x00\x01'`. It is no
 match-all decoder. A server response containing the magic alone is not enough to claim
 a connection.
 
+`MatchRules` has no transport field: the decoder's singular `transport` scopes its rules.
+Declarative rules are evaluated in Go, not in the Python host. To combine identities,
+import `MatchMode` from `trafficdeck_decoder_sdk`:
+
+```python
+MatchRules(
+    host=("example.test",),
+    path_prefix=("/chat", "/stream"),
+    combine=MatchMode.ALL,
+)
+```
+
+`MatchMode.ANY` (0, default) accepts any populated identity group; `MatchMode.ALL` (1)
+requires every populated identity group (`host`, `ip_prefix`, `prefix`, `path_prefix`).
+Values inside each group are ORed under either mode: the example requires the host
+and either path. With no populated identity groups, identity is unconstrained. Port
+and `needs_rpc` predicates are always AND constraints; separate rules are ORed.
+
 Native HTTP/TLS recognition runs before custom raw-TCP matching. A custom decoder is not
 a replacement HTTP parser or TLS decryptor: encrypted application bytes require the
 appropriate TLS keys first. For WebSocket, custom selection happens after the HTTP
@@ -180,8 +207,9 @@ claim a connection whose initial WebSocket data message did not match.
 
 ## 3. Adapt it to your protocol
 
-Keep `ExampleDecoder` and its exported entry point while changing the match rules,
-framing, payload interpretation, and tests in `decoder.py` and `test_decoder.py`.
+Keep the selected `ExampleTCPDecoder`/`ExampleWebSocketDecoder` classes and their
+independent exported entry points while changing the shared match rules, framing,
+payload interpretation, and tests in `decoder.py` and `test_decoder.py`.
 
 - Match a specific protocol identity, such as its real client prefix or a known host.
   Do not replace the safe prefix with an unrestricted rule just to make a capture match.
@@ -205,7 +233,7 @@ The SDK also supplies `decode_chunks` for direct session tests. For the default 
 this test demonstrates completion timestamps and the string-valued length field:
 
 ```python
-from demo_decoder import ExampleDecoder
+from demo_decoder import ExampleTCPDecoder
 from trafficdeck_decoder_sdk import Chunk, ConnMeta, Transport
 from trafficdeck_decoder_sdk.testing import decode_chunks
 
@@ -214,7 +242,7 @@ def test_completion_timestamp():
     payload = b"hello"
     frame = b"TDDEMO\x00\x01" + len(payload).to_bytes(4, "big") + payload
     messages = decode_chunks(
-        ExampleDecoder(),
+        ExampleTCPDecoder(),
         [
             Chunk(True, frame[:-1], ts_unix_micros=100),
             Chunk(True, frame[-1:], ts_unix_micros=200),
@@ -228,7 +256,8 @@ def test_completion_timestamp():
     assert messages[0].fields["example.length"] == "5"
 ```
 
-For a WS-only project, use `ConnMeta(transport=Transport.WS)` and set
+For the WS registration (including a WS-only project), instantiate
+`ExampleWebSocketDecoder`, use `ConnMeta(transport=Transport.WS)`, and set
 `ws_frame="binary"` on both chunks. These helpers validate the SDK descriptor and emitted
 messages and feed the session directly; they do **not** exercise gateway matching,
 TLS decryption, or WebSocket wire framing.
@@ -247,7 +276,8 @@ managed runtime environment. It can activate an existing gateway's decoder host,
 interrupting that host's current decoder sessions. If no gateway is available, the
 prepared environment is used on the next matching gateway launch; `add` does not launch
 one for you. Enroll only code you trust: package installation and decoder imports execute
-Python code, not sandboxed plugins.
+Python code, not sandboxed plugins. `decoders list` shows independent TCP and WS rows
+with the same runtime name for the default project; the web, TUI, and MCP listings do too.
 
 There are now **two separate environments**:
 
@@ -287,8 +317,9 @@ supply TLS or application-level encryption keys.
 
 This command uses the native decode pipeline and the enrolled managed environment,
 prints decoded messages, and does not create a stored session. `--decoder` is the runtime
-decoder ID, not the module or class name; it restricts custom selection but does not
-bypass native HTTP/TLS classification or force a prefix mismatch to succeed. Use this
+decoder ID, not the module, entry point, or class name. It selects both TCP and WS
+registrations with that name; it restricts custom selection but does not bypass native
+HTTP/TLS classification or force a prefix mismatch to succeed. Use this
 step to check matching and capture integration after the fast in-memory tests pass.
 
 For host errors, timeouts, and `decoder_failed`, see

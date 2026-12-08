@@ -29,22 +29,17 @@ by the gateway's own author. It does not hold for the second decoder written by 
   versioned beside the work that produced it.
 - **Nothing loads at runtime.** A decoder written while a capture is open cannot be tried
   against it without restarting the gateway; `redecode` exists precisely because of that gap.
-- **The people who write decoders already work in Python.** The MAX decoder is a port of a
-  Python reference client (`codec.py`); the BiP XMPP work exists as Python
-  (`bip_tokens.py`, `split_stanzas`) and was ingested through a synthetic-HTTP workaround
-  because the real decoder would have meant a Go change. Every capture module in this repo
-  is Python over `capture_sdk` ([0008](0008-independent-capture-apps.md)). The libraries the
-  two decoders in hand need — raw LZ4 block, zstd, MessagePack with ext-type keys,
-  incremental UTF-8, regex — are a `pip install` away and were verified against the exact
-  inputs (MAX's size-less jpountz block, a zstd frame without content size, ext-keyed maps).
-  In an embedded Lua or JS runtime every one of those is host code to write.
+- **Decoder authors already work in Python.** Protocol research and reference clients
+  commonly provide Python framing and codec implementations. Every capture module in this
+  repo also uses Python over `capture_sdk` ([0008](0008-independent-capture-apps.md)).
+  Compression, structured payload codecs, incremental text decoding and parsing libraries
+  can remain ordinary package dependencies rather than host extensions.
 - **Matching is code, split by transport.** A decoder claims a raw-TCP connection through
   `Matches(StreamMeta)` and a WebSocket one through a second interface, `MatchesWS(WSMeta)`,
   registered separately; the two meta types carry different fields and the batch path has to
-  fake an SNI to fill one of them. MAX's `Matches` is three host substrings and a hard-coded
-  IP prefix (`155.212`) for connections that arrived without a name. None of that can be
-  evaluated without running the decoder, and none of it survives the decoder moving out of
-  process.
+  fake an SNI to fill one of them. Hostname, address and byte-prefix decisions hidden in
+  plugin code cannot be evaluated without running that code. A declarative descriptor
+  keeps these decisions inspectable when the implementation moves out of process.
 
 The alternatives considered, and why they lose:
 
@@ -53,10 +48,9 @@ The alternatives considered, and why they lose:
 - **Embedding CPython** (cgo) removes the one property that matters for a tool that runs
   for hours on someone's workstation — a decoder crash cannot take the capture down — and
   locks the binary to one Python ABI.
-- **An embedded scripting runtime** (gopher-lua, goja, wazero) costs 3–4 weeks to reach the
-  point where MAX and XMPP can be written in it, most of that re-exposing codecs Python
-  already has. It remains the right *second* tier for a one-file, no-install decoder; it is
-  not a prerequisite for anything.
+- **An embedded scripting runtime** (gopher-lua, goja, wazero) requires exposing codec
+  libraries and maintaining another authoring environment. It remains a possible second
+  tier for one-file, no-install decoders, not a prerequisite for package-based decoders.
 - **A process per decoder, enrolled by a manifest** like a capture module. Workable and
   consistent with [0010](0010-supervisor-and-capture-modules.md), but it makes every decoder
   author own a venv, a manifest and a server, and a stream per connection with sync
@@ -65,23 +59,19 @@ The alternatives considered, and why they lose:
 The cost of the process boundary was measured, not assumed: Go → Python sync `grpcio` over a
 Unix socket or TCP loopback runs at **100–500 µs per chunk and a few thousand chunks per
 second per stream**, with the Python handler's scheduling, not serialisation or transport,
-as the floor (100 B and 64 KB chunks cost the same per call). Against the traffic a decoder
-actually sees — the recorded MAX sessions peak at **12 messages per second**, ~10 KB/s —
-that is three orders of magnitude of headroom. Unclaimed traffic, which is nearly all of it,
+as the floor (100 B and 64 KB chunks cost the same per call). Representative recorded
+application traffic peaked at **12 messages per second**, ~10 KB/s, leaving three orders
+of magnitude of headroom for that workload; this is not a guarantee for every protocol. Unclaimed traffic, which is nearly all of it,
 never crosses the boundary at all. A match decision made over RPC would cost one call per
 non-HTTP connection (a browser session peaks at ~12 new connections per second), which is
 affordable but unnecessary: the rules below are evaluated in Go.
 
-What a connection's identity actually is was also checked rather than assumed, on the
-device and against the stored captures. Every MAX connection recorded — Android under
-Frida, Android through mitmproxy's WireGuard mode, and the web client over WebSocket —
-carried its server's name (`api.oneme.ru`, `ws-api.oneme.ru`, `web.max.ru`) as the TLS SNI
-or the Upgrade authority; the per-app pcap path has *only* the SNI to go on, since DNS and
-Host-header inference exist today only in the mitmproxy addon. And every MAX connection
-opens with the same client frame, `0a 00 00 01 00 06` — protocol version 10, Request, seq 1,
-opcode INIT — verified in two live captures and the client's source. Most protocols worth a
-decoder have such a marker (SSH, XMPP, MQTT, AMQP, PostgreSQL, HTTP/2 itself); it is what
-names a connection when nothing else does.
+Connection identity combines independently available evidence: TLS SNI, a captured HTTP
+Host or Upgrade authority, a source-inferred name, the destination address and port, and
+initial client bytes. Availability differs by capture source; the per-app pcap path has
+only SNI today, while some sources infer names from higher layers. A protocol marker can
+identify otherwise unnamed traffic. A registration chooses whether a name or marker is
+sufficient independently, or both are required.
 
 ## Architecture
 
@@ -137,7 +127,7 @@ flowchart TB
         Discovery["Discovery: package entry points + local files"]
         Service["DecoderService: ListDecoders / Match / Decode / Reload"]
         Sessions["Session map: conn_id to decoder session"]
-        Modules["Loaded decoder implementations: MAX, external modules, ..."]
+        Modules["Loaded decoder registrations from external packages and local files"]
 
         Discovery -->|loaded decoders and descriptors| Service
         Service -->|open / feed / close| Sessions
@@ -215,7 +205,7 @@ message DecoderList {
 
 message DecoderDescriptor {
   string name = 1;                   // short id, becomes the flow's protocol (upper-cased)
-  repeated Transport transports = 2; // which carriers it decodes (see 3)
+  Transport transport = 2;          // one registration per carrier (see 3)
   repeated MatchRules match = 3;     // OR'd; see 5
   repeated string ws_frames = 4;     // WS only: which frame kinds reach it; default ["binary"]
   string source = 5;                 // where it was loaded from, for the viewer and the log
@@ -242,9 +232,12 @@ version the host implements; the gateway refuses a host whose major differs from
 and says which side to update.
 
 **3. One connection model for every transport.** The raw-TCP and WebSocket interfaces of
-the former ADR-0004 collapse into one: a decoder declares the `transports` it decodes, and every call
-site — live TCP, live WS, the batch stitcher, pushed flows — describes a connection the same
-way:
+the former ADR-0004 use one connection model. Each decoder registration declares one
+`transport` and is identified by `(name, transport)`. A protocol may expose separate TCP
+and WS registrations with the same name and its own shared session implementation; the
+host never coordinates them or assumes shared state. Entry-point names are discovery
+labels, not registration identities. Every call site — live TCP, live WS, the batch
+stitcher, pushed flows — describes a connection the same way:
 
 ```proto
 enum Transport { TCP = 0; WS = 1; }   // additive: HTTP bodies, UDP, QUIC streams later
@@ -281,7 +274,7 @@ plaintext on the wire.
 
 A `Session` is created per claimed connection with its `ConnMeta`, so a framer that wants
 WebSocket message boundaries (XMPP over WS, RFC 7395: one stanza per message) has them, and
-one that does not — MAX, whose 10-byte framing is the same on both carriers — ignores them.
+one whose application framing is shared across carriers can reuse the same session parser.
 On WS the gateway feeds one frame payload per `Chunk`, `ws_frames` says which kinds
 (`binary` by default; a JSON-over-text-frames protocol opts into `text` to get `fields`
 columns); on TCP it feeds decrypted segments. The record's opcode column keeps its
@@ -315,12 +308,13 @@ connection is nobody's business costs nothing, and the gateway still knows a con
 *would* have been a decoder's when the host is down (see 8).
 
 ```proto
+enum MatchMode { ANY = 0; ALL = 1; }
 message MatchRules {
-  repeated Transport transports = 1;  // empty = every transport the decoder declares
+  MatchMode combine = 1;             // ANY (default) or ALL across populated identity groups
   repeated string host = 2;           // suffix on any of ConnMeta.names (label boundary)
   repeated string ip_prefix = 3;      // dotted prefix on server_ip
   repeated PrefixRule prefix = 4;     // bytes at an offset of first_client_bytes
-  repeated string path_prefix = 5;    // WS only; ignored on other transports
+  repeated string path_prefix = 5;    // WS only; rejected on TCP registrations
   repeated uint32 port = 6;           // AND: constrains the rules above
   bool needs_rpc = 7;                 // AND: also ask Match (which receives the ConnMeta)
   uint32 peek_bytes = 8;              // how much of first_client_bytes a code matcher needs
@@ -328,17 +322,20 @@ message MatchRules {
 message PrefixRule { uint32 offset = 1; bytes magic = 2; bytes mask = 3; }
 ```
 
-Within one `MatchRules` the identity rules (`host`, `ip_prefix`, `prefix`, `path_prefix`)
-are OR'd and `port`/`needs_rpc` AND'd; a descriptor's `match` entries are OR'd with each
-other. `host` is one rule, not one per name source, because a decoder does not care how the
-gateway learned a name — the Go MAX decoder already collapsed SNI, host and address into one
-cascade itself; a decoder that must distrust inferred names is the case for a narrowing
-option later, not a second rule now. `host` matches at a label boundary: `max.ru` matches
-`web.max.ru` and not `climax.ru`.
+Within one `MatchRules`, values inside each identity group (`host`, `ip_prefix`, `prefix`,
+`path_prefix`) are alternatives. `combine=ANY` ORs populated groups; `combine=ALL` ANDs
+them. Empty groups do not participate, and no identity groups means unconstrained identity.
+`port` and `needs_rpc` are always AND constraints, outside `combine`; a descriptor's `match`
+entries are OR'd. The gateway filters registrations by connection transport before evaluating
+rules. TCP registrations reject `path_prefix` and WS frame declarations instead of silently
+ignoring them. `host` is one rule, not one per name source, because a decoder does not care how the
+gateway learned a name; a decoder that must distrust inferred names is the case for a
+narrowing option later, not a second rule now. `host` matches at a label boundary:
+`example.test` matches `api.example.test` and not `notexample.test`.
 
 `prefix` is how a protocol with a start-of-connection marker claims a connection that
 arrived with no name — an IP-literal connect, a source that could not name the server, a
-future ECH client. The gateway computes the longest declared peek over all loaded decoders
+future ECH client. The gateway computes the longest declared peek over loaded TCP registrations
 — the end of every `prefix` rule, and `peek_bytes` for a code matcher that has no prefix
 to imply one (an MTProto `full` or obfuscated2 stream needs 64 bytes to judge) — and, for
 a connection native protocol classification did not take, holds dispatch until it has
@@ -373,26 +370,35 @@ connection is recorded as `unparsed`. What code matching cannot do is look past 
 window or at the server's bytes, or claim a stream retroactively after reading a few
 frames; a provisional claim released on failure is deliberately not in this design.
 
-MAX, the reference, declares:
+For example, a package can export independent registrations sharing its own session parser:
 
 ```python
-transports = [Transport.TCP, Transport.WS]
-match_rules = [MatchRules(
-    host   = ["oneme.ru", "max.ru"],                               # SNI, authority, or inferred
-    prefix = [Prefix(magic=b"\x0a\x00\x00\x00\x00\x06",            # ver 10, Request, any seq, INIT
-                     mask =b"\xff\xff\x00\x00\xff\xff")],
-)]
+RULES = (MatchRules(host=("api.example.test", "socket.example.test"),
+                    prefix=(Prefix(magic=b"EXAMPLE\x00"),), combine=MatchMode.ALL),)
+
+class ExampleTCPDecoder(Decoder):
+    name = "example"
+    transport = Transport.TCP
+    match_rules = RULES
+
+    def new_session(self, conn: ConnMeta) -> ExampleSession:
+        return ExampleSession()
+
+class ExampleWebSocketDecoder(Decoder):
+    name = "example"
+    transport = Transport.WS
+    ws_frames = ("binary",)
+    match_rules = RULES
+
+    def new_session(self, conn: ConnMeta) -> ExampleSession:
+        return ExampleSession()
 ```
 
-The names carry the load (every captured MAX connection has one); the masked prefix is the
-no-name fallback and retires the `155.212` address hack. The sequence number is masked out
-because it is a counter the client resets on connect, not an identity; four significant
-bytes leave the false-positive rate negligible on streams that already failed HTTP
-classification. The client frame is enough and arrives first, so there is no server-side
-rule. The regression fixtures are the two captures that verified this: the Android/Frida
-session (pcap + key-log, SNI and prefix both hit) and the Android/mitmproxy session (pushed
-flows, inferred host and prefix both hit), plus a synthetic no-SNI variant of the first to
-prove the prefix alone claims it.
+Both registrations require a matching hostname **and** the prefix. Values inside the host
+group remain alternatives. No-name prefix fallback is not implicit: a package that wants
+it adds another rule, which is OR'd with the first. WS selection still uses the first
+delivered data message, so this strict rule requires client bytes containing the prefix at
+selection time. Native HTTP classification remains prior to raw-TCP matching.
 
 **6. The decoder SDK is exported as a wheel; external decoders are ordinary packages.**
 A decoder author's project and the gateway's execution environment are different things.
@@ -412,16 +418,16 @@ Three distributions have different owners and responsibilities:
 
 The SDK and host are separate projects under `decoders/sdk/` and `decoders/host/`. The
 host depends only on the SDK, proto and `grpcio`; protocol packages own their codec libraries.
-MAX is the independent `trafficdeck-max-decoder` distribution, registered as
-`max = "trafficdeck_max_decoder:MAXDecoder"` in the `trafficdeck.decoders` entry-point group.
-Its implementation and regression/fuzz fixtures live in that package's repository, not in
-TrafficDeck. The SDK and host contain no MAX implementation and impose no `msgpack`, `lz4`
-or `zstandard` dependency on decoders that do not use them. `make install` prepares the host
-but does not fetch or install MAX; users enroll it explicitly like any other external decoder.
+External distributions register decoder classes independently through `trafficdeck.decoders`
+entry points, for example `example_tcp = "example_decoder:ExampleTCPDecoder"` and
+`example_ws = "example_decoder:ExampleWebSocketDecoder"`. Their implementations and protocol
+regression/fuzz fixtures live in those packages, not in TrafficDeck. The SDK and host impose
+no protocol codec dependencies. `make install` prepares the host and synchronizes the user's
+declared external packages; it does not choose or enroll any protocol implementation.
 The reserved built-in registry is empty.
 
 The public SDK exports `Decoder`, `Session`, `Message`, `Chunk`, `MatchRules`, `Prefix`,
-`ConnMeta` and `Transport`. A decoder declares `name`, `api_version`, `transports`,
+`ConnMeta`, `Transport` and `MatchMode`. A decoder registration declares `name`, `api_version`, `transport`,
 `match_rules`, optionally `ws_frames`, and `new_session(conn)`. An optional `match(conn)
 -> bool` implements the RPC escape hatch; the rule attribute is named `match_rules` so it
 cannot collide with that method. A session's `feed(chunk: Chunk) -> list[Message]` receives
@@ -440,6 +446,10 @@ There are two independent compatibility checks:
   stay within the compatible major.
 - **Host RPC contract:** `DecoderList.api_version` from decision 2, checked by Go. It versions
   the gateway/host wire protocol, not the SDK distribution's build or the external package.
+
+The singular-transport registration interface finalizes the current contract version 1 and
+package version 1.0.0. Earlier transport-list drafts are replaced outright: there is no
+compatibility adapter, alternate interpretation or reserved legacy protobuf field.
 
 First-party wheel versions retain their package version and add build provenance, such as
 `1.0.0+g<commit>` for the SDK. A dirty dev build also incorporates a source-content digest;
@@ -491,25 +501,25 @@ in the wheel; no license text is fabricated by the implementation.
 A repository can register any number of decoders. Its minimal project looks like:
 
 ```text
-bip-decoder/
+example-decoder/
   pyproject.toml
   uv.lock
   wheels/
     trafficdeck_decoder_sdk-<version>-py3-none-any.whl
     sdk-export.toml
-  src/bip_decoder/__init__.py
+  src/example_decoder/__init__.py
   tests/
 ```
 
 ```toml
 [project]
-name = "bip-decoder"
+name = "example-decoder"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = ["trafficdeck-decoder-sdk>=1.0,<2"]
 
 [project.entry-points."trafficdeck.decoders"]
-bip = "bip_decoder:BiPDecoder"
+example_tcp = "example_decoder:ExampleTCPDecoder"
 
 [tool.uv]
 find-links = ["wheels"]
@@ -541,7 +551,7 @@ The user-owned configuration declares external packages and optional local-file 
 ```toml
 [decoders]
 packages = [
-  "bip-decoder @ git+https://example.org/team/bip-decoder.git@v0.2.0",
+  "example-decoder @ git+https://example.org/team/example-decoder.git@v0.2.0",
   "other-decoders @ git+https://example.org/team/other-decoders.git@v1.0.0",
 ]
 dependencies = []
@@ -624,7 +634,10 @@ Discovery runs only inside the selected host environment, in deterministic order
    entry point resolves to a decoder class with a public SDK contract version.
 3. Sorted `*.py` files under `$TRAFFIC_DECK_HOME/decoders/`, each exporting a `DECODERS` list.
 
-Later definitions shadow earlier ones with the replaced and replacement provenance logged.
+Later definitions shadow earlier ones only for the same `(name, transport)` pair, with
+both provenance and transport logged. A TCP override does not replace the same name's WS
+registration. Listing exposes separate registrations; `--decoder name` selects both carriers.
+Match and session-open requests address a registration by name plus the connection's transport.
 SDK contract and descriptor validation run before registration; ordinary import errors are
 connection-independent discovery diagnostics, not fatal to other decoders. `ListDecoders`
 returns active descriptors and a separate diagnostics list (source, name when known, error),
@@ -635,8 +648,8 @@ already present can be added with reload alone; new dependencies require a sync.
 never executes `uv`, resolves repositories or installs packages.
 
 **7. Reload adds in place; a changed decoder restarts the host.** `Reload` re-runs
-discovery: new names are imported and added live; a name whose module file changed is
-reported as `stale`, because `importlib.reload` is not reliable for classes with
+discovery: new `(name, transport)` registrations are imported and added live; a registration
+whose module file changed is reported as `stale` with both name and transport, because `importlib.reload` is not reliable for classes with
 module-level state. `ControlService.ReloadDecoders(ReloadDecodersRequest{restart})` wraps
 it: `restart=false` adds, `restart=true` restarts the host process through the supervisor
 (connections open at that moment are recorded as failed, see 8). Restarting uses the same
@@ -674,13 +687,41 @@ socket the gateway allocates under `$TRAFFIC_DECK_HOME/run/` and passes in
 `DECODER_HOST_ADDR` (a loopback TCP port chosen by the gateway where the platform has no
 Unix sockets); nothing is reachable off-host.
 
+## Proposed follow-up: module-supplied presentation defaults
+
+Status: proposed; not implemented. Showing every decoder field as a message-table
+column works for small headers but overwhelms richer protocols. Keep presentation
+hints separate from captured data: hiding a column must not remove its metadata,
+filterability, exportability or detail-view visibility.
+
+- **Capture modules** suggest session-level flow-table columns through the existing
+  `viewer.columns` metadata. Extend the presentation contract with optional ordered
+  message-column defaults for source-specific workflows; do not reinterpret the
+  existing flow-only key.
+- **Decoder modules** declare optional presentation hints in their descriptors:
+  ordered default message fields and field definitions with labels and preferred
+  widths. The gateway transports these as data; web and TUI viewers interpret them
+  consistently. No renderer code, HTML or executable formatting crosses this interface.
+- **Precedence:** explicit user choices (including an intentionally empty set), then
+  capture-session defaults, then the owning decoder's defaults, then today's automatic
+  field discovery. An explicit list is an allowlist, not additions to every discovered
+  field. A mixed-protocol session must resolve decoder hints per flow, not globally.
+- **Viewer ownership:** built-in structural columns remain viewer-defined. Users can
+  reveal any available field, and new messages must not re-enable hidden columns.
+  Suggested fields absent from a message render empty. Unknown optional hints are
+  ignored for backward compatibility; decoders without hints retain current behavior.
+
+This is an additive SDK/proto/viewer change, not a reason to emit less useful decoder
+metadata. Persist the effective module hints with the analysis so saved/imported
+sessions remain understandable without the original module installed; redecode may
+refresh hints, but must preserve explicit user preferences. Acceptance tests cover
+web/TUI parity, override precedence, empty selections and late-arriving fields.
+
 ## Consequences
 
 - **A decoder is a Python file, or a package on PyPI or in a git repo.** No fork, no
   rebuild, no manifest; adding one at runtime is a drop into a directory and a reload.
-  The BiP XMPP decoder is `bip_tokens` plus `split_stanzas` wrapped in a buffer, claiming
-  `xmpp.bip.com` by name and `<stream:stream` / `<?xml` by prefix; MAX is the reference
-  client's codec plus the class around it.
+  Protocol-specific framing, codecs and fixtures stay with the package that owns them.
 - **Matching is data, so it is cheap, cacheable and honest.** No RPC on unclaimed traffic;
   the viewer can list what each decoder claims; a connection claimed while the host is down
   is labelled as such. The cost is a small rule language — four identity rules and two
@@ -717,8 +758,8 @@ Unix sockets); nothing is reachable off-host.
   live decryptor skips TLS 1.3 handshake-phase records today; reading `Certificate` needs
   the handshake secret the key-logs already carry, ~1 day) and in-gateway DNS (~2 days,
   including recording lookups as hidden flows as the mitmproxy path does) each add a `Name`
-  source and nothing else. Neither is needed for MAX or BiP, whose every captured connection
-  has an SNI; the prefix rule covers the rest.
+  source and nothing else. Current matching can use the names already available or an
+  explicit prefix fallback where a registration permits it.
 - **No unused native extension tier.** The compiled-in registry, separate TCP/WS interfaces
   and legacy compatibility helpers are removed rather than retained for hypothetical Go or
   WASM decoders. A future tier requires its own concrete use case and decision. Go's core
@@ -739,20 +780,19 @@ Unix sockets); nothing is reachable off-host.
 - **Managed environments add explicit setup work.** Export, config sync, generation activation
   and runtime compatibility checks are implemented together, not as hidden startup downloads.
   Acceptance covers portable external projects, exact SDK selection, dev/install isolation,
-  failed-sync rollback, concurrent sync, no-mutating startup and hardened MAX parity.
+  failed-sync rollback, concurrent sync, no-mutating startup and connection-scoped error handling.
 
 ## Implementation and verification
 
-- The public SDK and host live under `decoders/sdk` and `decoders/host`. Python MAX and
-  its tests are extracted into the separate `trafficdeck-max-decoder` repository. Generated
-  bindings remain in the existing shared proto project. Proto
+- The public SDK and host live under `decoders/sdk` and `decoders/host`. Protocol implementations
+  and their tests live in independent packages. Generated bindings remain in the existing
+  shared proto project. Proto
   message names are prefixed with `Decoder` to avoid collisions in `traffic.v1`; the sketches
   above describe their roles, while `proto/traffic/v1/decoder.proto` is authoritative.
 - The Go routing layer has one `ConnMeta` model and one error-aware session contract for
   remote decoding; the original Go decoder API and compatibility helpers are removed.
-  The Go MAX implementation, its test-only oracle and its Go-specific fuzz harness are
-  removed as well. MAX framing, compression, boxed IDs, numeric formatting and the exact
-  fuzz regressions are covered by the Python host tests.
+  The gateway no longer contains compiled-in protocol implementations or protocol-specific
+  test oracles; package maintainers own protocol correctness and regression fixtures.
 - Sessions may optionally implement `close()` for cleanup. Close is acknowledged and errors
   propagate; it does not synthesize messages from an incomplete frame. Raw streams remain
   available. WS input is reassembled data-message payload, with text/binary kind preserved.
@@ -765,15 +805,14 @@ Unix sockets); nothing is reachable off-host.
   Python 3.12 without requiring the host to have been launched.
 - Unit/race tests cover registry matching, streaming/error routing, host lifecycle and crash
   recovery, workspace identity/locking/rollback/idempotence, and all capture paths. Python
-  tests cover discovery, SDK validation and MAX hardening. Go/Python differential tests
-  verified the initial MAX migration before the redundant Go oracle was removed; ongoing
-  MAX regression tests exercise the Python implementation. Management client/UI tests cover
-  web, TUI and MCP read-only gating.
+  tests cover discovery, SDK validation, independent registration identity, session cleanup
+  and output limits. Go/Python integration tests exercise the actual RPC seam. Management
+  client/UI tests cover web, TUI and MCP read-only gating.
 - A local acceptance run exported an SDK, installed an independent sample project from that
   wheel, enrolled it editable into an isolated home, activated its generation through an
   isolated gateway, exercised reload/restart and decoded a synthetic pcap in both directions.
-  It used approved PyPI dependencies and no external Git repository. Existing real MAX
-  sessions have not been replayed as part of this implementation verification.
+  It used approved PyPI dependencies and no external Git repository. Private real-world
+  captures have not been replayed as part of this implementation verification.
 - Frozen-install assembly includes host/SDK wheels, semantic SDK versions and a prebuilt host
   venv. Installer syntax and component behavior are tested, but a full fresh frozen install
   and macOS relocation/signing have not been executed for this change. Redistribution still

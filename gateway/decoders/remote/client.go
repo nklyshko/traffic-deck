@@ -77,15 +77,20 @@ func validateList(list *trafficv1.DecoderList) error {
 	if list.ApiVersion != 1 {
 		return fmt.Errorf("unsupported decoder host API version %d (gateway supports 1); update the gateway or decoder host", list.ApiVersion)
 	}
-	names := map[string]bool{}
+	type registrationKey struct {
+		name      string
+		transport trafficv1.DecoderTransport
+	}
+	registrations := map[registrationKey]bool{}
 	for _, d := range list.Decoders {
 		if err := decoders.ValidateDescriptor(d); err != nil {
 			return err
 		}
-		if names[d.Name] {
-			return fmt.Errorf("duplicate decoder %s", d.Name)
+		identity := registrationKey{name: d.Name, transport: d.Transport}
+		if registrations[identity] {
+			return fmt.Errorf("duplicate decoder %s/%s", d.Name, d.Transport)
 		}
-		names[d.Name] = true
+		registrations[identity] = true
 	}
 	return nil
 }
@@ -117,8 +122,19 @@ func (c *Client) Reload(ctx context.Context) (*trafficv1.DecoderReloadResponse, 
 func (c *Client) Register() error {
 	var entries []decoders.RemoteRegistration
 	for _, desc := range c.Descriptors() {
-		name := desc.Name
-		entries = append(entries, decoders.RemoteRegistration{Descriptor: desc, NewSession: func(m decoders.ConnMeta) decoders.Session { return c.newSession(name, m) }, MatchRPC: func(m decoders.ConnMeta) bool { return c.match(name, m) }})
+		name, transport := desc.Name, decoders.Transport(desc.Transport)
+		entries = append(entries, decoders.RemoteRegistration{
+			Descriptor: desc,
+			NewSession: func(m decoders.ConnMeta) decoders.Session {
+				if m.Transport != transport {
+					return &session{client: c, err: fmt.Errorf("decoder %s: session transport %d differs from registration %d", name, m.Transport, transport)}
+				}
+				return c.newSession(name, m)
+			},
+			MatchRPC: func(m decoders.ConnMeta) bool {
+				return m.Transport == transport && c.match(name, m)
+			},
+		})
 	}
 	return decoders.ReplaceRemote(entries)
 }

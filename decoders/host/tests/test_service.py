@@ -7,27 +7,15 @@ import grpc
 import pytest
 
 from traffic.v1 import decoder_pb2 as pb, decoder_pb2_grpc as rpc
-from trafficdeck_decoder_sdk import Decoder, MatchRules, Message, Transport
+from trafficdeck_decoder_sdk import Decoder, MatchMode, MatchRules, Message, Session, Transport
 from trafficdeck_decoders.discovery import Registry
 from trafficdeck_decoders.host import GRPC_OPTIONS, bind_address, create_server
 from trafficdeck_decoders.service import DecoderService, conn_from_proto
 
 
-class Echo(Decoder):
-    name = "echo"
-    transports = (Transport.TCP, Transport.WS)
-    match_rules = (MatchRules(host=["example.com"], needs_rpc=True),)
-    ws_frames = ("binary", "text")
-
-    def match(self, conn):
-        if conn.path == "raise":
-            raise ValueError("match failed")
-        return conn.first_client_bytes == b"yes"
-
-    def new_session(self, conn):
-        if conn.path == "raise":
-            raise ValueError("open failed")
-        return self
+class EchoSession(Session):
+    def __init__(self, conn):
+        self.conn = conn
 
     def feed(self, chunk):
         if chunk.data == b"raise":
@@ -39,6 +27,27 @@ class Echo(Decoder):
         return [Message(chunk.from_client, chunk.data, "text/plain", chunk.ts_unix_micros, {"test": "value"})]
 
 
+class Echo(Decoder):
+    name = "echo"
+    transport = Transport.TCP
+    match_rules = (MatchRules(host=["example.com"], needs_rpc=True),)
+
+    def match(self, conn):
+        if conn.path == "raise":
+            raise ValueError("match failed")
+        return conn.first_client_bytes == b"yes"
+
+    def new_session(self, conn):
+        if conn.path == "raise":
+            raise ValueError("open failed")
+        return EchoSession(conn)
+
+
+class WSEcho(Echo):
+    transport = Transport.WS
+    ws_frames = ("binary", "text")
+
+
 class ClosingEcho(Echo):
     def __init__(self):
         self.closed = Queue()
@@ -46,13 +55,13 @@ class ClosingEcho(Echo):
     def new_session(self, conn):
         decoder = self
 
-        class Session(Echo):
+        class Session(EchoSession):
             def close(self):
                 decoder.closed.put(conn.path)
                 if conn.path == "close-error":
                     raise ValueError("close failed")
 
-        return Session()
+        return Session(conn)
 
 
 @pytest.fixture
@@ -79,13 +88,13 @@ def test_explicit_close_releases_session_once_over_grpc(grpc_host):
     assert not any(response.error for response in responses[:5])
     assert responses[3].messages[0].payload == b"ok"
     assert responses[5].error == "ValueError: connection is not open"
-    closed = host.registry.decoders["echo"].decoder.closed
+    closed = host.registry.decoders[("echo", Transport.TCP)].decoder.closed
     assert [closed.get_nowait(), closed.get_nowait()] == ["a", "b"]
     assert closed.empty()
 
 
 def service(tmp_path, **kwargs):
-    return DecoderService(Registry(tmp_path, builtins=[Echo], entry_points=lambda: []), **kwargs)
+    return DecoderService(Registry(tmp_path, builtins=[Echo, WSEcho], entry_points=lambda: []), **kwargs)
 
 
 def opened(conn_id, **kwargs):
@@ -119,7 +128,7 @@ def test_connection_failure_releases_once_despite_close_error_over_grpc(grpc_hos
     assert responses[3].messages[0].payload == b"ok"
     assert responses[4].error == "ValueError: connection is not open"
     assert not responses[5].error
-    closed = host.registry.decoders["echo"].decoder.closed
+    closed = host.registry.decoders[("echo", Transport.TCP)].decoder.closed
     assert [closed.get_nowait(), closed.get_nowait()] == ["close-error", "b"]
     assert closed.empty()
 
@@ -147,7 +156,7 @@ def test_stream_teardown_releases_all_sessions_despite_close_error_over_grpc(grp
                 next(responses)
         else:
             assert list(responses) == []
-        closed = host.registry.decoders["echo"].decoder.closed
+        closed = host.registry.decoders[("echo", Transport.TCP)].decoder.closed
         assert [closed.get(timeout=2), closed.get(timeout=2)] == ["close-error", "b"]
         assert closed.empty()
         reopened = list(stub.Decode(iter([
@@ -164,7 +173,7 @@ def test_stream_teardown_releases_all_sessions_despite_close_error_over_grpc(grp
 @pytest.mark.parametrize("output", ["payload", "batch", "fields", "envelope"])
 def test_oversized_output_is_connection_scoped_over_grpc(grpc_host, output):
     host, stub = grpc_host
-    decoder = host.registry.decoders["echo"].decoder
+    decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
     original_new_session = decoder.new_session
 
     def new_session(conn):
@@ -247,9 +256,153 @@ def test_output_size_bound(tmp_path, monkeypatch):
     import trafficdeck_decoders.service as module
     monkeypatch.setattr(module, "MAX_MESSAGE_BYTES", 256)
     host = service(tmp_path)
-    host.registry.decoders["echo"].decoder.feed = lambda chunk: [Message(True, b"x" * 256)]
+    decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
+    def new_session(conn):
+        session = EchoSession(conn)
+        session.feed = lambda chunk: [Message(True, b"x" * 256)]
+        return session
+    decoder.new_session = new_session
     responses = list(host.Decode(iter([opened("a"), chunk("a", 1, b"small")]), None))
     assert "exceeds" in responses[1].error and not responses[1].messages
+
+
+def test_match_and_open_select_exact_transport_and_keep_sessions_independent(tmp_path):
+    class TaggedSession(EchoSession):
+        def __init__(self, conn, registration):
+            super().__init__(conn)
+            self.registration = registration
+
+        def feed(self, chunk):
+            return [Message(chunk.from_client, f"{self.registration.name}/{self.conn.transport.name}:".encode() + chunk.data)]
+
+    class TCP(Echo):
+        def match(self, conn):
+            return conn.transport == Transport.TCP and conn.first_client_bytes == b"tcp"
+
+        def new_session(self, conn):
+            return TaggedSession(conn, self.transport)
+
+    class WS(WSEcho):
+        def match(self, conn):
+            return conn.transport == Transport.WS and conn.first_client_bytes == b"ws"
+
+        def new_session(self, conn):
+            return TaggedSession(conn, self.transport)
+
+    host = DecoderService(Registry(tmp_path, builtins=[WS, TCP], entry_points=lambda: []))
+    for transport, yes, no in [(0, b"tcp", b"ws"), (1, b"ws", b"tcp")]:
+        result = host.Match(pb.DecoderMatchRequest(decoder="echo", conn=pb.DecoderConnMeta(
+            transport=transport, first_client_bytes=yes)), None)
+        assert result.matches and not result.error
+        result = host.Match(pb.DecoderMatchRequest(decoder="echo", conn=pb.DecoderConnMeta(
+            transport=transport, first_client_bytes=no)), None)
+        assert not result.matches and not result.error
+    responses = list(host.Decode(iter([
+        opened("tcp"), opened("ws", transport=1), chunk("tcp", 1, b"one"),
+        chunk("ws", 1, b"two", ws_frame="binary"), chunk("tcp", 2, b"three"),
+        close("tcp", 3), close("ws", 2),
+    ]), None))
+    assert not any(r.error for r in responses)
+    assert [r.messages[0].payload for r in responses if r.messages] == [
+        b"TCP/TCP:one", b"WS/WS:two", b"TCP/TCP:three"]
+
+
+@pytest.mark.parametrize("registration", [Echo, WSEcho])
+def test_match_and_open_reject_wrong_transport_and_missing_metadata(tmp_path, registration):
+    host = DecoderService(Registry(tmp_path, builtins=[registration], entry_points=lambda: []))
+    wrong_transport = 1 if registration.transport == Transport.TCP else 0
+    requests = [
+        pb.DecoderMatchRequest(decoder="echo"),
+        pb.DecoderMatchRequest(decoder="echo", conn=pb.DecoderConnMeta(transport=wrong_transport)),
+        pb.DecoderMatchRequest(decoder="echo", conn=pb.DecoderConnMeta(transport=99)),
+    ]
+    for request in requests:
+        result = host.Match(request, None)
+        assert result.error and not result.matches
+    assert "conn metadata" in host.Match(requests[0], None).error
+    responses = list(host.Decode(iter([
+        pb.DecodeRequest(open=pb.DecoderOpen(conn_id="absent", decoder="echo")),
+        opened("wrong", transport=wrong_transport), opened("invalid", transport=99),
+        opened("valid", transport=registration.transport),
+    ]), None))
+    assert "conn metadata" in responses[0].error
+    assert responses[1].error and responses[2].error
+    assert not responses[3].error
+
+
+def test_ws_effective_default_is_binary_without_tcp_frames(tmp_path):
+    class BinaryWS(Echo):
+        transport = Transport.WS
+
+    host = DecoderService(Registry(tmp_path, builtins=[BinaryWS, Echo], entry_points=lambda: []))
+    tcp, ws = host.ListDecoders(pb.DecoderEmpty(), None).decoders
+    assert list(tcp.ws_frames) == [] and list(ws.ws_frames) == ["binary"]
+    assert tuple(host.registry.decoders[("echo", Transport.WS)].decoder.ws_frames) == ()
+    responses = list(host.Decode(iter([
+        opened("tcp"), opened("ws", transport=1), chunk("ws", 1, b"ok", ws_frame="binary"),
+        chunk("ws", 2, b"no", ws_frame="text"), chunk("tcp", 1, b"still ok"),
+        opened("ws2", transport=1), chunk("ws2", 1, b"no kind"),
+    ]), None))
+    assert [bool(r.error) for r in responses] == [False, False, False, True, False, False, True]
+    assert responses[2].messages[0].payload == b"ok"
+    assert responses[4].messages[0].payload == b"still ok"
+
+
+def test_reload_protobuf_stale_preserves_both_transport_identities(tmp_path):
+    host = service(tmp_path)
+    directory = tmp_path / "decoders"
+    directory.mkdir()
+    path = directory / "overrides.py"
+    path.write_text('''from trafficdeck_decoder_sdk import Decoder, Transport
+class TCP(Decoder):
+    name = "echo"
+    transport = Transport.TCP
+    match_rules = ()
+    def new_session(self, conn): return None
+class WS(TCP):
+    transport = Transport.WS
+DECODERS = [WS, TCP]
+''')
+    result = host.Reload(pb.DecoderEmpty(), None)
+    assert [(r.name, r.transport) for r in result.stale] == [("echo", 0), ("echo", 1)]
+    assert [(d.name, d.transport) for d in result.list.decoders] == [("echo", 0), ("echo", 1)]
+    assert all(d.source.startswith("builtin:") for d in result.list.decoders)
+
+
+def test_list_diagnostics_include_optional_transport_only_when_known(tmp_path):
+    class BadTCP(Echo):
+        ws_frames = ("binary",)
+
+    class BadWS(WSEcho):
+        ws_frames = ("invalid",)
+
+    directory = tmp_path / "decoders"
+    directory.mkdir()
+    (directory / "bad.py").write_text("raise ImportError('missing dependency')")
+    host = DecoderService(Registry(tmp_path, builtins=[BadTCP, BadWS], entry_points=lambda: []))
+    result = host.ListDecoders(pb.DecoderEmpty(), None)
+    assert not result.decoders and result.status == "degraded"
+    assert [(d.name, d.HasField("transport")) for d in result.diagnostics] == [
+        ("echo", True), ("echo", True), ("", False)]
+    assert [d.transport for d in result.diagnostics[:2]] == [0, 1]
+
+
+def test_list_preserves_registration_transport_and_rule_combine(tmp_path):
+    class AllWS(WSEcho):
+        match_rules = (MatchRules(host=["example.com", "other.com"], path_prefix=["/ws"],
+                                 port=[443], needs_rpc=True, combine=MatchMode.ALL),)
+
+    host = DecoderService(Registry(tmp_path, builtins=[AllWS, Echo], entry_points=lambda: []))
+    listed = host.ListDecoders(pb.DecoderEmpty(), None)
+    assert [(d.name, d.transport) for d in listed.decoders] == [("echo", 0), ("echo", 1)]
+    tcp, ws = listed.decoders
+    assert list(tcp.ws_frames) == []
+    assert tcp.match[0].combine == pb.DECODER_MATCH_MODE_ANY
+    assert list(ws.ws_frames) == ["binary", "text"]
+    rule = ws.match[0]
+    assert rule.combine == pb.DECODER_MATCH_MODE_ALL
+    assert list(rule.host) == ["example.com", "other.com"]
+    assert list(rule.path_prefix) == ["/ws"] and list(rule.port) == [443] and rule.needs_rpc
 
 
 def test_match_list_reload_rpc(tmp_path):

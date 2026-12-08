@@ -9,13 +9,18 @@ from typing import Iterable
 
 __version__ = "1.0.0"
 API_VERSION = 1
-__all__ = ["API_VERSION", "Decoder", "Session", "Message", "Chunk", "MatchRules",
+__all__ = ["API_VERSION", "Decoder", "Session", "Message", "Chunk", "MatchMode", "MatchRules",
            "Prefix", "ConnMeta", "Name", "Transport", "validate_decoder", "validate_messages"]
 
 
 class Transport(IntEnum):
     TCP = 0
     WS = 1
+
+
+class MatchMode(IntEnum):
+    ANY = 0
+    ALL = 1
 
 
 def _int(value: int, name: str, low: int, high: int) -> None:
@@ -35,15 +40,6 @@ def _str(value: str, name: str, *, nonempty: bool = False) -> None:
 def _bytes(value: bytes, name: str) -> None:
     if not isinstance(value, bytes):
         raise ValueError(f"{name} must be bytes")
-
-
-def _transports(values: Iterable[Transport], name: str, *, nonempty: bool = False) -> tuple[Transport, ...]:
-    values = tuple(values)
-    if (nonempty and not values) or any(not isinstance(v, Transport) for v in values):
-        raise ValueError(f"{name} must contain Transport values")
-    if len(set(values)) != len(values):
-        raise ValueError(f"{name} must not contain duplicates")
-    return values
 
 
 @dataclass(frozen=True)
@@ -98,7 +94,11 @@ class Prefix:
 
 @dataclass(frozen=True)
 class MatchRules:
-    transports: tuple[Transport, ...] = ()
+    """Go combines identity groups by mode; values within a group are alternatives.
+
+    Port and RPC remain mandatory constraints regardless of the combination mode.
+    """
+    combine: MatchMode = MatchMode.ANY
     host: tuple[str, ...] = ()
     ip_prefix: tuple[str, ...] = ()
     prefix: tuple[Prefix, ...] = ()
@@ -108,7 +108,8 @@ class MatchRules:
     peek_bytes: int = 0
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "transports", _transports(self.transports, "transports"))
+        if not isinstance(self.combine, MatchMode):
+            raise ValueError("combine must be a MatchMode")
         for key in ("host", "ip_prefix", "path_prefix", "prefix", "port"):
             object.__setattr__(self, key, tuple(getattr(self, key)))
         for host in self.host:
@@ -179,9 +180,9 @@ class Session(ABC):
 class Decoder(ABC):
     api_version = API_VERSION
     name: str
-    transports: Iterable[Transport]
+    transport: Transport
     match_rules: Iterable[MatchRules]
-    ws_frames: Iterable[str] = ("binary",)
+    ws_frames: Iterable[str] = ()
 
     @abstractmethod
     def new_session(self, conn: ConnMeta) -> Session:
@@ -196,24 +197,27 @@ def validate_decoder(decoder: Decoder) -> None:
     name = getattr(decoder, "name", None)
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name):
         raise ValueError("name must be a lowercase decoder id (1-64 characters)")
-    transports = _transports(decoder.transports, "transports", nonempty=True)
-    if not isinstance(decoder.transports, (list, tuple)):
-        raise ValueError("transports must be a list or tuple")
+    if not isinstance(getattr(decoder, "transport", None), Transport):
+        raise ValueError("transport must be a Transport")
+    if hasattr(decoder, "transports"):
+        raise ValueError("transports is not supported; declare one transport per decoder")
     if not isinstance(decoder.match_rules, (list, tuple)):
         raise ValueError("match_rules must be a list or tuple")
     for rule in decoder.match_rules:
         if not isinstance(rule, MatchRules):
             raise ValueError("match_rules must contain MatchRules values")
-        if not set(rule.transports) <= set(transports):
-            raise ValueError("rule transports must be declared by the decoder")
+        if decoder.transport == Transport.TCP and rule.path_prefix:
+            raise ValueError("path_prefix is not valid on TCP")
         if rule.needs_rpc and not callable(getattr(decoder, "match", None)):
             raise ValueError("needs_rpc requires match(conn)")
-    if not isinstance(decoder.ws_frames, (list, tuple)) or not decoder.ws_frames:
-        raise ValueError("ws_frames must be a nonempty list or tuple")
+    if not isinstance(decoder.ws_frames, (list, tuple)):
+        raise ValueError("ws_frames must be a list or tuple")
     if any(frame not in ("text", "binary") for frame in decoder.ws_frames):
         raise ValueError("ws_frames may contain only text and binary")
     if len(set(decoder.ws_frames)) != len(decoder.ws_frames):
         raise ValueError("ws_frames must not contain duplicates")
+    if decoder.transport == Transport.TCP and decoder.ws_frames:
+        raise ValueError("ws_frames is not valid on TCP")
     if not callable(getattr(decoder, "new_session", None)):
         raise ValueError("decoder requires new_session(conn)")
 

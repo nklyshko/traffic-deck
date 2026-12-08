@@ -344,10 +344,11 @@ func isWSUpgrade(resp *http.Response) bool {
 func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 	state := &WSDecoderState{Meta: wsConnMeta(f, h.owner.conn.SNI())}
 	remaining := 2
-	emitMsg := func(opcode string, fromClient bool, payload, raw []byte, fields map[string]string, ts int64) {
+	emitMsg := func(opcode string, fromClient bool, payload, raw []byte, fields map[string]string, ts int64, decoderName string) {
 		f.MessageCount++
 		h.onMsg(&Message{ID: uuid.NewString(), FlowID: f.ID, TSUnixMicros: ts,
-			FromClient: fromClient, Opcode: opcode, Payload: payload, Raw: raw, Metadata: fields})
+			FromClient: fromClient, Opcode: opcode, Payload: payload, Raw: raw, Metadata: fields,
+			DecoderName: decoderName})
 	}
 	emit := func(opcode string, fromClient bool, payload []byte) {
 		h.wsMu.Lock()
@@ -366,11 +367,11 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 				f.ResponseBody = append(f.ResponseBody, payload...)
 			}
 			for _, fr := range frames {
-				emitMsg(opcode, fr.FromClient, fr.Payload, payload, fr.Fields, fr.TSUnixMicros)
+				emitMsg(opcode, fr.FromClient, fr.Payload, payload, fr.Fields, fr.TSUnixMicros, state.Dec.Name())
 			}
 		}
 		if !handled || err != nil {
-			emitMsg(opcode, fromClient, payload, nil, nil, ts)
+			emitMsg(opcode, fromClient, payload, nil, nil, ts, "")
 		}
 		if err != nil {
 			DecoderFailure(f, state.Dec.Name(), err)

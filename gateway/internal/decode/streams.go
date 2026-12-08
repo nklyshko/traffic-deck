@@ -116,6 +116,7 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 				TSUnixMicros: m.TSUnixMicros,
 				FromClient:   m.FromClient,
 				Opcode:       matched[0].Name(),
+				DecoderName:  matched[0].Name(),
 				Payload:      m.Payload,
 				Metadata:     m.Fields,
 			})

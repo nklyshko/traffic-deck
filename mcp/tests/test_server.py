@@ -79,9 +79,12 @@ def test_decoder_tools_preserve_descriptors_diagnostics_and_runtime(monkeypatch)
         api_version=1, running=True, runtime_id="runtime-a", generation="gen-1",
         status="configuration changed; sync required",
         decoders=[dp.DecoderDescriptor(name="xmpp", source="local:xmpp.py",
-                    transports=[dp.DECODER_TRANSPORT_TCP, dp.DECODER_TRANSPORT_WS],
-                    match=[dp.DecoderMatchRules(host=["example.test"], needs_rpc=True)],
-                    ws_frames=["text"])],
+                    match=[dp.DecoderMatchRules(host=["example.test"], needs_rpc=True)]),
+                  dp.DecoderDescriptor(name="xmpp", source="local:xmpp.py",
+                    transport=dp.DECODER_TRANSPORT_WS,
+                    match=[dp.DecoderMatchRules(host=["example.test"], path_prefix=["/chat"],
+                                               combine=dp.DECODER_MATCH_MODE_ALL)],
+                    ws_frames=["binary"])],
         diagnostics=[dp.DecoderDiagnostic(source="local:bad.py", error="import failed")])
 
     class Fake:
@@ -97,8 +100,12 @@ def test_decoder_tools_preserve_descriptors_diagnostics_and_runtime(monkeypatch)
     out = asyncio.run(S.list_decoders())
     assert out["runtime_id"] == "runtime-a" and out["running"] is True
     assert out["generation"] == "gen-1" and "sync required" in out["status"]
-    assert out["decoders"][0]["transports"] == ["DECODER_TRANSPORT_TCP", "DECODER_TRANSPORT_WS"]
+    assert [d["name"] for d in out["decoders"]] == ["xmpp", "xmpp"]
+    assert out["decoders"][0].get("transport", "DECODER_TRANSPORT_TCP") == "DECODER_TRANSPORT_TCP"
+    assert out["decoders"][1]["transport"] == "DECODER_TRANSPORT_WS"
+    assert "transports" not in out["decoders"][0]
     assert out["decoders"][0]["match"][0]["needs_rpc"] is True
+    assert out["decoders"][1]["match"][0]["combine"] == "DECODER_MATCH_MODE_ALL"
     assert out["diagnostics"][0]["error"] == "import failed"
     assert asyncio.run(S.reload_decoders(True, "runtime-a", True)) == out
     assert fake.request == {"restart": True, "runtime_id": "runtime-a", "activate": True}

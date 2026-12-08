@@ -20,8 +20,8 @@ func (fakeWSSession) Close() error { return nil }
 
 func TestLiveWebSocketCustomDecoder(t *testing.T) {
 	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "fakews-test",
-		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_WS},
-		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"wsdec.test"}}}},
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"wsdec.test"}}}},
 		func(decoders.ConnMeta) decoders.Session { return fakeWSSession{} })
 
 	var mu sync.Mutex
@@ -70,7 +70,7 @@ func TestLiveWebSocketCustomDecoder(t *testing.T) {
 	}
 	// Reframed, but still labelled by the WebSocket frame it arrived in: the decoder's own
 	// label is a field, so `~op ping` can only ever mean the control frame.
-	if decoded == nil || decoded.Opcode != "binary" || string(decoded.Payload) != "D:hello" {
+	if decoded == nil || decoded.Opcode != "binary" || decoded.DecoderName != "fakews-test" || string(decoded.Payload) != "D:hello" {
 		t.Errorf("binary frame not reframed by the decoder: %+v", decoded)
 	}
 	if decoded != nil && decoded.Metadata["fake.op"] != "custom" {

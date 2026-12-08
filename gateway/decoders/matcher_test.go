@@ -13,13 +13,13 @@ var tcp = trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP
 var ws = trafficv1.DecoderTransport_DECODER_TRANSPORT_WS
 
 func descriptor(name string, rules ...*trafficv1.DecoderMatchRules) *trafficv1.DecoderDescriptor {
-	return &trafficv1.DecoderDescriptor{Name: name, Transports: []trafficv1.DecoderTransport{tcp, ws}, Match: rules}
+	return &trafficv1.DecoderDescriptor{Name: name, Transport: tcp, Match: rules}
 }
 func isolateRegistry(t *testing.T) {
 	t.Helper()
 	registryMu.Lock()
 	old, oldOnly := registry, onlyDecoder
-	registry = map[string]*Decoder{}
+	registry = map[registrationKey]*Decoder{}
 	onlyDecoder = ""
 	registryMu.Unlock()
 	t.Cleanup(func() {
@@ -53,8 +53,6 @@ func TestDescriptorMatching(t *testing.T) {
 		{name: "port only", rule: &trafficv1.DecoderMatchRules{Port: []uint32{80, 443}}, meta: ConnMeta{ServerPort: 443}, want: true},
 		{name: "ws path", rule: &trafficv1.DecoderMatchRules{PathPrefix: []string{"/xmpp"}}, meta: ConnMeta{Transport: WS, Path: "/xmpp/socket"}, want: true},
 		{name: "ws wrong path", rule: &trafficv1.DecoderMatchRules{PathPrefix: []string{"/xmpp"}}, meta: ConnMeta{Transport: WS, Path: "/other"}},
-		{name: "tcp ignores path", rule: &trafficv1.DecoderMatchRules{PathPrefix: []string{"/xmpp"}}, meta: ConnMeta{Transport: TCP}, want: true},
-		{name: "rule transport", rule: &trafficv1.DecoderMatchRules{Transports: []trafficv1.DecoderTransport{ws}}, meta: ConnMeta{Transport: TCP}},
 		{name: "empty rpc true", rule: &trafficv1.DecoderMatchRules{NeedsRpc: true}, rpc: true, want: true, calls: 1},
 		{name: "rpc narrows", rule: &trafficv1.DecoderMatchRules{NeedsRpc: true}, rpc: false, calls: 1},
 		{name: "rpc prefiltered", rule: &trafficv1.DecoderMatchRules{NeedsRpc: true, Host: []string{"no"}}, rpc: true},
@@ -62,6 +60,7 @@ func TestDescriptorMatching(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := descriptor("test", tc.rule)
+			d.Transport = trafficv1.DecoderTransport(tc.meta.Transport)
 			if err := ValidateDescriptor(d); err != nil {
 				t.Fatal(err)
 			}
@@ -72,7 +71,7 @@ func TestDescriptorMatching(t *testing.T) {
 			}
 		})
 	}
-	if MatchesDescriptor(&trafficv1.DecoderDescriptor{Transports: []trafficv1.DecoderTransport{tcp}, Match: []*trafficv1.DecoderMatchRules{{}}}, ConnMeta{Transport: WS}, nil) {
+	if MatchesDescriptor(&trafficv1.DecoderDescriptor{Transport: tcp, Match: []*trafficv1.DecoderMatchRules{{}}}, ConnMeta{Transport: WS}, nil) {
 		t.Fatal("descriptor transport ignored")
 	}
 	if !MatchesDescriptor(descriptor("or", &trafficv1.DecoderMatchRules{Port: []uint32{80}}, &trafficv1.DecoderMatchRules{Port: []uint32{443}}), ConnMeta{ServerPort: 443}, nil) {
@@ -82,10 +81,124 @@ func TestDescriptorMatching(t *testing.T) {
 		t.Fatal("unavailable RPC matcher claimed")
 	}
 }
+func TestMatchIdentityGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   trafficv1.DecoderMatchMode
+		host   string
+		prefix string
+		want   bool
+	}{
+		{"ALL both groups", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL, "example.test", "yes", true},
+		{"ALL host only", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL, "example.test", "no", false},
+		{"ALL prefix only", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL, "other.test", "yes", false},
+		{"ALL neither", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL, "other.test", "no", false},
+		{"ANY host only", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY, "example.test", "no", true},
+		{"ANY prefix only", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY, "other.test", "yes", true},
+		{"ANY neither", trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY, "other.test", "no", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := descriptor("groups", &trafficv1.DecoderMatchRules{Combine: tc.mode, Host: []string{"example.test"}, Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("yes")}}})
+			meta := ConnMeta{Names: []Name{{Name: tc.host}}, FirstClientBytes: []byte(tc.prefix)}
+			if got := MatchesDescriptor(d, meta, nil); got != tc.want {
+				t.Fatalf("match=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMatchAlternativesWithinGroups(t *testing.T) {
+	rule := &trafficv1.DecoderMatchRules{
+		Combine:    trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+		Host:       []string{"other.test", "example.test"},
+		IpPrefix:   []string{"192.0.2", "10.1"},
+		Prefix:     []*trafficv1.DecoderPrefix{{Magic: []byte("no")}, {Magic: []byte("yes")}},
+		PathPrefix: []string{"/other", "/socket"},
+	}
+	d := descriptor("alternatives", rule)
+	d.Transport = ws
+	meta := ConnMeta{Transport: WS, Names: []Name{{Name: "sub.example.test"}}, ServerIP: "10.1.2.3", FirstClientBytes: []byte("yes"), Path: "/socket/open"}
+	for _, tc := range []struct {
+		name   string
+		change func(*ConnMeta)
+		want   bool
+	}{
+		{"second alternative in every group", func(*ConnMeta) {}, true},
+		{"host group rejects", func(m *ConnMeta) { m.Names = nil }, false},
+		{"IP group rejects", func(m *ConnMeta) { m.ServerIP = "invalid" }, false},
+		{"prefix group rejects", func(m *ConnMeta) { m.FirstClientBytes = nil }, false},
+		{"path group rejects", func(m *ConnMeta) { m.Path = "/wrong" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := meta
+			tc.change(&m)
+			if got := MatchesDescriptor(d, m, nil); got != tc.want {
+				t.Fatalf("match=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMatchConstraintsAndRPCOnce(t *testing.T) {
+	for _, mode := range []trafficv1.DecoderMatchMode{trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY, trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL} {
+		for _, tc := range []struct {
+			name     string
+			host     string
+			port     uint32
+			rpc      bool
+			identity bool
+			want     bool
+			calls    int
+		}{
+			{"accept", "example.test", 443, true, true, true, 1},
+			{"port rejects despite identity and RPC", "example.test", 80, true, true, false, 0},
+			{"identity rejects before RPC", "other.test", 443, true, true, false, 0},
+			{"RPC false reused across rules", "example.test", 443, false, true, false, 1},
+			{"no identity groups accepts", "", 443, true, false, true, 1},
+			{"no identity groups still needs port", "", 80, true, false, false, 0},
+			{"no identity groups still needs RPC", "", 443, false, false, false, 1},
+		} {
+			t.Run(mode.String()+"/"+tc.name, func(t *testing.T) {
+				rule := &trafficv1.DecoderMatchRules{Combine: mode, Port: []uint32{443, 8443}, NeedsRpc: true}
+				if tc.identity {
+					rule.Host = []string{"example.test"}
+				}
+				d := descriptor("rpc", rule, rule)
+				calls := 0
+				m := ConnMeta{ServerPort: tc.port, Names: []Name{{Name: tc.host}}}
+				got := MatchesDescriptor(d, m, func(ConnMeta) bool { calls++; return tc.rpc })
+				if got != tc.want || calls != tc.calls {
+					t.Fatalf("match=%v calls=%d, want %v/%d", got, calls, tc.want, tc.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestRPCResultScopedToOneMatchEvaluation(t *testing.T) {
+	isolateRegistry(t)
+	e := registration(descriptor("rpc", &trafficv1.DecoderMatchRules{NeedsRpc: true}, &trafficv1.DecoderMatchRules{NeedsRpc: true}))
+	calls := 0
+	e.MatchRPC = func(ConnMeta) bool { calls++; return calls == 2 }
+	if err := ReplaceRemote([]RemoteRegistration{e}); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{0, 1, 0} {
+		if got := len(Match(ConnMeta{})); got != want || calls != i+1 {
+			t.Fatalf("evaluation %d: matches=%d calls=%d, want %d/%d", i, got, calls, want, i+1)
+		}
+	}
+}
+
 func TestDescriptorValidation(t *testing.T) {
 	cases := []*trafficv1.DecoderDescriptor{
-		nil, {Name: ""}, {Name: "missing transports"},
-		{Name: "bad transport", Transports: []trafficv1.DecoderTransport{99}},
+		nil, {Name: ""},
+		{Name: "bad transport", Transport: 99},
+		{Name: "negative transport", Transport: -1},
+		{Name: "TCP frames", Transport: tcp, WsFrames: []string{"binary"}},
+		descriptor("TCP path", &trafficv1.DecoderMatchRules{PathPrefix: []string{"/socket"}}),
+		descriptor("bad combine", &trafficv1.DecoderMatchRules{Combine: 2}),
+		descriptor("negative combine", &trafficv1.DecoderMatchRules{Combine: -1}),
 		descriptor("nil", nil), descriptor("peek", &trafficv1.DecoderMatchRules{PeekBytes: MaxPeek + 1}),
 		descriptor("port low", &trafficv1.DecoderMatchRules{Port: []uint32{0}}), descriptor("port high", &trafficv1.DecoderMatchRules{Port: []uint32{65536}}),
 		descriptor("mask", &trafficv1.DecoderMatchRules{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte{1, 2}, Mask: []byte{255}}}}),
@@ -102,9 +215,18 @@ func TestDescriptorValidation(t *testing.T) {
 	if err := ValidateDescriptor(d); err != nil {
 		t.Fatal(err)
 	}
+	d.Transport = ws
 	d.WsFrames = []string{"ping"}
 	if ValidateDescriptor(d) == nil {
 		t.Fatal("control frame accepted")
+	}
+	d.WsFrames = []string{"text", "binary"}
+	d.Match = []*trafficv1.DecoderMatchRules{{PathPrefix: []string{"/socket"}}}
+	if err := ValidateDescriptor(d); err != nil {
+		t.Fatal("valid WS descriptor rejected", err)
+	}
+	if err := ValidateDescriptor(&trafficv1.DecoderDescriptor{Name: "default TCP"}); err != nil {
+		t.Fatal("zero transport must mean TCP", err)
 	}
 }
 
@@ -159,10 +281,13 @@ func TestRegistrySnapshots(t *testing.T) {
 func TestAllTransportsAndUnifiedMatch(t *testing.T) {
 	isolateRegistry(t)
 	tcpOnly := descriptor("z-tcp", &trafficv1.DecoderMatchRules{})
-	tcpOnly.Transports = []trafficv1.DecoderTransport{tcp}
+	tcpOnly.Transport = tcp
 	wsOnly := descriptor("a-ws", &trafficv1.DecoderMatchRules{})
-	wsOnly.Transports = []trafficv1.DecoderTransport{ws}
-	if err := ReplaceRemote([]RemoteRegistration{registration(tcpOnly), registration(wsOnly), registration(descriptor("both", &trafficv1.DecoderMatchRules{}))}); err != nil {
+	wsOnly.Transport = ws
+	bothTCP := descriptor("both", &trafficv1.DecoderMatchRules{})
+	bothWS := descriptor("both", &trafficv1.DecoderMatchRules{})
+	bothWS.Transport = ws
+	if err := ReplaceRemote([]RemoteRegistration{registration(tcpOnly), registration(wsOnly), registration(bothWS), registration(bothTCP)}); err != nil {
 		t.Fatal(err)
 	}
 	names := func(ds []*Decoder) []string {
@@ -172,7 +297,7 @@ func TestAllTransportsAndUnifiedMatch(t *testing.T) {
 		}
 		return out
 	}
-	if got := names(All()); !reflect.DeepEqual(got, []string{"a-ws", "both", "z-tcp"}) {
+	if got := names(All()); !reflect.DeepEqual(got, []string{"a-ws", "both", "both", "z-tcp"}) {
 		t.Fatal(got)
 	}
 	if got := names(Match(ConnMeta{Transport: TCP})); !reflect.DeepEqual(got, []string{"both", "z-tcp"}) {
@@ -180,6 +305,71 @@ func TestAllTransportsAndUnifiedMatch(t *testing.T) {
 	}
 	if got := names(Match(ConnMeta{Transport: WS})); !reflect.DeepEqual(got, []string{"a-ws", "both"}) {
 		t.Fatal(got)
+	}
+}
+
+func TestTCPPeekExcludesWebSocketRegistrations(t *testing.T) {
+	isolateRegistry(t)
+	tcpDesc := descriptor("shared", &trafficv1.DecoderMatchRules{PeekBytes: 3, Prefix: []*trafficv1.DecoderPrefix{{Offset: 5, Magic: []byte("xy")}}})
+	wsDesc := descriptor("shared", &trafficv1.DecoderMatchRules{PeekBytes: MaxPeek, Prefix: []*trafficv1.DecoderPrefix{{Offset: MaxPeek - 1, Magic: []byte("z")}}})
+	wsDesc.Transport = ws
+	if err := ReplaceRemote([]RemoteRegistration{registration(wsDesc), registration(tcpDesc)}); err != nil {
+		t.Fatal(err)
+	}
+	if peek := MaxPeekBytes(); peek != 7 {
+		t.Fatalf("WS first-frame matching inflated TCP peek: %d", peek)
+	}
+	restore := OnlyDecoder("shared")
+	if got := All(); len(got) != 2 || got[0].Transport() != TCP || got[1].Transport() != WS || MaxPeekBytes() != 7 {
+		t.Fatal("name selection did not retain independent carrier registrations")
+	}
+	restore()
+	if err := ReplaceRemote([]RemoteRegistration{registration(wsDesc)}); err != nil {
+		t.Fatal(err)
+	}
+	if peek := MaxPeekBytes(); peek != 0 {
+		t.Fatalf("WS-only registry delayed TCP: %d", peek)
+	}
+}
+
+func TestRegistrationTransportPrefiltersRulesAndRPC(t *testing.T) {
+	isolateRegistry(t)
+	calls := 0
+	tcpDesc := descriptor("same", &trafficv1.DecoderMatchRules{Host: []string{"tcp.test"}, NeedsRpc: true})
+	wsDesc := descriptor("same", &trafficv1.DecoderMatchRules{Host: []string{"ws.test"}, NeedsRpc: true})
+	wsDesc.Transport = ws
+	tcpEntry, wsEntry := registration(tcpDesc), registration(wsDesc)
+	tcpEntry.MatchRPC = func(ConnMeta) bool { calls++; return true }
+	wsEntry.MatchRPC = tcpEntry.MatchRPC
+	if err := ReplaceRemote([]RemoteRegistration{wsEntry, tcpEntry}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		transport Transport
+		host      string
+		want      int
+	}{
+		{TCP, "tcp.test", 1}, {WS, "ws.test", 1}, {TCP, "ws.test", 0}, {WS, "tcp.test", 0}, {Transport(99), "tcp.test", 0},
+	} {
+		calls = 0
+		matched := Match(ConnMeta{Transport: tc.transport, Names: []Name{{Name: tc.host}}})
+		if len(matched) != tc.want || calls != tc.want {
+			t.Fatalf("%+v: matches=%d RPC calls=%d", tc, len(matched), calls)
+		}
+	}
+}
+
+func TestDecoderContractHasNoLegacyTransports(t *testing.T) {
+	descriptor := (&trafficv1.DecoderDescriptor{}).ProtoReflect().Descriptor()
+	rules := (&trafficv1.DecoderMatchRules{}).ProtoReflect().Descriptor()
+	if descriptor.Fields().ByName("transports") != nil || rules.Fields().ByName("transports") != nil {
+		t.Fatal("legacy multi-transport fields remain in the contract")
+	}
+	if descriptor.Fields().ByNumber(2).Name() != "transport" || rules.Fields().ByNumber(1).Name() != "combine" {
+		t.Fatal("replacement fields do not use the contract's field numbers")
+	}
+	if descriptor.ReservedRanges().Len() != 0 || descriptor.ReservedNames().Len() != 0 || rules.ReservedRanges().Len() != 0 || rules.ReservedNames().Len() != 0 {
+		t.Fatal("replacement contract must not retain legacy reservations")
 	}
 }
 
@@ -209,7 +399,9 @@ func TestRegistryConcurrentReplacement(t *testing.T) {
 
 func TestRPCMatchUsesFullMetadata(t *testing.T) {
 	isolateRegistry(t)
-	e := registration(descriptor("rpc", &trafficv1.DecoderMatchRules{NeedsRpc: true}))
+	d := descriptor("rpc", &trafficv1.DecoderMatchRules{NeedsRpc: true})
+	d.Transport = ws
+	e := registration(d)
 	e.MatchRPC = func(m ConnMeta) bool { return m.ClientAddr == "yes" && m.Path == "/right" }
 	if err := ReplaceRemote([]RemoteRegistration{e}); err != nil {
 		t.Fatal(err)
@@ -227,15 +419,17 @@ func TestOnlyDecoderFiltersBeforeMatching(t *testing.T) {
 	calls := 0
 	e := registration(descriptor("remote", &trafficv1.DecoderMatchRules{NeedsRpc: true, PeekBytes: 64}))
 	e.MatchRPC = func(ConnMeta) bool { calls++; return true }
-	if err := ReplaceRemote([]RemoteRegistration{registration(descriptor("selected", &trafficv1.DecoderMatchRules{})), e}); err != nil {
+	selectedWS := descriptor("selected", &trafficv1.DecoderMatchRules{})
+	selectedWS.Transport = ws
+	if err := ReplaceRemote([]RemoteRegistration{registration(descriptor("selected", &trafficv1.DecoderMatchRules{})), registration(selectedWS), e}); err != nil {
 		t.Fatal(err)
 	}
 	restore := OnlyDecoder("selected")
-	if len(All()) != 1 || len(Match(ConnMeta{Transport: TCP})) != 1 || len(Match(ConnMeta{Transport: WS})) != 1 || MaxPeekBytes() != 0 || calls != 0 {
+	if len(All()) != 2 || len(Match(ConnMeta{Transport: TCP})) != 1 || len(Match(ConnMeta{Transport: WS})) != 1 || MaxPeekBytes() != 0 || calls != 0 {
 		t.Fatal("selection did not constrain matching")
 	}
 	restore()
-	if len(All()) != 2 || MaxPeekBytes() != 64 {
+	if len(All()) != 3 || MaxPeekBytes() != 64 {
 		t.Fatal("restore lost registry")
 	}
 	restore = OnlyDecoder("missing")
@@ -249,10 +443,13 @@ func TestSessionMetadataAndFrames(t *testing.T) {
 	isolateRegistry(t)
 	var meta ConnMeta
 	desc := descriptor("test", &trafficv1.DecoderMatchRules{})
+	desc.Transport = ws
 	desc.WsFrames = []string{"text"}
 	e := registration(desc)
 	e.NewSession = func(m ConnMeta) Session { meta = m; return &testSession{} }
-	if err := ReplaceRemote([]RemoteRegistration{e, registration(descriptor("binary"))}); err != nil {
+	binary := descriptor("binary")
+	binary.Transport = ws
+	if err := ReplaceRemote([]RemoteRegistration{e, registration(binary)}); err != nil {
 		t.Fatal(err)
 	}
 	d := All()[1]

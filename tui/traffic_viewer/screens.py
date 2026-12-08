@@ -3143,10 +3143,10 @@ class ServicesScreen(Screen):
                 yield Button("Reload (l)", id="decoder-reload")
                 yield Button("Restart (R)", id="decoder-restart", variant="error")
             table = NavDataTable(id="decoders", cursor_type="row")
-            table.add_columns("Decoder", "Transports", "Source", "WS frames")
+            table.add_columns("Decoder", "Transport", "Source", "WS frames")
             yield table
             yield Static("", id="decoder-diagnostics", markup=False)
-            yield Static("Reload adds new names; changed modules need a restart. "
+            yield Static("Reload adds new registrations; changed modules need a restart. "
                          "Package changes require an explicit CLI sync.", markup=False)
         yield Footer()
 
@@ -3210,8 +3210,9 @@ class ServicesScreen(Screen):
             table = self.query_one("#decoders", DataTable)
             table.clear()
             for d in result.decoders:
-                transports = ", ".join({0: "TCP", 1: "WS"}.get(t, str(t)) for t in d.transports)
-                table.add_row(Text(d.name), transports, Text(d.source), ", ".join(d.ws_frames))
+                transport = {0: "TCP", 1: "WS"}.get(d.transport, str(d.transport))
+                table.add_row(Text(d.name), transport, Text(d.source), ", ".join(d.ws_frames),
+                              key=f"{d.name}:{d.transport}")
             diagnostics = "\n".join(
                 f"{d.name or 'Discovery'} · {d.source}: {d.error}" for d in result.diagnostics)
             self.query_one("#decoder-diagnostics", Static).update(Text(

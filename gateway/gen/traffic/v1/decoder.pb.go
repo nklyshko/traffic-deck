@@ -67,6 +67,52 @@ func (DecoderTransport) EnumDescriptor() ([]byte, []int) {
 	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{0}
 }
 
+type DecoderMatchMode int32
+
+const (
+	DecoderMatchMode_DECODER_MATCH_MODE_ANY DecoderMatchMode = 0
+	DecoderMatchMode_DECODER_MATCH_MODE_ALL DecoderMatchMode = 1
+)
+
+// Enum value maps for DecoderMatchMode.
+var (
+	DecoderMatchMode_name = map[int32]string{
+		0: "DECODER_MATCH_MODE_ANY",
+		1: "DECODER_MATCH_MODE_ALL",
+	}
+	DecoderMatchMode_value = map[string]int32{
+		"DECODER_MATCH_MODE_ANY": 0,
+		"DECODER_MATCH_MODE_ALL": 1,
+	}
+)
+
+func (x DecoderMatchMode) Enum() *DecoderMatchMode {
+	p := new(DecoderMatchMode)
+	*p = x
+	return p
+}
+
+func (x DecoderMatchMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DecoderMatchMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_traffic_v1_decoder_proto_enumTypes[1].Descriptor()
+}
+
+func (DecoderMatchMode) Type() protoreflect.EnumType {
+	return &file_traffic_v1_decoder_proto_enumTypes[1]
+}
+
+func (x DecoderMatchMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DecoderMatchMode.Descriptor instead.
+func (DecoderMatchMode) EnumDescriptor() ([]byte, []int) {
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{1}
+}
+
 type DecoderEmpty struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -307,9 +353,61 @@ func (x *DecoderPrefix) GetMask() []byte {
 	return nil
 }
 
+type DecoderRegistration struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Transport     DecoderTransport       `protobuf:"varint,2,opt,name=transport,proto3,enum=traffic.v1.DecoderTransport" json:"transport,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DecoderRegistration) Reset() {
+	*x = DecoderRegistration{}
+	mi := &file_traffic_v1_decoder_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DecoderRegistration) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DecoderRegistration) ProtoMessage() {}
+
+func (x *DecoderRegistration) ProtoReflect() protoreflect.Message {
+	mi := &file_traffic_v1_decoder_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DecoderRegistration.ProtoReflect.Descriptor instead.
+func (*DecoderRegistration) Descriptor() ([]byte, []int) {
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *DecoderRegistration) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DecoderRegistration) GetTransport() DecoderTransport {
+	if x != nil {
+		return x.Transport
+	}
+	return DecoderTransport_DECODER_TRANSPORT_TCP
+}
+
 type DecoderMatchRules struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Transports    []DecoderTransport     `protobuf:"varint,1,rep,packed,name=transports,proto3,enum=traffic.v1.DecoderTransport" json:"transports,omitempty"`
+	Combine       DecoderMatchMode       `protobuf:"varint,1,opt,name=combine,proto3,enum=traffic.v1.DecoderMatchMode" json:"combine,omitempty"`
 	Host          []string               `protobuf:"bytes,2,rep,name=host,proto3" json:"host,omitempty"`
 	IpPrefix      []string               `protobuf:"bytes,3,rep,name=ip_prefix,json=ipPrefix,proto3" json:"ip_prefix,omitempty"`
 	Prefix        []*DecoderPrefix       `protobuf:"bytes,4,rep,name=prefix,proto3" json:"prefix,omitempty"`
@@ -323,7 +421,7 @@ type DecoderMatchRules struct {
 
 func (x *DecoderMatchRules) Reset() {
 	*x = DecoderMatchRules{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[4]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -335,7 +433,7 @@ func (x *DecoderMatchRules) String() string {
 func (*DecoderMatchRules) ProtoMessage() {}
 
 func (x *DecoderMatchRules) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[4]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -348,14 +446,14 @@ func (x *DecoderMatchRules) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderMatchRules.ProtoReflect.Descriptor instead.
 func (*DecoderMatchRules) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{4}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *DecoderMatchRules) GetTransports() []DecoderTransport {
+func (x *DecoderMatchRules) GetCombine() DecoderMatchMode {
 	if x != nil {
-		return x.Transports
+		return x.Combine
 	}
-	return nil
+	return DecoderMatchMode_DECODER_MATCH_MODE_ANY
 }
 
 func (x *DecoderMatchRules) GetHost() []string {
@@ -410,7 +508,7 @@ func (x *DecoderMatchRules) GetPeekBytes() uint32 {
 type DecoderDescriptor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Transports    []DecoderTransport     `protobuf:"varint,2,rep,packed,name=transports,proto3,enum=traffic.v1.DecoderTransport" json:"transports,omitempty"`
+	Transport     DecoderTransport       `protobuf:"varint,2,opt,name=transport,proto3,enum=traffic.v1.DecoderTransport" json:"transport,omitempty"`
 	Match         []*DecoderMatchRules   `protobuf:"bytes,3,rep,name=match,proto3" json:"match,omitempty"`
 	WsFrames      []string               `protobuf:"bytes,4,rep,name=ws_frames,json=wsFrames,proto3" json:"ws_frames,omitempty"`
 	Source        string                 `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
@@ -420,7 +518,7 @@ type DecoderDescriptor struct {
 
 func (x *DecoderDescriptor) Reset() {
 	*x = DecoderDescriptor{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[5]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -432,7 +530,7 @@ func (x *DecoderDescriptor) String() string {
 func (*DecoderDescriptor) ProtoMessage() {}
 
 func (x *DecoderDescriptor) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[5]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -445,7 +543,7 @@ func (x *DecoderDescriptor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderDescriptor.ProtoReflect.Descriptor instead.
 func (*DecoderDescriptor) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{5}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *DecoderDescriptor) GetName() string {
@@ -455,11 +553,11 @@ func (x *DecoderDescriptor) GetName() string {
 	return ""
 }
 
-func (x *DecoderDescriptor) GetTransports() []DecoderTransport {
+func (x *DecoderDescriptor) GetTransport() DecoderTransport {
 	if x != nil {
-		return x.Transports
+		return x.Transport
 	}
-	return nil
+	return DecoderTransport_DECODER_TRANSPORT_TCP
 }
 
 func (x *DecoderDescriptor) GetMatch() []*DecoderMatchRules {
@@ -488,13 +586,14 @@ type DecoderDiagnostic struct {
 	Source        string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
 	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	Transport     *DecoderTransport      `protobuf:"varint,4,opt,name=transport,proto3,enum=traffic.v1.DecoderTransport,oneof" json:"transport,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DecoderDiagnostic) Reset() {
 	*x = DecoderDiagnostic{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[6]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -506,7 +605,7 @@ func (x *DecoderDiagnostic) String() string {
 func (*DecoderDiagnostic) ProtoMessage() {}
 
 func (x *DecoderDiagnostic) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[6]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -519,7 +618,7 @@ func (x *DecoderDiagnostic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderDiagnostic.ProtoReflect.Descriptor instead.
 func (*DecoderDiagnostic) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{6}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *DecoderDiagnostic) GetSource() string {
@@ -543,6 +642,13 @@ func (x *DecoderDiagnostic) GetError() string {
 	return ""
 }
 
+func (x *DecoderDiagnostic) GetTransport() DecoderTransport {
+	if x != nil && x.Transport != nil {
+		return *x.Transport
+	}
+	return DecoderTransport_DECODER_TRANSPORT_TCP
+}
+
 type DecoderList struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ApiVersion    uint32                 `protobuf:"varint,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
@@ -558,7 +664,7 @@ type DecoderList struct {
 
 func (x *DecoderList) Reset() {
 	*x = DecoderList{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[7]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -570,7 +676,7 @@ func (x *DecoderList) String() string {
 func (*DecoderList) ProtoMessage() {}
 
 func (x *DecoderList) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[7]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -583,7 +689,7 @@ func (x *DecoderList) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderList.ProtoReflect.Descriptor instead.
 func (*DecoderList) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{7}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *DecoderList) GetApiVersion() uint32 {
@@ -645,7 +751,7 @@ type DecoderMatchRequest struct {
 
 func (x *DecoderMatchRequest) Reset() {
 	*x = DecoderMatchRequest{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[8]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -657,7 +763,7 @@ func (x *DecoderMatchRequest) String() string {
 func (*DecoderMatchRequest) ProtoMessage() {}
 
 func (x *DecoderMatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[8]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -670,7 +776,7 @@ func (x *DecoderMatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderMatchRequest.ProtoReflect.Descriptor instead.
 func (*DecoderMatchRequest) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{8}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *DecoderMatchRequest) GetDecoder() string {
@@ -697,7 +803,7 @@ type DecoderMatchResponse struct {
 
 func (x *DecoderMatchResponse) Reset() {
 	*x = DecoderMatchResponse{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[9]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -709,7 +815,7 @@ func (x *DecoderMatchResponse) String() string {
 func (*DecoderMatchResponse) ProtoMessage() {}
 
 func (x *DecoderMatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[9]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -722,7 +828,7 @@ func (x *DecoderMatchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderMatchResponse.ProtoReflect.Descriptor instead.
 func (*DecoderMatchResponse) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{9}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *DecoderMatchResponse) GetMatches() bool {
@@ -750,7 +856,7 @@ type DecoderOpen struct {
 
 func (x *DecoderOpen) Reset() {
 	*x = DecoderOpen{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[10]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -762,7 +868,7 @@ func (x *DecoderOpen) String() string {
 func (*DecoderOpen) ProtoMessage() {}
 
 func (x *DecoderOpen) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[10]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -775,7 +881,7 @@ func (x *DecoderOpen) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderOpen.ProtoReflect.Descriptor instead.
 func (*DecoderOpen) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{10}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *DecoderOpen) GetConnId() string {
@@ -813,7 +919,7 @@ type DecoderChunk struct {
 
 func (x *DecoderChunk) Reset() {
 	*x = DecoderChunk{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[11]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -825,7 +931,7 @@ func (x *DecoderChunk) String() string {
 func (*DecoderChunk) ProtoMessage() {}
 
 func (x *DecoderChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[11]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -838,7 +944,7 @@ func (x *DecoderChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderChunk.ProtoReflect.Descriptor instead.
 func (*DecoderChunk) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{11}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *DecoderChunk) GetConnId() string {
@@ -893,7 +999,7 @@ type DecoderClose struct {
 
 func (x *DecoderClose) Reset() {
 	*x = DecoderClose{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[12]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -905,7 +1011,7 @@ func (x *DecoderClose) String() string {
 func (*DecoderClose) ProtoMessage() {}
 
 func (x *DecoderClose) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[12]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -918,7 +1024,7 @@ func (x *DecoderClose) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderClose.ProtoReflect.Descriptor instead.
 func (*DecoderClose) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{12}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DecoderClose) GetConnId() string {
@@ -949,7 +1055,7 @@ type DecodeRequest struct {
 
 func (x *DecodeRequest) Reset() {
 	*x = DecodeRequest{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[13]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -961,7 +1067,7 @@ func (x *DecodeRequest) String() string {
 func (*DecodeRequest) ProtoMessage() {}
 
 func (x *DecodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[13]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -974,7 +1080,7 @@ func (x *DecodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecodeRequest.ProtoReflect.Descriptor instead.
 func (*DecodeRequest) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{13}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DecodeRequest) GetOp() isDecodeRequest_Op {
@@ -1046,7 +1152,7 @@ type DecoderMessage struct {
 
 func (x *DecoderMessage) Reset() {
 	*x = DecoderMessage{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[14]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1058,7 +1164,7 @@ func (x *DecoderMessage) String() string {
 func (*DecoderMessage) ProtoMessage() {}
 
 func (x *DecoderMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[14]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1071,7 +1177,7 @@ func (x *DecoderMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderMessage.ProtoReflect.Descriptor instead.
 func (*DecoderMessage) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{14}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DecoderMessage) GetFromClient() bool {
@@ -1121,7 +1227,7 @@ type DecodeResponse struct {
 
 func (x *DecodeResponse) Reset() {
 	*x = DecodeResponse{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[15]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1133,7 +1239,7 @@ func (x *DecodeResponse) String() string {
 func (*DecodeResponse) ProtoMessage() {}
 
 func (x *DecodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[15]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1146,7 +1252,7 @@ func (x *DecodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecodeResponse.ProtoReflect.Descriptor instead.
 func (*DecodeResponse) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{15}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *DecodeResponse) GetConnId() string {
@@ -1180,14 +1286,14 @@ func (x *DecodeResponse) GetError() string {
 type DecoderReloadResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	List          *DecoderList           `protobuf:"bytes,1,opt,name=list,proto3" json:"list,omitempty"`
-	Stale         []string               `protobuf:"bytes,2,rep,name=stale,proto3" json:"stale,omitempty"`
+	Stale         []*DecoderRegistration `protobuf:"bytes,2,rep,name=stale,proto3" json:"stale,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DecoderReloadResponse) Reset() {
 	*x = DecoderReloadResponse{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[16]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1305,7 @@ func (x *DecoderReloadResponse) String() string {
 func (*DecoderReloadResponse) ProtoMessage() {}
 
 func (x *DecoderReloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[16]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1212,7 +1318,7 @@ func (x *DecoderReloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecoderReloadResponse.ProtoReflect.Descriptor instead.
 func (*DecoderReloadResponse) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{16}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *DecoderReloadResponse) GetList() *DecoderList {
@@ -1222,7 +1328,7 @@ func (x *DecoderReloadResponse) GetList() *DecoderList {
 	return nil
 }
 
-func (x *DecoderReloadResponse) GetStale() []string {
+func (x *DecoderReloadResponse) GetStale() []*DecoderRegistration {
 	if x != nil {
 		return x.Stale
 	}
@@ -1240,7 +1346,7 @@ type ReloadDecodersRequest struct {
 
 func (x *ReloadDecodersRequest) Reset() {
 	*x = ReloadDecodersRequest{}
-	mi := &file_traffic_v1_decoder_proto_msgTypes[17]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1252,7 +1358,7 @@ func (x *ReloadDecodersRequest) String() string {
 func (*ReloadDecodersRequest) ProtoMessage() {}
 
 func (x *ReloadDecodersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_decoder_proto_msgTypes[17]
+	mi := &file_traffic_v1_decoder_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1265,7 +1371,7 @@ func (x *ReloadDecodersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReloadDecodersRequest.ProtoReflect.Descriptor instead.
 func (*ReloadDecodersRequest) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{17}
+	return file_traffic_v1_decoder_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ReloadDecodersRequest) GetRestart() bool {
@@ -1312,11 +1418,12 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\rDecoderPrefix\x12\x16\n" +
 	"\x06offset\x18\x01 \x01(\rR\x06offset\x12\x14\n" +
 	"\x05magic\x18\x02 \x01(\fR\x05magic\x12\x12\n" +
-	"\x04mask\x18\x03 \x01(\fR\x04mask\"\xa6\x02\n" +
-	"\x11DecoderMatchRules\x12<\n" +
-	"\n" +
-	"transports\x18\x01 \x03(\x0e2\x1c.traffic.v1.DecoderTransportR\n" +
-	"transports\x12\x12\n" +
+	"\x04mask\x18\x03 \x01(\fR\x04mask\"e\n" +
+	"\x13DecoderRegistration\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12:\n" +
+	"\ttransport\x18\x02 \x01(\x0e2\x1c.traffic.v1.DecoderTransportR\ttransport\"\xa0\x02\n" +
+	"\x11DecoderMatchRules\x126\n" +
+	"\acombine\x18\x01 \x01(\x0e2\x1c.traffic.v1.DecoderMatchModeR\acombine\x12\x12\n" +
 	"\x04host\x18\x02 \x03(\tR\x04host\x12\x1b\n" +
 	"\tip_prefix\x18\x03 \x03(\tR\bipPrefix\x121\n" +
 	"\x06prefix\x18\x04 \x03(\v2\x19.traffic.v1.DecoderPrefixR\x06prefix\x12\x1f\n" +
@@ -1325,19 +1432,20 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\x04port\x18\x06 \x03(\rR\x04port\x12\x1b\n" +
 	"\tneeds_rpc\x18\a \x01(\bR\bneedsRpc\x12\x1d\n" +
 	"\n" +
-	"peek_bytes\x18\b \x01(\rR\tpeekBytes\"\xcf\x01\n" +
+	"peek_bytes\x18\b \x01(\rR\tpeekBytes\"\xcd\x01\n" +
 	"\x11DecoderDescriptor\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12<\n" +
-	"\n" +
-	"transports\x18\x02 \x03(\x0e2\x1c.traffic.v1.DecoderTransportR\n" +
-	"transports\x123\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12:\n" +
+	"\ttransport\x18\x02 \x01(\x0e2\x1c.traffic.v1.DecoderTransportR\ttransport\x123\n" +
 	"\x05match\x18\x03 \x03(\v2\x1d.traffic.v1.DecoderMatchRulesR\x05match\x12\x1b\n" +
 	"\tws_frames\x18\x04 \x03(\tR\bwsFrames\x12\x16\n" +
-	"\x06source\x18\x05 \x01(\tR\x06source\"U\n" +
+	"\x06source\x18\x05 \x01(\tR\x06source\"\xa4\x01\n" +
 	"\x11DecoderDiagnostic\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"\x9b\x02\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\x12?\n" +
+	"\ttransport\x18\x04 \x01(\x0e2\x1c.traffic.v1.DecoderTransportH\x00R\ttransport\x88\x01\x01B\f\n" +
+	"\n" +
+	"_transport\"\x9b\x02\n" +
 	"\vDecoderList\x12\x1f\n" +
 	"\vapi_version\x18\x01 \x01(\rR\n" +
 	"apiVersion\x129\n" +
@@ -1390,10 +1498,10 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\aconn_id\x18\x01 \x01(\tR\x06connId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x126\n" +
 	"\bmessages\x18\x03 \x03(\v2\x1a.traffic.v1.DecoderMessageR\bmessages\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"Z\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\"{\n" +
 	"\x15DecoderReloadResponse\x12+\n" +
-	"\x04list\x18\x01 \x01(\v2\x17.traffic.v1.DecoderListR\x04list\x12\x14\n" +
-	"\x05stale\x18\x02 \x03(\tR\x05stale\"l\n" +
+	"\x04list\x18\x01 \x01(\v2\x17.traffic.v1.DecoderListR\x04list\x125\n" +
+	"\x05stale\x18\x02 \x03(\v2\x1f.traffic.v1.DecoderRegistrationR\x05stale\"l\n" +
 	"\x15ReloadDecodersRequest\x12\x18\n" +
 	"\arestart\x18\x01 \x01(\bR\arestart\x12\x1d\n" +
 	"\n" +
@@ -1401,7 +1509,10 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\bactivate\x18\x03 \x01(\bR\bactivate*G\n" +
 	"\x10DecoderTransport\x12\x19\n" +
 	"\x15DECODER_TRANSPORT_TCP\x10\x00\x12\x18\n" +
-	"\x14DECODER_TRANSPORT_WS\x10\x012\xab\x02\n" +
+	"\x14DECODER_TRANSPORT_WS\x10\x01*J\n" +
+	"\x10DecoderMatchMode\x12\x1a\n" +
+	"\x16DECODER_MATCH_MODE_ANY\x10\x00\x12\x1a\n" +
+	"\x16DECODER_MATCH_MODE_ALL\x10\x012\xab\x02\n" +
 	"\x0eDecoderService\x12A\n" +
 	"\fListDecoders\x12\x18.traffic.v1.DecoderEmpty\x1a\x17.traffic.v1.DecoderList\x12J\n" +
 	"\x05Match\x12\x1f.traffic.v1.DecoderMatchRequest\x1a .traffic.v1.DecoderMatchResponse\x12C\n" +
@@ -1423,60 +1534,65 @@ func file_traffic_v1_decoder_proto_rawDescGZIP() []byte {
 	return file_traffic_v1_decoder_proto_rawDescData
 }
 
-var file_traffic_v1_decoder_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_traffic_v1_decoder_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_traffic_v1_decoder_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_traffic_v1_decoder_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_traffic_v1_decoder_proto_goTypes = []any{
 	(DecoderTransport)(0),         // 0: traffic.v1.DecoderTransport
-	(*DecoderEmpty)(nil),          // 1: traffic.v1.DecoderEmpty
-	(*DecoderName)(nil),           // 2: traffic.v1.DecoderName
-	(*DecoderConnMeta)(nil),       // 3: traffic.v1.DecoderConnMeta
-	(*DecoderPrefix)(nil),         // 4: traffic.v1.DecoderPrefix
-	(*DecoderMatchRules)(nil),     // 5: traffic.v1.DecoderMatchRules
-	(*DecoderDescriptor)(nil),     // 6: traffic.v1.DecoderDescriptor
-	(*DecoderDiagnostic)(nil),     // 7: traffic.v1.DecoderDiagnostic
-	(*DecoderList)(nil),           // 8: traffic.v1.DecoderList
-	(*DecoderMatchRequest)(nil),   // 9: traffic.v1.DecoderMatchRequest
-	(*DecoderMatchResponse)(nil),  // 10: traffic.v1.DecoderMatchResponse
-	(*DecoderOpen)(nil),           // 11: traffic.v1.DecoderOpen
-	(*DecoderChunk)(nil),          // 12: traffic.v1.DecoderChunk
-	(*DecoderClose)(nil),          // 13: traffic.v1.DecoderClose
-	(*DecodeRequest)(nil),         // 14: traffic.v1.DecodeRequest
-	(*DecoderMessage)(nil),        // 15: traffic.v1.DecoderMessage
-	(*DecodeResponse)(nil),        // 16: traffic.v1.DecodeResponse
-	(*DecoderReloadResponse)(nil), // 17: traffic.v1.DecoderReloadResponse
-	(*ReloadDecodersRequest)(nil), // 18: traffic.v1.ReloadDecodersRequest
-	nil,                           // 19: traffic.v1.DecoderMessage.FieldsEntry
+	(DecoderMatchMode)(0),         // 1: traffic.v1.DecoderMatchMode
+	(*DecoderEmpty)(nil),          // 2: traffic.v1.DecoderEmpty
+	(*DecoderName)(nil),           // 3: traffic.v1.DecoderName
+	(*DecoderConnMeta)(nil),       // 4: traffic.v1.DecoderConnMeta
+	(*DecoderPrefix)(nil),         // 5: traffic.v1.DecoderPrefix
+	(*DecoderRegistration)(nil),   // 6: traffic.v1.DecoderRegistration
+	(*DecoderMatchRules)(nil),     // 7: traffic.v1.DecoderMatchRules
+	(*DecoderDescriptor)(nil),     // 8: traffic.v1.DecoderDescriptor
+	(*DecoderDiagnostic)(nil),     // 9: traffic.v1.DecoderDiagnostic
+	(*DecoderList)(nil),           // 10: traffic.v1.DecoderList
+	(*DecoderMatchRequest)(nil),   // 11: traffic.v1.DecoderMatchRequest
+	(*DecoderMatchResponse)(nil),  // 12: traffic.v1.DecoderMatchResponse
+	(*DecoderOpen)(nil),           // 13: traffic.v1.DecoderOpen
+	(*DecoderChunk)(nil),          // 14: traffic.v1.DecoderChunk
+	(*DecoderClose)(nil),          // 15: traffic.v1.DecoderClose
+	(*DecodeRequest)(nil),         // 16: traffic.v1.DecodeRequest
+	(*DecoderMessage)(nil),        // 17: traffic.v1.DecoderMessage
+	(*DecodeResponse)(nil),        // 18: traffic.v1.DecodeResponse
+	(*DecoderReloadResponse)(nil), // 19: traffic.v1.DecoderReloadResponse
+	(*ReloadDecodersRequest)(nil), // 20: traffic.v1.ReloadDecodersRequest
+	nil,                           // 21: traffic.v1.DecoderMessage.FieldsEntry
 }
 var file_traffic_v1_decoder_proto_depIdxs = []int32{
 	0,  // 0: traffic.v1.DecoderConnMeta.transport:type_name -> traffic.v1.DecoderTransport
-	2,  // 1: traffic.v1.DecoderConnMeta.names:type_name -> traffic.v1.DecoderName
-	0,  // 2: traffic.v1.DecoderMatchRules.transports:type_name -> traffic.v1.DecoderTransport
-	4,  // 3: traffic.v1.DecoderMatchRules.prefix:type_name -> traffic.v1.DecoderPrefix
-	0,  // 4: traffic.v1.DecoderDescriptor.transports:type_name -> traffic.v1.DecoderTransport
-	5,  // 5: traffic.v1.DecoderDescriptor.match:type_name -> traffic.v1.DecoderMatchRules
-	6,  // 6: traffic.v1.DecoderList.decoders:type_name -> traffic.v1.DecoderDescriptor
-	7,  // 7: traffic.v1.DecoderList.diagnostics:type_name -> traffic.v1.DecoderDiagnostic
-	3,  // 8: traffic.v1.DecoderMatchRequest.conn:type_name -> traffic.v1.DecoderConnMeta
-	3,  // 9: traffic.v1.DecoderOpen.conn:type_name -> traffic.v1.DecoderConnMeta
-	11, // 10: traffic.v1.DecodeRequest.open:type_name -> traffic.v1.DecoderOpen
-	12, // 11: traffic.v1.DecodeRequest.chunk:type_name -> traffic.v1.DecoderChunk
-	13, // 12: traffic.v1.DecodeRequest.close:type_name -> traffic.v1.DecoderClose
-	19, // 13: traffic.v1.DecoderMessage.fields:type_name -> traffic.v1.DecoderMessage.FieldsEntry
-	15, // 14: traffic.v1.DecodeResponse.messages:type_name -> traffic.v1.DecoderMessage
-	8,  // 15: traffic.v1.DecoderReloadResponse.list:type_name -> traffic.v1.DecoderList
-	1,  // 16: traffic.v1.DecoderService.ListDecoders:input_type -> traffic.v1.DecoderEmpty
-	9,  // 17: traffic.v1.DecoderService.Match:input_type -> traffic.v1.DecoderMatchRequest
-	14, // 18: traffic.v1.DecoderService.Decode:input_type -> traffic.v1.DecodeRequest
-	1,  // 19: traffic.v1.DecoderService.Reload:input_type -> traffic.v1.DecoderEmpty
-	8,  // 20: traffic.v1.DecoderService.ListDecoders:output_type -> traffic.v1.DecoderList
-	10, // 21: traffic.v1.DecoderService.Match:output_type -> traffic.v1.DecoderMatchResponse
-	16, // 22: traffic.v1.DecoderService.Decode:output_type -> traffic.v1.DecodeResponse
-	17, // 23: traffic.v1.DecoderService.Reload:output_type -> traffic.v1.DecoderReloadResponse
-	20, // [20:24] is the sub-list for method output_type
-	16, // [16:20] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	3,  // 1: traffic.v1.DecoderConnMeta.names:type_name -> traffic.v1.DecoderName
+	0,  // 2: traffic.v1.DecoderRegistration.transport:type_name -> traffic.v1.DecoderTransport
+	1,  // 3: traffic.v1.DecoderMatchRules.combine:type_name -> traffic.v1.DecoderMatchMode
+	5,  // 4: traffic.v1.DecoderMatchRules.prefix:type_name -> traffic.v1.DecoderPrefix
+	0,  // 5: traffic.v1.DecoderDescriptor.transport:type_name -> traffic.v1.DecoderTransport
+	7,  // 6: traffic.v1.DecoderDescriptor.match:type_name -> traffic.v1.DecoderMatchRules
+	0,  // 7: traffic.v1.DecoderDiagnostic.transport:type_name -> traffic.v1.DecoderTransport
+	8,  // 8: traffic.v1.DecoderList.decoders:type_name -> traffic.v1.DecoderDescriptor
+	9,  // 9: traffic.v1.DecoderList.diagnostics:type_name -> traffic.v1.DecoderDiagnostic
+	4,  // 10: traffic.v1.DecoderMatchRequest.conn:type_name -> traffic.v1.DecoderConnMeta
+	4,  // 11: traffic.v1.DecoderOpen.conn:type_name -> traffic.v1.DecoderConnMeta
+	13, // 12: traffic.v1.DecodeRequest.open:type_name -> traffic.v1.DecoderOpen
+	14, // 13: traffic.v1.DecodeRequest.chunk:type_name -> traffic.v1.DecoderChunk
+	15, // 14: traffic.v1.DecodeRequest.close:type_name -> traffic.v1.DecoderClose
+	21, // 15: traffic.v1.DecoderMessage.fields:type_name -> traffic.v1.DecoderMessage.FieldsEntry
+	17, // 16: traffic.v1.DecodeResponse.messages:type_name -> traffic.v1.DecoderMessage
+	10, // 17: traffic.v1.DecoderReloadResponse.list:type_name -> traffic.v1.DecoderList
+	6,  // 18: traffic.v1.DecoderReloadResponse.stale:type_name -> traffic.v1.DecoderRegistration
+	2,  // 19: traffic.v1.DecoderService.ListDecoders:input_type -> traffic.v1.DecoderEmpty
+	11, // 20: traffic.v1.DecoderService.Match:input_type -> traffic.v1.DecoderMatchRequest
+	16, // 21: traffic.v1.DecoderService.Decode:input_type -> traffic.v1.DecodeRequest
+	2,  // 22: traffic.v1.DecoderService.Reload:input_type -> traffic.v1.DecoderEmpty
+	10, // 23: traffic.v1.DecoderService.ListDecoders:output_type -> traffic.v1.DecoderList
+	12, // 24: traffic.v1.DecoderService.Match:output_type -> traffic.v1.DecoderMatchResponse
+	18, // 25: traffic.v1.DecoderService.Decode:output_type -> traffic.v1.DecodeResponse
+	19, // 26: traffic.v1.DecoderService.Reload:output_type -> traffic.v1.DecoderReloadResponse
+	23, // [23:27] is the sub-list for method output_type
+	19, // [19:23] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_traffic_v1_decoder_proto_init() }
@@ -1484,7 +1600,8 @@ func file_traffic_v1_decoder_proto_init() {
 	if File_traffic_v1_decoder_proto != nil {
 		return
 	}
-	file_traffic_v1_decoder_proto_msgTypes[13].OneofWrappers = []any{
+	file_traffic_v1_decoder_proto_msgTypes[7].OneofWrappers = []any{}
+	file_traffic_v1_decoder_proto_msgTypes[14].OneofWrappers = []any{
 		(*DecodeRequest_Open)(nil),
 		(*DecodeRequest_Chunk)(nil),
 		(*DecodeRequest_Close)(nil),
@@ -1494,8 +1611,8 @@ func file_traffic_v1_decoder_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_traffic_v1_decoder_proto_rawDesc), len(file_traffic_v1_decoder_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   19,
+			NumEnums:      2,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

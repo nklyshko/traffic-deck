@@ -427,7 +427,11 @@ func (h *DecoderHost) Reload(ctx context.Context, req *trafficv1.ReloadDecodersR
 			return nil, err
 		}
 		if len(result.GetStale()) > 0 {
-			h.setStatus("restart required for changed decoders: " + strings.Join(result.GetStale(), ", "))
+			var changed []string
+			for _, registration := range result.GetStale() {
+				changed = append(changed, registration.GetName()+"/"+strings.TrimPrefix(registration.GetTransport().String(), "DECODER_TRANSPORT_"))
+			}
+			h.setStatus("restart required for changed decoders: " + strings.Join(changed, ", "))
 		}
 	}
 	return h.List(ctx)

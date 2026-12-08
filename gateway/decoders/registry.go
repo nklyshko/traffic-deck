@@ -48,7 +48,8 @@ type Session interface {
 // not change routing or factories already selected for a connection.
 type Decoder struct{ registration RemoteRegistration }
 
-func (d *Decoder) Name() string { return d.registration.Descriptor.Name }
+func (d *Decoder) Name() string         { return d.registration.Descriptor.Name }
+func (d *Decoder) Transport() Transport { return Transport(d.registration.Descriptor.Transport) }
 func (d *Decoder) NewSession(meta ConnMeta) Session {
 	return d.registration.NewSession(meta)
 }
@@ -65,19 +66,29 @@ func (d *Decoder) AcceptsFrame(frame string) bool {
 	return false
 }
 
+type registrationKey struct {
+	name      string
+	transport Transport
+}
+
 var registryMu sync.RWMutex
-var registry = map[string]*Decoder{}
+var registry = map[registrationKey]*Decoder{}
 
 func All() []*Decoder {
 	registryMu.RLock()
 	out := make([]*Decoder, 0, len(registry))
 	for name, d := range registry {
-		if onlyDecoder == "" || name == onlyDecoder {
+		if onlyDecoder == "" || name.name == onlyDecoder {
 			out = append(out, d)
 		}
 	}
 	registryMu.RUnlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name() != out[j].Name() {
+			return out[i].Name() < out[j].Name()
+		}
+		return out[i].Transport() < out[j].Transport()
+	})
 	return out
 }
 

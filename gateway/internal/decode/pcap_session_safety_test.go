@@ -24,7 +24,7 @@ func TestPcapRPCRejectionAndNilSessionRemainSafe(t *testing.T) {
 		for _, engine := range []string{"live", "native-import"} {
 			t.Run(name+"/"+engine, func(t *testing.T) {
 				var peeks []string
-				d := &trafficv1.DecoderDescriptor{Name: "pcap-safety", Transports: []trafficv1.DecoderTransport{0},
+				d := &trafficv1.DecoderDescriptor{Name: "pcap-safety", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
 					Match: []*trafficv1.DecoderMatchRules{{IpPrefix: []string{"10.0.0.2"}, NeedsRpc: true, PeekBytes: 6}}}
 				if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{Descriptor: d,
 					MatchRPC: func(m decoders.ConnMeta) bool {

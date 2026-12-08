@@ -53,8 +53,28 @@ func TestInitProject(t *testing.T) {
 			if _, err := toml.DecodeFile(filepath.Join(dir, "pyproject.toml"), &project); err != nil {
 				t.Fatal(err)
 			}
-			if project.Project.Name != result.Name || !reflect.DeepEqual(project.Project.Dependencies, []string{"trafficdeck-decoder-sdk>=1.0,<2"}) || project.Project.EntryPoints["trafficdeck.decoders"][result.Name] != result.Module+":ExampleDecoder" {
-				t.Fatalf("wrong package configuration: %+v", project)
+			wantEntries := map[string]string{}
+			if wantTransport != "ws" {
+				wantEntries[result.Name+"-tcp"] = result.Module + ":ExampleTCPDecoder"
+			}
+			if wantTransport != "tcp" {
+				wantEntries[result.Name+"-ws"] = result.Module + ":ExampleWebSocketDecoder"
+			}
+			if project.Project.Name != result.Name || !reflect.DeepEqual(project.Project.Dependencies, []string{"trafficdeck-decoder-sdk>=1.0,<2"}) || !reflect.DeepEqual(project.Project.EntryPoints["trafficdeck.decoders"], wantEntries) {
+				t.Fatalf("wrong package configuration: %+v; want entry points %v", project, wantEntries)
+			}
+			packageSource := string(mustRead(t, filepath.Join(dir, "src", result.Module, "__init__.py")))
+			decoderSource := string(mustRead(t, filepath.Join(dir, "src", result.Module, "decoder.py")))
+			testSource := string(mustRead(t, filepath.Join(dir, "tests", "test_decoder.py")))
+			for class, enabled := range map[string]bool{"ExampleTCPDecoder": wantTransport != "ws", "ExampleWebSocketDecoder": wantTransport != "tcp"} {
+				for path, source := range map[string]string{"package": packageSource, "decoder": decoderSource, "tests": testSource} {
+					if strings.Contains(source, class) != enabled {
+						t.Errorf("%s: class %s presence does not match transport %s", path, class, wantTransport)
+					}
+				}
+			}
+			if strings.Contains(decoderSource, "transports =") || strings.Count(decoderSource, `name = "`+result.Name+`"`) != 1 {
+				t.Fatal("registrations must share a runtime name and declare singular transports")
 			}
 			if project.Tool.UV.Sources["trafficdeck-decoder-sdk"].Index != "trafficdeck-sdk" || len(project.Tool.UV.Index) != 1 || project.Tool.UV.Index[0].URL != "./wheels" || project.Tool.UV.Index[0].Format != "flat" || !project.Tool.UV.Index[0].Explicit {
 				t.Fatalf("SDK is not sourced from the exported wheel: %+v", project.Tool.UV)

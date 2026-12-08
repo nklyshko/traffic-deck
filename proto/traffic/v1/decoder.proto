@@ -20,8 +20,10 @@ message DecoderConnMeta {
   bytes first_client_bytes = 7;
 }
 message DecoderPrefix { uint32 offset = 1; bytes magic = 2; bytes mask = 3; }
+enum DecoderMatchMode { DECODER_MATCH_MODE_ANY = 0; DECODER_MATCH_MODE_ALL = 1; }
+message DecoderRegistration { string name = 1; DecoderTransport transport = 2; }
 message DecoderMatchRules {
-  repeated DecoderTransport transports = 1;
+  DecoderMatchMode combine = 1;
   repeated string host = 2;
   repeated string ip_prefix = 3;
   repeated DecoderPrefix prefix = 4;
@@ -32,12 +34,12 @@ message DecoderMatchRules {
 }
 message DecoderDescriptor {
   string name = 1;
-  repeated DecoderTransport transports = 2;
+  DecoderTransport transport = 2;
   repeated DecoderMatchRules match = 3;
   repeated string ws_frames = 4;
   string source = 5;
 }
-message DecoderDiagnostic { string source = 1; string name = 2; string error = 3; }
+message DecoderDiagnostic { string source = 1; string name = 2; string error = 3; optional DecoderTransport transport = 4; }
 message DecoderList {
   uint32 api_version = 1;
   repeated DecoderDescriptor decoders = 2;
@@ -75,5 +77,5 @@ message DecodeResponse {
   repeated DecoderMessage messages = 3;
   string error = 4;
 }
-message DecoderReloadResponse { DecoderList list = 1; repeated string stale = 2; }
+message DecoderReloadResponse { DecoderList list = 1; repeated DecoderRegistration stale = 2; }
 message ReloadDecodersRequest { bool restart = 1; string runtime_id = 2; bool activate = 3; }

@@ -16,7 +16,7 @@ import sys
 import threading
 from typing import Callable
 
-from trafficdeck_decoder_sdk import Decoder, validate_decoder
+from trafficdeck_decoder_sdk import Decoder, Transport, validate_decoder
 
 LOG = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ class Diagnostic:
     source: str
     name: str
     error: str
+    transport: Transport | None = None
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ class Registry:
         self._builtins = tuple(builtins)
         self._entry_points = entry_points
         self._snapshots: dict[str, _Snapshot] = {}
-        self.decoders: dict[str, Loaded] = {}
+        self.decoders: dict[tuple[str, Transport], Loaded] = {}
         self.diagnostics: list[Diagnostic] = []
         self.lock = threading.RLock()
         self.reload()
@@ -202,25 +203,32 @@ class Registry:
             return _Snapshot(digest, [], [Diagnostic(source.provenance, "", safe_error(exc))], source.paths)
         for candidate in candidates:
             name = ""
+            transport = None
             try:
                 candidate_name = getattr(candidate, "name", "")
                 name = candidate_name if isinstance(candidate_name, str) else ""
+                candidate_transport = getattr(candidate, "transport", None)
+                transport = candidate_transport if isinstance(candidate_transport, Transport) else None
                 if source.classes_only and not inspect.isclass(candidate):
                     raise ValueError("entry point must resolve to a decoder class")
                 with redirect_stdout(io.StringIO()):
                     decoder = candidate() if inspect.isclass(candidate) else candidate
+                    decoder_name = getattr(decoder, "name", "")
+                    name = decoder_name if isinstance(decoder_name, str) else ""
+                    decoder_transport = getattr(decoder, "transport", None)
+                    transport = decoder_transport if isinstance(decoder_transport, Transport) else None
                     validate_decoder(decoder)
                 decoders.append(Loaded(decoder, source.provenance, source.key))
             except Exception as exc:
-                diagnostics.append(Diagnostic(source.provenance, name, safe_error(exc)))
+                diagnostics.append(Diagnostic(source.provenance, name, safe_error(exc), transport))
         return _Snapshot(digest, decoders, diagnostics, source.paths)
 
-    def reload(self) -> list[str]:
-        """Add new names; keep the old object for changes/removals until process restart."""
+    def reload(self) -> list[tuple[str, Transport]]:
+        """Keep loaded code stable until restart, including changed or removed registrations."""
         with self.lock:
             sources, diagnostics = self._sources()
-            proposed: dict[str, Loaded] = {}
-            stale: set[str] = set()
+            proposed: dict[tuple[str, Transport], Loaded] = {}
+            stale: set[tuple[str, Transport]] = set()
             seen = set()
             for source in sources:
                 seen.add(source.key)
@@ -237,21 +245,22 @@ class Registry:
                     if snapshot.decoders:
                         self._snapshots[source.key] = snapshot
                 elif snapshot.digest != digest:
-                    stale.update(item.decoder.name for item in snapshot.decoders)
+                    stale.update((item.decoder.name, item.decoder.transport) for item in snapshot.decoders)
                 diagnostics.extend(snapshot.diagnostics)
                 for loaded in snapshot.decoders:
-                    name = loaded.decoder.name
-                    if name in proposed and proposed[name].source != loaded.source:
-                        LOG.info("decoder %s shadows %s with %s", name, proposed[name].source, loaded.source)
-                    proposed[name] = loaded
+                    identity = (loaded.decoder.name, loaded.decoder.transport)
+                    if identity in proposed and proposed[identity].source != loaded.source:
+                        LOG.info("decoder %s/%s shadows %s with %s", identity[0], identity[1].name,
+                                 proposed[identity].source, loaded.source)
+                    proposed[identity] = loaded
             for key, snapshot in self._snapshots.items():
                 if key not in seen:
-                    stale.update(item.decoder.name for item in snapshot.decoders)
-            for name, old in self.decoders.items():
-                replacement = proposed.get(name)
+                    stale.update((item.decoder.name, item.decoder.transport) for item in snapshot.decoders)
+            for identity, old in self.decoders.items():
+                replacement = proposed.get(identity)
                 if replacement is None or replacement is not old:
-                    stale.add(name)
-                proposed[name] = old
+                    stale.add(identity)
+                proposed[identity] = old
             self.decoders = dict(sorted(proposed.items()))
             self.diagnostics = diagnostics
             return sorted(stale)

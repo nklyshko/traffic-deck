@@ -32,8 +32,8 @@ func installPushedRegistration(t *testing.T, registration decoders.RemoteRegistr
 func installLineDecoder(t *testing.T) {
 	t.Helper()
 	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "line",
-		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
-		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"fake.test"}}, {IpPrefix: []string{"198.51.100.9"}}}},
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"fake.test"}}, {IpPrefix: []string{"198.51.100.9"}}}},
 		func(decoders.ConnMeta) decoders.Session { return &lineSession{bufs: map[bool][]byte{}} })
 }
 
@@ -81,7 +81,7 @@ func (s *pushedPipelineSession) Close() error { s.closed++; return s.closeErr }
 
 func installPushedPipeline(t *testing.T, transport trafficv1.DecoderTransport, sess *pushedPipelineSession, meta *decoders.ConnMeta, text bool) {
 	t.Helper()
-	d := &trafficv1.DecoderDescriptor{Name: "pushed-pipeline", Transports: []trafficv1.DecoderTransport{transport}, Match: []*trafficv1.DecoderMatchRules{{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC!")}}}}}
+	d := &trafficv1.DecoderDescriptor{Name: "pushed-pipeline", Transport: transport, Match: []*trafficv1.DecoderMatchRules{{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC!")}}}}}
 	if text {
 		d.WsFrames = []string{"text"}
 	}
@@ -112,8 +112,8 @@ func TestPushFlowsTCPRPCRejectionKeepsRaw(t *testing.T) {
 	opens := 0
 	installPushedRegistration(t, decoders.RemoteRegistration{
 		Descriptor: &trafficv1.DecoderDescriptor{Name: "rpc-reject",
-			Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
-			Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"rpc.test"}, NeedsRpc: true, PeekBytes: 6}}},
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+			Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"rpc.test"}, NeedsRpc: true, PeekBytes: 6}}},
 		// An empty provisional peek can claim a connection that its real bytes reject.
 		MatchRPC: func(m decoders.ConnMeta) bool {
 			peeks = append(peeks, string(m.FirstClientBytes))
@@ -167,8 +167,8 @@ func TestPushFlowsTCPRPCRejectionKeepsRaw(t *testing.T) {
 
 func TestPushedTCPNilSessionKeepsRawAndPersistsFailure(t *testing.T) {
 	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "nil-session",
-		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
-		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"nil.test"}}}},
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"nil.test"}}}},
 		func(decoders.ConnMeta) decoders.Session { return nil })
 	ctx := context.Background()
 	st, sid := queryTestStore(t)

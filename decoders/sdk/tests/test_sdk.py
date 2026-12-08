@@ -1,3 +1,4 @@
+from dataclasses import FrozenInstanceError
 import importlib.metadata
 import subprocess
 import sys
@@ -5,7 +6,7 @@ import sys
 import pytest
 
 from trafficdeck_decoder_sdk import (
-    API_VERSION, Chunk, ConnMeta, Decoder, MatchRules, Message, Name, Prefix,
+    API_VERSION, Chunk, ConnMeta, Decoder, MatchMode, MatchRules, Message, Name, Prefix,
     Session, Transport, validate_decoder, validate_messages,
 )
 from trafficdeck_decoder_sdk.testing import decode_chunks, split_chunk
@@ -23,11 +24,46 @@ class Lines(Session):
 
 class Example(Decoder):
     name = "example"
-    transports = [Transport.TCP, Transport.WS]
+    transport = Transport.TCP
     match_rules = [MatchRules(host=["example.com"])]
 
     def new_session(self, conn):
         return Lines()
+
+
+def test_registration_has_one_transport_without_inherited_ws_configuration():
+    decoder = Example()
+    validate_decoder(decoder)
+    assert decoder.transport == Transport.TCP
+    assert tuple(decoder.ws_frames) == ()
+    decoder.transport = Transport.WS
+    validate_decoder(decoder)
+
+
+@pytest.mark.parametrize("frames", [(), [], ("binary",), ("text",), ("text", "binary")])
+def test_ws_registration_accepts_default_and_explicit_frame_configuration(frames):
+    decoder = Example()
+    decoder.transport = Transport.WS
+    decoder.ws_frames = frames
+    validate_decoder(decoder)
+    frame = frames[0] if frames else "binary"
+    messages = decode_chunks(decoder, [Chunk(True, b"ok\n", ws_frame=frame)])
+    assert [message.payload for message in messages] == [b"ok"]
+
+
+@pytest.mark.parametrize("frames", [("ping",), ("text", "text"), "binary", None])
+def test_ws_registration_rejects_invalid_frame_configuration(frames):
+    decoder = Example()
+    decoder.transport = Transport.WS
+    decoder.ws_frames = frames
+    with pytest.raises(ValueError, match="ws_frames"):
+        validate_decoder(decoder)
+
+
+def test_connection_metadata_cannot_change_transport():
+    conn = ConnMeta(transport=Transport.WS)
+    with pytest.raises(FrozenInstanceError):
+        conn.transport = Transport.TCP
 
 
 def test_public_contract_and_chunk_helpers():
@@ -68,7 +104,8 @@ def test_peek_bytes_is_bounded_by_match_peek_limit():
     lambda: Prefix(b"ab", offset=2**32 - 1), lambda: Prefix("a"),
     lambda: MatchRules(host=["https://example.com"]), lambda: MatchRules(host=["*.example.com"]),
     lambda: MatchRules(ip_prefix=["256.1"]), lambda: MatchRules(port=[0]),
-    lambda: MatchRules(port=[True]), lambda: MatchRules(transports=[0]),
+    lambda: MatchRules(port=[True]), lambda: MatchRules(combine=0),
+    lambda: MatchRules(combine=True), lambda: MatchRules(combine=2), lambda: MatchRules(combine="ALL"),
     lambda: MatchRules(prefix=[b"a"]), lambda: MatchRules(peek_bytes=-1),
     lambda: MatchRules(needs_rpc=1), lambda: Chunk(1, b"a"), lambda: Chunk(True, "a"),
     lambda: Chunk(True, b"a", 2**63), lambda: Chunk(True, b"a", ws_frame="ping"),
@@ -84,8 +121,8 @@ def test_invalid_value_objects(factory):
 
 @pytest.mark.parametrize("attr,value", [
     ("api_version", 2), ("api_version", True), ("name", "Bad name"),
-    ("transports", []), ("transports", [0]), ("transports", [Transport.TCP, Transport.TCP]),
-    ("match_rules", ["bad"]), ("ws_frames", ["ping"]), ("ws_frames", []),
+    ("transport", None), ("transport", 0), ("transport", [Transport.TCP]),
+    ("match_rules", ["bad"]), ("ws_frames", ["ping"]), ("ws_frames", ["binary"]),
     ("ws_frames", ["text", "text"]), ("new_session", None),
     ("match_rules", [MatchRules(needs_rpc=True)]),
 ])
@@ -96,15 +133,49 @@ def test_descriptor_validation(attr, value):
         validate_decoder(decoder)
 
 
-def test_transport_subset_and_rpc_contract():
+def test_match_modes_and_transport_specific_rules():
+    assert MatchMode.ANY == 0 and MatchMode.ALL == 1
+    assert MatchRules().combine is MatchMode.ANY
     decoder = Example()
-    decoder.transports = [Transport.TCP]
-    decoder.match_rules = [MatchRules(transports=[Transport.WS])]
-    with pytest.raises(ValueError):
+    decoder.match_rules = [MatchRules(host=["example.com"], prefix=[Prefix(b"hi")], combine=MatchMode.ALL)]
+    validate_decoder(decoder)
+    decoder.match_rules = [MatchRules(path_prefix=["/ws"], combine=MatchMode.ALL)]
+    with pytest.raises(ValueError, match="path_prefix.*TCP"):
         validate_decoder(decoder)
+    decoder.transport = Transport.WS
+    validate_decoder(decoder)
     decoder.match_rules = [MatchRules(needs_rpc=True)]
     decoder.match = lambda conn: True
     validate_decoder(decoder)
+
+
+def test_legacy_transport_declarations_are_rejected():
+    class Legacy(Decoder):
+        name = "legacy"
+        transports = (Transport.TCP, Transport.WS)
+        match_rules = ()
+
+        def new_session(self, conn):
+            return Lines()
+
+    with pytest.raises(ValueError, match="transport must be a Transport"):
+        validate_decoder(Legacy())
+    decoder = Example()
+    decoder.transports = (Transport.TCP,)
+    with pytest.raises(ValueError, match="transports"):
+        validate_decoder(decoder)
+    with pytest.raises(TypeError):
+        MatchRules(transports=(Transport.TCP,))
+
+
+@pytest.mark.parametrize("transport", list(Transport))
+def test_decode_helper_rejects_other_transport_before_session_creation(transport):
+    decoder = Example()
+    decoder.transport = transport
+    decoder.new_session = lambda conn: pytest.fail("wrong transport reached session factory")
+    other = Transport.WS if transport == Transport.TCP else Transport.TCP
+    with pytest.raises(ValueError, match="transport"):
+        decode_chunks(decoder, [], ConnMeta(transport=other))
 
 
 def test_output_validation_and_defensive_field_copy():

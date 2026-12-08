@@ -46,7 +46,7 @@ func installPipelineDecoder(t *testing.T, d *trafficv1.DecoderDescriptor, factor
 }
 func pipelineDescriptor(transport trafficv1.DecoderTransport, peek uint32) *trafficv1.DecoderDescriptor {
 	// NUL distinguishes this fixture from an unfinished HTTP method token.
-	return &trafficv1.DecoderDescriptor{Name: "pipeline-test", Transports: []trafficv1.DecoderTransport{transport},
+	return &trafficv1.DecoderDescriptor{Name: "pipeline-test", Transport: transport,
 		Match: []*trafficv1.DecoderMatchRules{{PeekBytes: peek, Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC\x00")}}, Host: []string{"pipeline.test"}}}}
 }
 func pipelineStream(msgs *[]*Message, failures *[]*UndecodedConn) *tcpStream {
@@ -266,7 +266,7 @@ func TestStitchWSTextPrefixMetadataAndCloseFailure(t *testing.T) {
 	st.add(layers{fTCPStream: {"5"}, fFrameTime: {"100"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fIPDst: {"10.0.0.2"}, fTCPDstPort: {"443"}, fH1Method: {"GET"}, fH1Host: {"unrelated.test"}, fH1URI: {"/ws"}})
 	st.add(layers{fTCPStream: {"5"}, fFrameTime: {"101"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSOpcode: {"1"}, fWSPayload: {hexOf("MAGIC\x00text")}})
 	st.finish()
-	if len(ds.Messages) != 1 || ds.Messages[0].Opcode != "text" || string(ds.Messages[0].Payload) != "D:MAGIC\x00text" || ds.Messages[0].TSUnixMicros != 101_000_000 {
+	if len(ds.Messages) != 1 || ds.Messages[0].Opcode != "text" || ds.Messages[0].DecoderName != "pipeline-test" || string(ds.Messages[0].Payload) != "D:MAGIC\x00text" || ds.Messages[0].TSUnixMicros != 101_000_000 {
 		t.Fatalf("messages %+v", ds.Messages)
 	}
 	if string(meta.FirstClientBytes) != "MAGIC\x00text" || len(meta.Names) != 1 || meta.Names[0].Source == "sni" {

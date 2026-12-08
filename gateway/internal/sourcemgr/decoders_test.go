@@ -20,10 +20,10 @@ type helperDecoder struct {
 }
 
 func (helperDecoder) ListDecoders(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderList, error) {
-	return &trafficv1.DecoderList{ApiVersion: 1, Decoders: []*trafficv1.DecoderDescriptor{{Name: "helper", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"helper.test"}}}}}}, nil
+	return &trafficv1.DecoderList{ApiVersion: 1, Decoders: []*trafficv1.DecoderDescriptor{{Name: "helper", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"helper.test"}}}}}}, nil
 }
 func (helperDecoder) Reload(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderReloadResponse, error) {
-	return &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1}, Stale: []string{"helper"}}, nil
+	return &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1}, Stale: []*trafficv1.DecoderRegistration{{Name: "helper", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP}, {Name: "helper", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS}}}, nil
 }
 func (helperDecoder) Decode(stream grpc.BidiStreamingServer[trafficv1.DecodeRequest, trafficv1.DecodeResponse]) error {
 	for {
@@ -127,6 +127,17 @@ func TestDecoderHostLifecycleAndCachedClaims(t *testing.T) {
 		t.Fatal("offline decoder did not fail")
 	}
 }
+func TestDecoderHostReloadIdentifiesStaleTransports(t *testing.T) {
+	host := helperHost(t)
+	state, err := host.Reload(context.Background(), &trafficv1.ReloadDecodersRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(state.Status, "helper/TCP") || !strings.Contains(state.Status, "helper/WS") {
+		t.Fatalf("stale registrations lost transport identity: %s", state.Status)
+	}
+}
+
 func TestDecoderHostRestartAfterExit(t *testing.T) {
 	host := helperHost(t)
 	host.mu.Lock()

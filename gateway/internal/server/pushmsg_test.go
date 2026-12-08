@@ -108,8 +108,8 @@ func TestPushFlowsWithMessages(t *testing.T) {
 
 func TestPushFlowsCustomWSDecode(t *testing.T) {
 	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "pushws-test",
-		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_WS},
-		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"ws.custom.test"}}}},
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"ws.custom.test"}}}},
 		func(decoders.ConnMeta) decoders.Session { return pushWSSession{} })
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())

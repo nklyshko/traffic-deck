@@ -5,7 +5,10 @@ from . import Chunk, ConnMeta, Decoder, Message, validate_decoder, validate_mess
 
 def decode_chunks(decoder: Decoder, chunks: Iterable[Chunk], conn: ConnMeta | None = None) -> list[Message]:
     validate_decoder(decoder)
-    session = decoder.new_session(conn or ConnMeta())
+    conn = conn if conn is not None else ConnMeta(transport=decoder.transport)
+    if decoder.transport != conn.transport:
+        raise ValueError("decoder transport must match conn.transport")
+    session = decoder.new_session(conn)
     messages = []
     for chunk in chunks:
         batch = session.feed(chunk)

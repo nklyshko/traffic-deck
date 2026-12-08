@@ -11,8 +11,15 @@ class DecoderTransport(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     DECODER_TRANSPORT_TCP: _ClassVar[DecoderTransport]
     DECODER_TRANSPORT_WS: _ClassVar[DecoderTransport]
+
+class DecoderMatchMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    DECODER_MATCH_MODE_ANY: _ClassVar[DecoderMatchMode]
+    DECODER_MATCH_MODE_ALL: _ClassVar[DecoderMatchMode]
 DECODER_TRANSPORT_TCP: DecoderTransport
 DECODER_TRANSPORT_WS: DecoderTransport
+DECODER_MATCH_MODE_ANY: DecoderMatchMode
+DECODER_MATCH_MODE_ALL: DecoderMatchMode
 
 class DecoderEmpty(_message.Message):
     __slots__ = ()
@@ -54,9 +61,17 @@ class DecoderPrefix(_message.Message):
     mask: bytes
     def __init__(self, offset: _Optional[int] = ..., magic: _Optional[bytes] = ..., mask: _Optional[bytes] = ...) -> None: ...
 
+class DecoderRegistration(_message.Message):
+    __slots__ = ("name", "transport")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    TRANSPORT_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    transport: DecoderTransport
+    def __init__(self, name: _Optional[str] = ..., transport: _Optional[_Union[DecoderTransport, str]] = ...) -> None: ...
+
 class DecoderMatchRules(_message.Message):
-    __slots__ = ("transports", "host", "ip_prefix", "prefix", "path_prefix", "port", "needs_rpc", "peek_bytes")
-    TRANSPORTS_FIELD_NUMBER: _ClassVar[int]
+    __slots__ = ("combine", "host", "ip_prefix", "prefix", "path_prefix", "port", "needs_rpc", "peek_bytes")
+    COMBINE_FIELD_NUMBER: _ClassVar[int]
     HOST_FIELD_NUMBER: _ClassVar[int]
     IP_PREFIX_FIELD_NUMBER: _ClassVar[int]
     PREFIX_FIELD_NUMBER: _ClassVar[int]
@@ -64,7 +79,7 @@ class DecoderMatchRules(_message.Message):
     PORT_FIELD_NUMBER: _ClassVar[int]
     NEEDS_RPC_FIELD_NUMBER: _ClassVar[int]
     PEEK_BYTES_FIELD_NUMBER: _ClassVar[int]
-    transports: _containers.RepeatedScalarFieldContainer[DecoderTransport]
+    combine: DecoderMatchMode
     host: _containers.RepeatedScalarFieldContainer[str]
     ip_prefix: _containers.RepeatedScalarFieldContainer[str]
     prefix: _containers.RepeatedCompositeFieldContainer[DecoderPrefix]
@@ -72,31 +87,33 @@ class DecoderMatchRules(_message.Message):
     port: _containers.RepeatedScalarFieldContainer[int]
     needs_rpc: bool
     peek_bytes: int
-    def __init__(self, transports: _Optional[_Iterable[_Union[DecoderTransport, str]]] = ..., host: _Optional[_Iterable[str]] = ..., ip_prefix: _Optional[_Iterable[str]] = ..., prefix: _Optional[_Iterable[_Union[DecoderPrefix, _Mapping]]] = ..., path_prefix: _Optional[_Iterable[str]] = ..., port: _Optional[_Iterable[int]] = ..., needs_rpc: bool = ..., peek_bytes: _Optional[int] = ...) -> None: ...
+    def __init__(self, combine: _Optional[_Union[DecoderMatchMode, str]] = ..., host: _Optional[_Iterable[str]] = ..., ip_prefix: _Optional[_Iterable[str]] = ..., prefix: _Optional[_Iterable[_Union[DecoderPrefix, _Mapping]]] = ..., path_prefix: _Optional[_Iterable[str]] = ..., port: _Optional[_Iterable[int]] = ..., needs_rpc: bool = ..., peek_bytes: _Optional[int] = ...) -> None: ...
 
 class DecoderDescriptor(_message.Message):
-    __slots__ = ("name", "transports", "match", "ws_frames", "source")
+    __slots__ = ("name", "transport", "match", "ws_frames", "source")
     NAME_FIELD_NUMBER: _ClassVar[int]
-    TRANSPORTS_FIELD_NUMBER: _ClassVar[int]
+    TRANSPORT_FIELD_NUMBER: _ClassVar[int]
     MATCH_FIELD_NUMBER: _ClassVar[int]
     WS_FRAMES_FIELD_NUMBER: _ClassVar[int]
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     name: str
-    transports: _containers.RepeatedScalarFieldContainer[DecoderTransport]
+    transport: DecoderTransport
     match: _containers.RepeatedCompositeFieldContainer[DecoderMatchRules]
     ws_frames: _containers.RepeatedScalarFieldContainer[str]
     source: str
-    def __init__(self, name: _Optional[str] = ..., transports: _Optional[_Iterable[_Union[DecoderTransport, str]]] = ..., match: _Optional[_Iterable[_Union[DecoderMatchRules, _Mapping]]] = ..., ws_frames: _Optional[_Iterable[str]] = ..., source: _Optional[str] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., transport: _Optional[_Union[DecoderTransport, str]] = ..., match: _Optional[_Iterable[_Union[DecoderMatchRules, _Mapping]]] = ..., ws_frames: _Optional[_Iterable[str]] = ..., source: _Optional[str] = ...) -> None: ...
 
 class DecoderDiagnostic(_message.Message):
-    __slots__ = ("source", "name", "error")
+    __slots__ = ("source", "name", "error", "transport")
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     ERROR_FIELD_NUMBER: _ClassVar[int]
+    TRANSPORT_FIELD_NUMBER: _ClassVar[int]
     source: str
     name: str
     error: str
-    def __init__(self, source: _Optional[str] = ..., name: _Optional[str] = ..., error: _Optional[str] = ...) -> None: ...
+    transport: DecoderTransport
+    def __init__(self, source: _Optional[str] = ..., name: _Optional[str] = ..., error: _Optional[str] = ..., transport: _Optional[_Union[DecoderTransport, str]] = ...) -> None: ...
 
 class DecoderList(_message.Message):
     __slots__ = ("api_version", "decoders", "diagnostics", "runtime_id", "generation", "running", "status")
@@ -214,8 +231,8 @@ class DecoderReloadResponse(_message.Message):
     LIST_FIELD_NUMBER: _ClassVar[int]
     STALE_FIELD_NUMBER: _ClassVar[int]
     list: DecoderList
-    stale: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, list: _Optional[_Union[DecoderList, _Mapping]] = ..., stale: _Optional[_Iterable[str]] = ...) -> None: ...
+    stale: _containers.RepeatedCompositeFieldContainer[DecoderRegistration]
+    def __init__(self, list: _Optional[_Union[DecoderList, _Mapping]] = ..., stale: _Optional[_Iterable[_Union[DecoderRegistration, _Mapping]]] = ...) -> None: ...
 
 class ReloadDecodersRequest(_message.Message):
     __slots__ = ("restart", "runtime_id", "activate")

@@ -20,12 +20,16 @@ def conn_from_proto(conn: pb.DecoderConnMeta) -> ConnMeta:
                     conn.server_ip, conn.server_port, conn.client_addr, conn.path, conn.first_client_bytes)
 
 
+def _ws_frames(decoder) -> tuple[str, ...]:
+    return tuple(decoder.ws_frames or ("binary",)) if decoder.transport == Transport.WS else ()
+
+
 def descriptor_to_proto(loaded) -> pb.DecoderDescriptor:
     decoder = loaded.decoder
     return pb.DecoderDescriptor(
-        name=decoder.name, transports=decoder.transports, ws_frames=decoder.ws_frames, source=loaded.source,
+        name=decoder.name, transport=decoder.transport, ws_frames=_ws_frames(decoder), source=loaded.source,
         match=[pb.DecoderMatchRules(
-            transports=rule.transports, host=rule.host, ip_prefix=rule.ip_prefix,
+            combine=rule.combine, host=rule.host, ip_prefix=rule.ip_prefix,
             prefix=[pb.DecoderPrefix(offset=p.offset, magic=p.magic, mask=p.mask) for p in rule.prefix],
             path_prefix=rule.path_prefix, port=rule.port, needs_rpc=rule.needs_rpc, peek_bytes=rule.peek_bytes,
         ) for rule in decoder.match_rules],
@@ -56,7 +60,8 @@ class DecoderService(rpc.DecoderServiceServicer):
             return pb.DecoderList(
                 api_version=API_VERSION,
                 decoders=[descriptor_to_proto(d) for d in self.registry.decoders.values()],
-                diagnostics=[pb.DecoderDiagnostic(source=d.source, name=d.name, error=d.error)
+                diagnostics=[pb.DecoderDiagnostic(source=d.source, name=d.name, error=d.error,
+                                                  transport=d.transport)
                              for d in self.registry.diagnostics],
                 runtime_id=self.runtime_id, generation=self.generation, running=True,
                 status="degraded" if self.registry.diagnostics else "running",
@@ -65,12 +70,12 @@ class DecoderService(rpc.DecoderServiceServicer):
     def Match(self, request, context):
         try:
             with self._execution, self.registry.lock:
-                loaded = self.registry.decoders.get(request.decoder)
-                if loaded is None:
-                    raise ValueError("unknown decoder")
+                if not request.HasField("conn"):
+                    raise ValueError("request requires conn metadata")
                 conn = conn_from_proto(request.conn)
-                if conn.transport not in loaded.decoder.transports:
-                    return pb.DecoderMatchResponse(matches=False)
+                loaded = self.registry.decoders.get((request.decoder, conn.transport))
+                if loaded is None:
+                    raise ValueError("unknown decoder for transport")
                 matcher = getattr(loaded.decoder, "match", None)
                 if not callable(matcher):
                     raise ValueError("decoder has no RPC match method")
@@ -84,7 +89,10 @@ class DecoderService(rpc.DecoderServiceServicer):
     def Reload(self, request, context):
         with self._execution:
             stale = self.registry.reload()
-            return pb.DecoderReloadResponse(list=self.ListDecoders(request, context), stale=stale)
+            return pb.DecoderReloadResponse(
+                list=self.ListDecoders(request, context),
+                stale=[pb.DecoderRegistration(name=name, transport=transport) for name, transport in stale],
+            )
 
     def Decode(self, request_iterator, context):
         sessions: dict[str, _Connection] = {}
@@ -117,16 +125,16 @@ class DecoderService(rpc.DecoderServiceServicer):
                             if self._active_sessions >= self.max_sessions:
                                 raise ValueError("host session limit reached")
                             with self.registry.lock:
-                                loaded = self.registry.decoders.get(data.decoder)
-                                if loaded is None:
-                                    raise ValueError("unknown decoder")
+                                if not data.HasField("conn"):
+                                    raise ValueError("request requires conn metadata")
                                 conn = conn_from_proto(data.conn)
-                                if conn.transport not in loaded.decoder.transports:
-                                    raise ValueError("decoder does not support this transport")
+                                loaded = self.registry.decoders.get((data.decoder, conn.transport))
+                                if loaded is None:
+                                    raise ValueError("unknown decoder for transport")
                                 session = loaded.decoder.new_session(conn)
                                 if not callable(getattr(session, "feed", None)):
                                     raise ValueError("new_session must return a session with feed(chunk)")
-                                sessions[conn_id] = _Connection(session, conn, tuple(loaded.decoder.ws_frames))
+                                sessions[conn_id] = _Connection(session, conn, _ws_frames(loaded.decoder))
                                 self._active_sessions += 1
                         elif op in ("chunk", "close"):
                             state = sessions.get(conn_id)

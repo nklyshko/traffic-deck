@@ -6,9 +6,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
@@ -176,6 +176,18 @@ func testDecoders(args []string) {
 	}
 }
 
+func writeDecoderMessages(w io.Writer, messages []*decode.Message, name string) error {
+	enc := json.NewEncoder(w)
+	for _, message := range messages {
+		if name == "" || message.DecoderName == name {
+			if err := enc.Encode(message); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func testDecoderCapture(ctx context.Context, pcap, keylog, name string) error {
 	host := startDecoderHost(ctx)
 	defer host.Close()
@@ -200,17 +212,8 @@ func testDecoderCapture(ctx context.Context, pcap, keylog, name string) error {
 	if err != nil {
 		return err
 	}
-	enc := json.NewEncoder(os.Stdout)
-	protocols := map[string]string{}
-	for _, f := range ds.Flows {
-		protocols[f.ID] = strings.ToLower(f.Protocol)
-	}
-	for _, m := range ds.Messages {
-		if name == "" || strings.EqualFold(m.Opcode, name) || protocols[m.FlowID] == strings.ToLower(name) {
-			if err := enc.Encode(m); err != nil {
-				return err
-			}
-		}
+	if err := writeDecoderMessages(os.Stdout, ds.Messages, name); err != nil {
+		return err
 	}
 	failed := false
 	for _, u := range ds.Undecoded {

@@ -40,13 +40,18 @@ class ExampleSession(Session):
         return messages
 
 
-class ExampleDecoder(Decoder):
+class _ExampleDecoder(Decoder):
     name = "{{.Name}}"
-    transports = ({{.PythonTransports}})
     match_rules = (MatchRules(prefix=(Prefix(magic=MAGIC),)),)
-    ws_frames = ("binary",)
 
     def new_session(self, conn: ConnMeta) -> Session:
-        if conn.transport not in self.transports:
+        if conn.transport != self.transport:
             raise ValueError("unsupported transport")
         return ExampleSession()
+{{range .Registrations}}
+
+class {{.Class}}(_ExampleDecoder):
+    transport = Transport.{{.Transport}}
+{{if eq .Transport "TCP"}}    ws_frames = ()
+{{else}}    ws_frames = ("binary",)
+{{end}}{{end}}

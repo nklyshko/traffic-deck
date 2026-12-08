@@ -32,7 +32,10 @@ type fakeHost struct {
 }
 
 func newHost() *fakeHost {
-	return &fakeHost{list: &trafficv1.DecoderList{ApiVersion: 1, Running: true, RuntimeId: "runtime", Generation: "one", Decoders: []*trafficv1.DecoderDescriptor{{Name: "remote-test", Transports: []trafficv1.DecoderTransport{0, 1}, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}}}, WsFrames: []string{"text"}}}}, requests: make(chan *trafficv1.DecodeRequest, 1024)}
+	return &fakeHost{list: &trafficv1.DecoderList{ApiVersion: 1, Running: true, RuntimeId: "runtime", Generation: "one", Decoders: []*trafficv1.DecoderDescriptor{
+		{Name: "remote-test", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}}}},
+		{Name: "remote-test", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}}}, WsFrames: []string{"text"}},
+	}}, requests: make(chan *trafficv1.DecodeRequest, 1024)}
 }
 func (h *fakeHost) ListDecoders(context.Context, *trafficv1.DecoderEmpty) (*trafficv1.DecoderList, error) {
 	return h.list, nil
@@ -160,6 +163,78 @@ func TestPublicAdapterMetadataAndClose(t *testing.T) {
 		t.Fatal("closed session retained")
 	}
 }
+func TestRegistrationTransportScopedMatchAndOpen(t *testing.T) {
+	h := newHost()
+	for _, d := range h.list.Decoders {
+		d.Match[0].NeedsRpc = true
+	}
+	matches := make(chan *trafficv1.DecoderMatchRequest, 4)
+	h.match = func(r *trafficv1.DecoderMatchRequest) (*trafficv1.DecoderMatchResponse, error) {
+		matches <- r
+		return &trafficv1.DecoderMatchResponse{Matches: true}, nil
+	}
+	c := clientFor(t, h, time.Second)
+	if err := c.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	restore := decoders.OnlyDecoder("remote-test")
+	defer restore()
+	if all := decoders.All(); len(all) != 2 || all[0].Transport() != decoders.TCP || all[1].Transport() != decoders.WS {
+		t.Fatalf("cross-carrier registrations not independently sorted: %v", all)
+	}
+	for _, transport := range []decoders.Transport{decoders.TCP, decoders.WS} {
+		meta := decoders.ConnMeta{Transport: transport, Names: []decoders.Name{{Name: "example.test"}}}
+		selected := decoders.Match(meta)
+		if len(selected) != 1 || selected[0].Transport() != transport {
+			t.Fatalf("selected=%v", selected)
+		}
+		select {
+		case r := <-matches:
+			if r.Decoder != "remote-test" || r.Conn == nil || r.Conn.Transport != trafficv1.DecoderTransport(transport) {
+				t.Fatalf("match request=%v", r)
+			}
+		default:
+			t.Fatal("matching registration did not invoke RPC")
+		}
+		select {
+		case r := <-matches:
+			t.Fatalf("other carrier invoked RPC: %v", r)
+		default:
+		}
+		wrong := meta
+		wrong.Transport = decoders.WS
+		if transport == decoders.WS {
+			wrong.Transport = decoders.TCP
+		}
+		rejected := selected[0].NewSession(wrong)
+		if _, err := rejected.Feed(decoders.Turn{}, ""); err == nil || !strings.Contains(err.Error(), "transport") {
+			t.Fatalf("registration/meta mismatch accepted: %v", err)
+		}
+		if err := rejected.Close(); err == nil {
+			t.Fatal("mismatch lost on close")
+		}
+		select {
+		case r := <-h.requests:
+			t.Fatalf("mismatch reached host: %v", r)
+		default:
+		}
+		session := selected[0].NewSession(meta)
+		open := nextRequest(t, h).GetOpen()
+		if open == nil || open.Decoder != "remote-test" || open.Conn == nil || open.Conn.Transport != trafficv1.DecoderTransport(transport) {
+			t.Fatalf("open=%v", open)
+		}
+		if _, err := session.Feed(decoders.Turn{Data: []byte("carrier")}, ""); err != nil {
+			t.Fatal(err)
+		}
+		nextRequest(t, h)
+		if err := session.Close(); err != nil {
+			t.Fatal(err)
+		}
+		nextRequest(t, h)
+	}
+}
+
 func TestFeedUsesCompletingChunkTimestampWhenHostOmitsIt(t *testing.T) {
 	h := newHost()
 	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
@@ -403,7 +478,7 @@ func TestTimeoutFailsAllSessionsAndNotifiesOnce(t *testing.T) {
 }
 func TestStreamLossFailsSessionsAndOfflineMatching(t *testing.T) {
 	h := newHost()
-	h.list.Decoders = append(h.list.Decoders, &trafficv1.DecoderDescriptor{Name: "rpc-test", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{NeedsRpc: true}}})
+	h.list.Decoders = append(h.list.Decoders, &trafficv1.DecoderDescriptor{Name: "rpc-test", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{NeedsRpc: true}}})
 	h.decode = func(stream trafficv1.DecoderService_DecodeServer) error {
 		for {
 			r, err := stream.Recv()
@@ -442,7 +517,7 @@ func TestStreamLossFailsSessionsAndOfflineMatching(t *testing.T) {
 }
 func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
 	h := newHost()
-	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Generation: "two", Decoders: []*trafficv1.DecoderDescriptor{{Name: "new", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{}}}}}, Stale: []string{"old"}}
+	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Generation: "two", Decoders: []*trafficv1.DecoderDescriptor{{Name: "new", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{}}}}}, Stale: []*trafficv1.DecoderRegistration{{Name: "old", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS}}}
 	c := clientFor(t, h, time.Second)
 	if err := c.Register(); err != nil {
 		t.Fatal(err)
@@ -454,7 +529,7 @@ func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
 		t.Fatal("snapshot not cloned")
 	}
 	reply, err := c.Reload(context.Background())
-	if err != nil || len(reply.Stale) != 1 {
+	if err != nil || len(reply.Stale) != 1 || reply.Stale[0].Name != "old" || reply.Stale[0].Transport != trafficv1.DecoderTransport_DECODER_TRANSPORT_WS {
 		t.Fatal(reply, err)
 	}
 	if len(decoders.Match(decoders.ConnMeta{Names: []decoders.Name{{Name: "example.test", Source: "sni"}}})) != 1 {
@@ -472,7 +547,7 @@ func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
 }
 func TestInvalidReloadKeepsPreviousSnapshot(t *testing.T) {
 	h := newHost()
-	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Decoders: []*trafficv1.DecoderDescriptor{{Name: "bad", Transports: []trafficv1.DecoderTransport{0}, Match: []*trafficv1.DecoderMatchRules{{PeekBytes: decoders.MaxPeek + 1}}}}}}
+	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Decoders: []*trafficv1.DecoderDescriptor{{Name: "bad", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{PeekBytes: decoders.MaxPeek + 1}}}}}}
 	c := clientFor(t, h, time.Second)
 	if _, err := c.Reload(context.Background()); err == nil {
 		t.Fatal("invalid reload accepted")
@@ -513,6 +588,34 @@ func TestStartupValidationAndDetachedLifetime(t *testing.T) {
 		t.Fatal("invalid descriptor accepted")
 	}
 }
+func TestRemoteSnapshotValidatesRegistrationPairs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		change    func(*trafficv1.DecoderList)
+		wantError bool
+	}{
+		{"same name different carriers", func(*trafficv1.DecoderList) {}, false},
+		{"duplicate TCP", func(list *trafficv1.DecoderList) { list.Decoders = append(list.Decoders, list.Decoders[0]) }, true},
+		{"duplicate WS", func(list *trafficv1.DecoderList) { list.Decoders = append(list.Decoders, list.Decoders[1]) }, true},
+		{"unknown transport", func(list *trafficv1.DecoderList) { list.Decoders[0].Transport = 99 }, true},
+		{"TCP path", func(list *trafficv1.DecoderList) { list.Decoders[0].Match[0].PathPrefix = []string{"/socket"} }, true},
+		{"TCP frames", func(list *trafficv1.DecoderList) { list.Decoders[0].WsFrames = []string{"binary"} }, true},
+		{"invalid mode", func(list *trafficv1.DecoderList) { list.Decoders[0].Match[0].Combine = 99 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost()
+			tc.change(h.list)
+			c, err := New(context.Background(), serve(t, h), time.Second)
+			if c != nil {
+				defer c.Close()
+			}
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error=%v, want error=%v", err, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestChunkAndSessionLimits(t *testing.T) {
 	h := newHost()
 	c := clientFor(t, h, time.Second)
@@ -535,7 +638,7 @@ func TestChunkAndSessionLimits(t *testing.T) {
 }
 func TestRPCMatchUsesFullMetadataAndUnavailableFailsClosed(t *testing.T) {
 	h := newHost()
-	h.list.Decoders[0].Match = []*trafficv1.DecoderMatchRules{{NeedsRpc: true}}
+	h.list.Decoders[1].Match = []*trafficv1.DecoderMatchRules{{NeedsRpc: true}}
 	h.match = func(r *trafficv1.DecoderMatchRequest) (*trafficv1.DecoderMatchResponse, error) {
 		return &trafficv1.DecoderMatchResponse{Matches: r.Conn.ClientAddr == "yes" && r.Conn.Path == "/right" && string(r.Conn.FirstClientBytes) == "peek"}, nil
 	}

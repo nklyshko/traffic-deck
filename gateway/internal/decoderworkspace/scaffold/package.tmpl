@@ -1,3 +1,5 @@
-from .decoder import ExampleDecoder
+from .decoder import (
+{{range .Registrations}}    {{.Class}},
+{{end}})
 
-__all__ = ["ExampleDecoder"]
+__all__ = [{{range .Registrations}}"{{.Class}}", {{end}}]

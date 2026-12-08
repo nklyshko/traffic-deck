@@ -88,6 +88,14 @@ _Avoid_: Decoder, dissector
 A protocol-specific framer (such as MAX) that turns a non-HTTP **Connection**'s decrypted byte stream into **Messages**.
 _Avoid_: Custom decoder, decoder module, plugin
 
+**Decoder Registration**:
+A named **Protocol Decoder** for one carrier, identified by its name and transport together. Registrations with the same name on TCP and WebSocket are distinct even when they share an implementation.
+_Avoid_: Entry-point name as registration identity
+
+**Decoder Session**:
+The framing state for one **Connection** claimed by a **Decoder Registration**, separate from the capture **Session** that groups recorded traffic.
+_Avoid_: Capture session when referring to connection-local decoder state
+
 ### Annotations
 
 **Tag**:

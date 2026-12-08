@@ -25,8 +25,8 @@ import (
 func installEchoDecoder(t *testing.T) {
 	t.Helper()
 	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "echotest",
-		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
-		Match:      []*trafficv1.DecoderMatchRules{{Host: []string{"svc.echo.test", "svc.echo.nflog", "fixture.echo.test", "svc.echo.pktap", "svc.echo.pktapng"}}}},
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"svc.echo.test", "svc.echo.nflog", "fixture.echo.test", "svc.echo.pktap", "svc.echo.pktapng"}}}},
 		func(decoders.ConnMeta) decoders.Session { return &echoSession{bufs: map[bool][]byte{}} })
 }
 
@@ -376,8 +376,8 @@ func TestLiveDecodePlaintextHTTPReset(t *testing.T) {
 // the custom decoder — which would frame none of their bytes and drop the flow.
 func TestClassifyPrefersHTTPOverHostCustomDecoder(t *testing.T) {
 	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "hostecho",
-		Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP},
-		Match:      []*trafficv1.DecoderMatchRules{{IpPrefix: []string{"203.0.113.9"}}}},
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match:     []*trafficv1.DecoderMatchRules{{IpPrefix: []string{"203.0.113.9"}}}},
 		func(decoders.ConnMeta) decoders.Session { return &echoSession{bufs: map[bool][]byte{}} })
 	newStream := func() *tcpStream {
 		return &tcpStream{

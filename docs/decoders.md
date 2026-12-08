@@ -88,7 +88,8 @@ requires-python = ">=3.12"
 dependencies = ["trafficdeck-decoder-sdk>=1.0,<2"]
 
 [project.entry-points."trafficdeck.decoders"]
-example = "example_decoder:ExampleDecoder"
+example-tcp = "example_decoder:ExampleTCPDecoder"
+example-ws = "example_decoder:ExampleWebSocketDecoder"
 
 [[tool.uv.index]]
 name = "trafficdeck-sdk"
@@ -131,20 +132,43 @@ packages within one host share dependencies; incompatible dependency sets cannot
 run together. One package may export several entry points, and several repositories can be
 configured simultaneously.
 
-A standalone file instead exports `DECODERS = [ExampleDecoder]`; it uses the same SDK.
-Discovery loads built-ins, sorted package entry points, then sorted local files. Later
-names override earlier names with provenance logged. A bad import is reported separately
-from active decoders. Python SDK contract version 1 and host RPC contract version 1 are
-independent compatibility boundaries.
+Each decoder declares one `transport = Transport.TCP` or `transport = Transport.WS`.
+To support both, export independent classes such as `ExampleTCPDecoder` and
+`ExampleWebSocketDecoder`, each with `name = "example"`, and share their parser/session
+implementation. The registry key is `(name, transport)`, so these registrations coexist.
+`--transport both` on `decoders init` is authoring convenience: it generates those two
+classes and entry points, not an API transport list. TCP descriptors have empty `ws_frames`;
+WS registrations default to `("binary",)` and must opt into text explicitly.
+
+A standalone file instead exports `DECODERS = [ExampleTCPDecoder, ExampleWebSocketDecoder]`;
+it uses the same SDK. Discovery loads built-ins, sorted package entry points, then sorted
+local files. Later registrations override earlier registrations only for the same
+`(name, transport)` key, with provenance logged. A bad import is reported separately from
+active decoders. CLI, web, TUI, and MCP listings show independent TCP and WS rows even when
+the runtime name is shared. Python SDK contract version 1 and host RPC contract version 1
+are independent compatibility boundaries; the SDK package version remains 1.0.0.
 
 ## Matching and testing
 
-A decoder declares TCP/WS transports and `match_rules`. Host suffixes match at DNS label
-boundaries across SNI, authority, and inferred names. Prefix rules support offsets and masks;
-port and transport restrict the OR of identity rules. Code matching is opt-in with
-`needs_rpc`; it sees only connection metadata and bounded initial client bytes, not a
-provisional claim over an arbitrary stream. WebSocket data messages default to binary;
-a decoder must opt into text. TCP recognition retains any valid incomplete HTTP method
+A decoder declares one transport and `match_rules`; `MatchRules` has no transport field.
+Declarative matching remains in Go. Within each rule:
+
+- The identity groups are `host`, `ip_prefix`, `prefix`, and `path_prefix`.
+- `combine=MatchMode.ANY` (0, default) accepts any populated identity group.
+  `combine=MatchMode.ALL` (1) requires all populated identity groups.
+- Values inside each group are always ORed, including under ALL. With no populated
+  identity groups, identity is unconstrained under either mode.
+- `port` (OR within its values) and the optional `needs_rpc` code predicate are always
+  AND constraints on that identity result; ALL/ANY never makes them alternatives.
+- Separate `match_rules` are ORed.
+
+For example, `MatchRules(host=("example.test",), path_prefix=("/chat",),
+combine=MatchMode.ALL)` requires both that host suffix and that path prefix. Import
+`MatchMode` from `trafficdeck_decoder_sdk`; it is an enum, not a string or boolean.
+Host suffixes match at DNS label boundaries across SNI, authority, and inferred names.
+Prefix rules support offsets and masks. Code matching is opt-in with `needs_rpc`; it
+sees only connection metadata and bounded initial client bytes, not a provisional claim
+over an arbitrary stream. TCP recognition retains any valid incomplete HTTP method
 token, including extension methods, until more bytes distinguish it from HTTP. If it
 remains ambiguous at EOF or the 64 KiB peek limit, it stays undecoded rather than being
 claimed by a custom prefix or hostname rule. Prefix ends and requested peek lengths must
@@ -155,7 +179,8 @@ trafficdeck decoders test --pcap capture.pcap --keylog key.log --decoder max
 ```
 
 The test command runs the native pipeline and prints messages without creating a stored
-session. `--decoder` restricts selection to that decoder. TLS must already be decryptable;
+session. `--decoder` selects the runtime name across both transports, not a class or entry
+point; same-name TCP and WS registrations are both eligible. TLS must already be decryptable;
 application-level encryption keys are not supplied by the decoder SDK.
 
 ## Failures and diagnostics

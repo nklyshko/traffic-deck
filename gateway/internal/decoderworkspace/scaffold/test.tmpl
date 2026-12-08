@@ -1,9 +1,15 @@
 import unittest
 
-from {{.Module}} import ExampleDecoder
+from {{.Module}} import (
+{{range .Registrations}}    {{.Class}},
+{{end}})
 from {{.Module}}.decoder import HEADER_SIZE, MAGIC, MAX_PAYLOAD
 from trafficdeck_decoder_sdk import Chunk, ConnMeta, Transport, validate_decoder
 from trafficdeck_decoder_sdk.testing import decode_chunks, split_chunk
+
+REGISTRATIONS = (
+{{range .Registrations}}    ({{.Class}}, Transport.{{.Transport}}),
+{{end}})
 
 
 def frame(payload: bytes) -> bytes:
@@ -15,43 +21,56 @@ def chunk(transport: Transport, data: bytes, from_client: bool = True, ts: int =
 
 
 class DecoderTests(unittest.TestCase):
-    def test_descriptor(self):
-        decoder = ExampleDecoder()
-        validate_decoder(decoder)
-        self.assertEqual(decoder.name, "{{.Name}}")
-        self.assertEqual(decoder.match_rules[0].prefix[0].magic, MAGIC)
-        self.assertEqual(decoder.ws_frames, ("binary",))
+    def test_descriptors(self):
+        self.assertEqual(len({cls for cls, _ in REGISTRATIONS}), len(REGISTRATIONS))
+        self.assertEqual(len({(cls.name, cls.transport) for cls, _ in REGISTRATIONS}), len(REGISTRATIONS))
+        for cls, transport in REGISTRATIONS:
+            with self.subTest(transport=transport):
+                decoder = cls()
+                validate_decoder(decoder)
+                self.assertEqual(decoder.name, "{{.Name}}")
+                self.assertEqual(decoder.transport, transport)
+                self.assertEqual(decoder.match_rules[0].prefix[0].magic, MAGIC)
+                self.assertEqual(decoder.ws_frames, ("binary",) if transport == Transport.WS else ())
 
     def test_complete_and_coalesced_frames(self):
-        for transport in ExampleDecoder.transports:
+        for cls, transport in REGISTRATIONS:
             with self.subTest(transport=transport):
-                messages = decode_chunks(ExampleDecoder(), [chunk(transport, frame(b"hello") + frame(b"") + frame(b"world"))], ConnMeta(transport=transport))
+                messages = decode_chunks(cls(), [chunk(transport, frame(b"hello") + frame(b"") + frame(b"world"))], ConnMeta(transport=transport))
                 self.assertEqual([m.payload for m in messages], [b"hello", b"", b"world"])
                 self.assertEqual(messages[0].fields, {"example.length": "5"})
                 self.assertTrue(all(m.from_client for m in messages))
 
     def test_every_fragmentation_boundary(self):
         wire = frame(b"hello")
-        for transport in ExampleDecoder.transports:
+        for cls, transport in REGISTRATIONS:
             for boundary in range(1, len(wire)):
                 with self.subTest(transport=transport, boundary=boundary):
-                    session = ExampleDecoder().new_session(ConnMeta(transport=transport))
-                    self.assertEqual(session.feed(chunk(transport, wire[:boundary], ts=100)), [])
-                    messages = session.feed(chunk(transport, wire[boundary:], ts=200))
+                    messages = decode_chunks(cls(), [
+                        chunk(transport, wire[:boundary], ts=100),
+                        chunk(transport, wire[boundary:], ts=200),
+                    ], ConnMeta(transport=transport))
                     self.assertEqual([m.payload for m in messages], [b"hello"])
                     self.assertEqual(messages[0].ts_unix_micros, 200)
 
     def test_tcp_bytewise_with_sdk_helper(self):
-        if Transport.TCP not in ExampleDecoder.transports:
-            self.skipTest("TCP was not selected for this project")
-        messages = decode_chunks(ExampleDecoder(), split_chunk(Chunk(True, frame(b"hello"), 123), 1), ConnMeta(transport=Transport.TCP))
-        self.assertEqual([m.payload for m in messages], [b"hello"])
-        self.assertEqual(messages[0].ts_unix_micros, 123)
+        for cls, transport in REGISTRATIONS:
+            if transport != Transport.TCP:
+                continue
+            messages = decode_chunks(cls(), split_chunk(Chunk(True, frame(b"hello"), 123), 1), ConnMeta(transport=transport))
+            self.assertEqual([m.payload for m in messages], [b"hello"])
+            self.assertEqual(messages[0].ts_unix_micros, 123)
+
+    def test_rejects_wrong_transport(self):
+        for cls, transport in REGISTRATIONS:
+            other = Transport.WS if transport == Transport.TCP else Transport.TCP
+            with self.subTest(transport=transport), self.assertRaisesRegex(ValueError, "transport"):
+                decode_chunks(cls(), [], ConnMeta(transport=other))
 
     def test_directions_do_not_share_buffers(self):
-        for transport in ExampleDecoder.transports:
+        for cls, transport in REGISTRATIONS:
             with self.subTest(transport=transport):
-                session = ExampleDecoder().new_session(ConnMeta(transport=transport))
+                session = cls().new_session(ConnMeta(transport=transport))
                 client, server = frame(b"request"), frame(b"response")
                 self.assertEqual(session.feed(chunk(transport, client[:HEADER_SIZE])), [])
                 messages = session.feed(chunk(transport, server, from_client=False))
@@ -62,24 +81,24 @@ class DecoderTests(unittest.TestCase):
                 self.assertTrue(messages[0].from_client)
 
     def test_sessions_do_not_share_buffers(self):
-        for transport in ExampleDecoder.transports:
+        for cls, transport in REGISTRATIONS:
             with self.subTest(transport=transport):
-                decoder, conn = ExampleDecoder(), ConnMeta(transport=transport)
+                decoder, conn = cls(), ConnMeta(transport=transport)
                 a, b = decoder.new_session(conn), decoder.new_session(conn)
                 self.assertEqual(a.feed(chunk(transport, frame(b"partial")[:HEADER_SIZE])), [])
                 self.assertEqual([m.payload for m in b.feed(chunk(transport, frame(b"independent")))], [b"independent"])
 
     def test_rejects_invalid_magic(self):
-        for transport in ExampleDecoder.transports:
+        for cls, transport in REGISTRATIONS:
             with self.subTest(transport=transport):
                 with self.assertRaisesRegex(ValueError, "magic"):
-                    decode_chunks(ExampleDecoder(), [chunk(transport, b"X" + frame(b"hello")[1:])], ConnMeta(transport=transport))
+                    decode_chunks(cls(), [chunk(transport, b"X" + frame(b"hello")[1:])], ConnMeta(transport=transport))
 
     def test_rejects_oversized_length_without_waiting_for_payload(self):
-        for transport in ExampleDecoder.transports:
+        for cls, transport in REGISTRATIONS:
             with self.subTest(transport=transport):
                 with self.assertRaisesRegex(ValueError, "limit"):
-                    decode_chunks(ExampleDecoder(), [chunk(transport, MAGIC + (MAX_PAYLOAD + 1).to_bytes(4, "big"))], ConnMeta(transport=transport))
+                    decode_chunks(cls(), [chunk(transport, MAGIC + (MAX_PAYLOAD + 1).to_bytes(4, "big"))], ConnMeta(transport=transport))
 
 
 if __name__ == "__main__":

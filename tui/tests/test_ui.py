@@ -443,7 +443,9 @@ async def test_services_decoder_status_reload_restart_and_errors():
     requests = []
     state = dp.DecoderList(running=True, runtime_id="runtime-a", generation="gen-1",
         status="configuration changed; sync required",
-        decoders=[dp.DecoderDescriptor(name="xmpp", source="[local]/xmpp.py", transports=[0, 1])],
+        decoders=[dp.DecoderDescriptor(name="xmpp", source="[local]/xmpp.py"),
+                  dp.DecoderDescriptor(name="xmpp", source="[local]/xmpp.py", transport=1,
+                                       ws_frames=["binary"])],
         diagnostics=[dp.DecoderDiagnostic(source="[local]/bad.py", error="import failed")])
 
     async def list_decoders():
@@ -466,7 +468,12 @@ async def test_services_decoder_status_reload_restart_and_errors():
         status = str(screen.query_one("#decoder-status", Static).content)
         assert "runtime-a" in status and "gen-1" in status and "sync required" in status
         table = screen.query_one("#decoders", DataTable)
-        assert table.row_count == 1
+        assert table.row_count == 2
+        assert str(table.get_row("xmpp:0")[0]) == "xmpp"
+        assert table.get_row("xmpp:0")[1] == "TCP"
+        assert str(table.get_row("xmpp:1")[0]) == "xmpp"
+        assert table.get_row("xmpp:1")[1] == "WS"
+        assert table.get_row("xmpp:1")[3] == "binary"
         assert str(table.get_row_at(0)[2]) == "[local]/xmpp.py"
         assert "[local]/bad.py" in str(screen.query_one("#decoder-diagnostics", Static).content)
         await pilot.click("#decoder-reload")
@@ -487,7 +494,7 @@ async def test_services_decoder_status_reload_restart_and_errors():
         await settle(pilot)
         assert "host unavailable" in str(screen.query_one("#decoder-error", Static).content)
         assert "Last loaded state" in str(screen.query_one("#decoder-error", Static).content)
-        assert table.row_count == 1
+        assert table.row_count == 2
         await pilot.click("#decoder-refresh")
         await settle(pilot)
         assert not str(screen.query_one("#decoder-error", Static).content)

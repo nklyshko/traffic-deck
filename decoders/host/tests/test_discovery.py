@@ -12,7 +12,7 @@ from trafficdeck_decoders.discovery import Registry, fingerprint, safe_error
 
 class Builtin(Decoder):
     name = "sample"
-    transports = [Transport.TCP]
+    transport = Transport.TCP
     match_rules = [MatchRules(host=["example.com"])]
 
     def new_session(self, conn):
@@ -22,7 +22,7 @@ class Builtin(Decoder):
 LOCAL = '''from trafficdeck_decoder_sdk import Decoder, Transport, MatchRules
 class Local(Decoder):
     name = {name!r}
-    transports = [Transport.TCP]
+    transport = Transport.TCP
     match_rules = [MatchRules(host=["example.com"])]
     marker = {marker!r}
     def new_session(self, conn): return None
@@ -43,13 +43,90 @@ def ep(dist, name, value, cls):
                            name=name, value=value, load=lambda: cls)
 
 
+class BuiltinWS(Builtin):
+    transport = Transport.WS
+
+
+@pytest.mark.parametrize("local_transport", list(Transport))
+def test_discovery_shadows_only_exact_registration_across_all_scopes(tmp_path, caplog, local_transport):
+    path = write_local(tmp_path)
+    path.write_text(path.read_text().replace("transport = Transport.TCP", f"transport = Transport.{local_transport.name}"))
+    eps = [ep("z-dist", "ws", __name__ + ":BuiltinWS", BuiltinWS),
+           ep("a-dist", "tcp", __name__ + ":Builtin", Builtin)]
+    with caplog.at_level("INFO"):
+        registry = Registry(tmp_path, builtins=[BuiltinWS, Builtin], entry_points=lambda: eps)
+    assert list(registry.decoders) == [("sample", Transport.TCP), ("sample", Transport.WS)]
+    assert registry.decoders[("sample", local_transport)].source == f"local:{path}"
+    other = Transport.WS if local_transport == Transport.TCP else Transport.TCP
+    assert registry.decoders[("sample", other)].source.startswith("package:")
+    assert "sample/TCP shadows" in caplog.text
+    assert "sample/WS shadows" in caplog.text
+    assert not registry.diagnostics
+
+
+def test_reload_new_transport_adds_without_staling_existing_registration(tmp_path):
+    registry = Registry(tmp_path, builtins=[Builtin], entry_points=lambda: [])
+    old = registry.decoders[("sample", Transport.TCP)]
+    path = write_local(tmp_path)
+    path.write_text(path.read_text().replace("transport = Transport.TCP", "transport = Transport.WS"))
+    assert registry.reload() == []
+    ws = registry.decoders[("sample", Transport.WS)]
+    assert registry.decoders[("sample", Transport.TCP)] is old
+    path.unlink()
+    assert registry.reload() == [("sample", Transport.WS)]
+    assert registry.decoders[("sample", Transport.WS)] is ws
+    assert registry.decoders[("sample", Transport.TCP)] is old
+
+
+@pytest.mark.parametrize("transport", list(Transport))
+def test_reload_shadow_only_stales_exact_registration(tmp_path, transport):
+    registry = Registry(tmp_path, builtins=[BuiltinWS, Builtin], entry_points=lambda: [])
+    old = registry.decoders.copy()
+    path = write_local(tmp_path)
+    path.write_text(path.read_text().replace("transport = Transport.TCP", f"transport = Transport.{transport.name}"))
+    assert registry.reload() == [("sample", transport)]
+    assert all(registry.decoders[key] is value for key, value in old.items())
+
+
+def test_local_registration_override_leaves_other_transport_untouched(tmp_path):
+    path = write_local(tmp_path, "a.py", marker="first")
+    path.write_text(path.read_text().replace("DECODERS = [Local]", '''class WS(Local):
+    transport = Transport.WS
+DECODERS = [WS(), Local()]
+'''))
+    write_local(tmp_path, "z.py", marker="last")
+    registry = Registry(tmp_path, builtins=[], entry_points=lambda: [])
+    assert list(registry.decoders) == [("sample", Transport.TCP), ("sample", Transport.WS)]
+    assert registry.decoders[("sample", Transport.TCP)].decoder.marker == "last"
+    assert registry.decoders[("sample", Transport.WS)].decoder.marker == "first"
+    assert not registry.diagnostics
+
+
+def test_validation_diagnostics_identify_transport_when_known(tmp_path):
+    class BadTCP(Builtin):
+        ws_frames = ("binary",)
+
+    class BadWS(BuiltinWS):
+        ws_frames = ("invalid",)
+
+    class Legacy(Builtin):
+        transport = None
+        transports = (Transport.TCP, Transport.WS)
+
+    registry = Registry(tmp_path, builtins=[BadTCP, BadWS, Legacy], entry_points=lambda: [])
+    assert not registry.decoders
+    assert [(d.name, d.transport) for d in registry.diagnostics] == [
+        ("sample", Transport.TCP), ("sample", Transport.WS), ("sample", None)]
+    assert "transport must be a Transport" in registry.diagnostics[-1].error
+
+
 def test_discovery_order_shadow_and_bad_import(tmp_path, caplog):
     write_local(tmp_path)
     (tmp_path / "decoders" / "broken.py").write_text("raise ImportError('missing codec')")
     eps = [ep("z-dist", "z", __name__ + ":Builtin", Builtin), ep("a-dist", "a", __name__ + ":Builtin", Builtin)]
     with caplog.at_level("INFO"):
         registry = Registry(tmp_path, builtins=[Builtin], entry_points=lambda: eps)
-    assert registry.decoders["sample"].source.startswith("local:")
+    assert registry.decoders[("sample", Transport.TCP)].source.startswith("local:")
     assert "package:a-dist:a" in caplog.text
     assert "package:z-dist:z" in caplog.text
     assert "shadows" in caplog.text
@@ -66,7 +143,7 @@ def test_api_entrypoint_and_local_validation(tmp_path):
     write_local(tmp_path)
     (tmp_path / "decoders" / "invalid.py").write_text("DECODERS = 'not a list'")
     registry = Registry(tmp_path, builtins=[], entry_points=lambda: eps)
-    assert set(registry.decoders) == {"sample"}
+    assert set(registry.decoders) == {("sample", Transport.TCP)}
     assert len(registry.diagnostics) == 3
     assert any("api_version" in d.error for d in registry.diagnostics)
     assert any("class" in d.error for d in registry.diagnostics)
@@ -75,16 +152,16 @@ def test_api_entrypoint_and_local_validation(tmp_path):
 def test_reload_add_change_remove_and_helpers(tmp_path):
     path = write_local(tmp_path)
     registry = Registry(tmp_path, builtins=[], entry_points=lambda: [])
-    old = registry.decoders["sample"].decoder
+    old = registry.decoders[("sample", Transport.TCP)].decoder
     write_local(tmp_path, "new.py", "new")
     assert registry.reload() == []
-    assert set(registry.decoders) == {"sample", "new"}
+    assert set(registry.decoders) == {("sample", Transport.TCP), ("new", Transport.TCP)}
     path.write_text(LOCAL.format(name="sample", marker="changed"))
-    assert registry.reload() == ["new", "sample"]  # new imported after sample, so it depends on sample.py
-    assert registry.decoders["sample"].decoder is old
+    assert registry.reload() == [("new", Transport.TCP), ("sample", Transport.TCP)]  # new imported after sample, so it depends on sample.py
+    assert registry.decoders[("sample", Transport.TCP)].decoder is old
     path.unlink()
-    assert "sample" in registry.reload()
-    assert registry.decoders["sample"].decoder is old
+    assert ("sample", Transport.TCP) in registry.reload()
+    assert registry.decoders[("sample", Transport.TCP)].decoder is old
 
 
 def test_helper_tree_and_config_fingerprint(tmp_path):
@@ -97,10 +174,10 @@ def test_helper_tree_and_config_fingerprint(tmp_path):
     nested.write_text("VALUE = 1")
     registry = Registry(tmp_path, builtins=[], entry_points=lambda: [])
     nested.write_text("VALUE = 2")
-    assert registry.reload() == ["sample"]
+    assert registry.reload() == [("sample", Transport.TCP)]
     registry = Registry(tmp_path, builtins=[], entry_points=lambda: [])
     (tmp_path / "config.toml").write_text("[decoders]\ndependencies = ['new']")
-    assert registry.reload() == ["sample"]
+    assert registry.reload() == [("sample", Transport.TCP)]
     before = fingerprint((package,))
     (package / "__pycache__").mkdir()
     (package / "__pycache__" / "nested.pyc").write_bytes(b"noise")
@@ -109,10 +186,10 @@ def test_helper_tree_and_config_fingerprint(tmp_path):
 
 def test_reload_new_shadow_requires_restart(tmp_path):
     registry = Registry(tmp_path, builtins=[Builtin], entry_points=lambda: [])
-    old = registry.decoders["sample"]
+    old = registry.decoders[("sample", Transport.TCP)]
     write_local(tmp_path)
-    assert registry.reload() == ["sample"]
-    assert registry.decoders["sample"] is old
+    assert registry.reload() == [("sample", Transport.TCP)]
+    assert registry.decoders[("sample", Transport.TCP)] is old
 
 
 def test_entrypoint_package_helper_change_and_removal(tmp_path, monkeypatch):
@@ -128,13 +205,13 @@ def test_entrypoint_package_helper_change_and_removal(tmp_path, monkeypatch):
     points = [point]
     try:
         registry = Registry(tmp_path, builtins=[], entry_points=lambda: points)
-        old = registry.decoders["sample"].decoder
+        old = registry.decoders[("sample", Transport.TCP)].decoder
         helper.write_text("VALUE = 2")
-        assert registry.reload() == ["sample"]
-        assert registry.decoders["sample"].decoder is old
+        assert registry.reload() == [("sample", Transport.TCP)]
+        assert registry.decoders[("sample", Transport.TCP)].decoder is old
         points.clear()
-        assert registry.reload() == ["sample"]
-        assert registry.decoders["sample"].decoder is old
+        assert registry.reload() == [("sample", Transport.TCP)]
+        assert registry.decoders[("sample", Transport.TCP)].decoder is old
     finally:
         sys.modules.pop("fixture_plugin", None)
 
@@ -152,7 +229,8 @@ def test_probe_json_and_import_failure_exit(tmp_path):
     assert result.returncode == 0, result.stderr
     document = json.loads(result.stdout)
     assert document["decoders"][0]["name"] == "sample"
-    assert document["decoders"][0]["transports"] == [0]
+    assert document["decoders"][0]["transport"] == 0
+    assert "transports" not in document["decoders"][0]
     path.write_text("print('plugin noise')\nraise ImportError('missing codec')")
     result = subprocess.run([sys.executable, "-m", "trafficdeck_decoders.host", "--probe"], env=env, text=True, capture_output=True)
     assert result.returncode == 1

@@ -69,7 +69,7 @@ type fakeControl struct {
 func (f *fakeControl) ListDecoders(context.Context, *trafficv1.Empty, ...grpc.CallOption) (*trafficv1.DecoderList, error) {
 	return &trafficv1.DecoderList{
 		RuntimeId: "runtime-a", Generation: "gen-1", Running: true, Status: "needs sync",
-		Decoders:    []*trafficv1.DecoderDescriptor{{Name: "xmpp", Source: "local:xmpp.py", Transports: []trafficv1.DecoderTransport{trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP}}},
+		Decoders:    []*trafficv1.DecoderDescriptor{{Name: "xmpp", Source: "local:xmpp.py", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP}},
 		Diagnostics: []*trafficv1.DecoderDiagnostic{{Source: "local:bad.py", Error: "import failed"}},
 	}, f.decoderError
 }

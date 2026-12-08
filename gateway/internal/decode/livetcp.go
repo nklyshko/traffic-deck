@@ -976,6 +976,7 @@ func (s *tcpStream) feedCustomTurn(turn decoders.Turn) {
 			TSUnixMicros: msg.TSUnixMicros,
 			FromClient:   msg.FromClient,
 			Opcode:       s.decName,
+			DecoderName:  s.decName,
 			Payload:      msg.Payload,
 			Metadata:     msg.Fields,
 		})

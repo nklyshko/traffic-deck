@@ -35,30 +35,44 @@ an old export. With uv 0.11.21, local wheel resolution fails in project paths co
 
 ## Example protocol
 
-`src/{{.Module}}/decoder.py` exports `ExampleDecoder`. Each frame is:
+`src/{{.Module}}/decoder.py` exports these independent registrations:
+{{range .Registrations}}
+- `{{.Class}}`: `transport = Transport.{{.Transport}}`, entry point `{{$.Name}}-{{.Suffix}}`.
+{{end}}
+Each has runtime name `{{.Name}}` and shares the parser/session implementation. A
+registration has one `transport`; the registry identity is `(name, transport)`. The
+`--transport both` scaffold option generates two registrations, not a transport list.
+Each frame is:
 
 ```text
 8-byte magic TDDEMO\x00\x01 | 4-byte unsigned big-endian payload length | payload
 ```
 
 Payloads are limited to 1 MiB. The client must begin with the magic for prefix matching.
-Supported transports: `ExampleDecoder.transports` in the generated implementation. For
-WebSocket, only binary data payloads are accepted. The sample allows multiple frames in a
+TCP descriptors have no WebSocket frame types. WebSocket registrations explicitly select
+binary-only frames (the runtime default); text requires explicit opt-in. The sample allows multiple frames in a
 chunk and frames split across chunks; it buffers client and server directions independently.
 Its narrow prefix rule deliberately does not claim unrelated traffic. Replace the protocol,
 matching rules, metadata and tests with your own before using real captures.
+
+`MatchRules` has no transport field. Its `combine` is `MatchMode.ANY` (0, default)
+or `MatchMode.ALL` (1): ANY accepts any populated identity group (`host`, `ip_prefix`,
+`prefix`, `path_prefix`); ALL requires every populated identity group. Values inside
+each group are ORed. With no identity groups, identity is unconstrained. Port and
+`needs_rpc` checks are always AND constraints; separate rules are ORed. Declarative
+matching runs in Go, not in this parser.
 
 Run the example without a gateway:
 
 ```sh
 uv run python - <<'PY'
-from {{.Module}} import ExampleDecoder
+from {{.Module}} import {{(index .Registrations 0).Class}}
 from {{.Module}}.decoder import MAGIC
 from trafficdeck_decoder_sdk import Chunk, ConnMeta, Transport
 from trafficdeck_decoder_sdk.testing import decode_chunks
 
-decoder = ExampleDecoder()
-transport = decoder.transports[0]
+decoder = {{(index .Registrations 0).Class}}()
+transport = decoder.transport
 payload = b"hello"
 wire = MAGIC + len(payload).to_bytes(4, "big") + payload
 messages = decode_chunks(decoder, [Chunk(True, wire,
@@ -96,4 +110,5 @@ trafficdeck decoders test --pcap capture.pcap --keylog key.log --decoder {{.Name
 
 The capture must contain your protocol and TLS must be decryptable if present. Capture/key-log
 files can contain secrets; keep them private and out of Git. This test prints messages without
-creating a stored session.
+creating a stored session. `--decoder {{.Name}}` selects every registration with that
+runtime name, including both TCP and WS when generated.
