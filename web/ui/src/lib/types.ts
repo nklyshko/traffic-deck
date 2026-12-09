@@ -79,6 +79,6 @@ export interface DecoderDescriptor {
 export interface DecoderDiagnostic { source?: string; name?: string; error?: string; transport?: DecoderTransport }
 export interface DecoderList {
   apiVersion?: number; decoders?: DecoderDescriptor[]; diagnostics?: DecoderDiagnostic[]
-  runtimeId?: string; generation?: string; running?: boolean; status?: string
+  version?: string; running?: boolean; status?: string
 }
-export interface ReloadDecodersRequest { restart?: boolean; runtimeId?: string; activate?: boolean }
+export interface ReloadDecodersRequest { restart?: boolean; version?: string; activate?: boolean }

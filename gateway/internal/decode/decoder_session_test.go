@@ -65,7 +65,7 @@ func TestDecoderConnMetaPreservesNamesAndEndpoints(t *testing.T) {
 		t.Fatalf("WS metadata %+v", m)
 	}
 	m = tcpConnMeta("", "tunnel.test", "443", "client:1234")
-	if m.ServerIP != "" || decoderSNI(m) != "" || !reflect.DeepEqual(m.Names, []decoders.Name{{Name: "tunnel.test", Source: "host"}}) {
+	if m.ServerIP != "" || m.SNI() != "" || !reflect.DeepEqual(m.Names, []decoders.Name{{Name: "tunnel.test", Source: "host"}}) {
 		t.Fatalf("hostname became IP/SNI %+v", m)
 	}
 }
@@ -133,7 +133,7 @@ func TestLiveDecoderPeekServerFirstAndBound(t *testing.T) {
 	for _, serverFirst := range []bool{true, false} {
 		t.Run(map[bool]string{true: "server first", false: "bounded"}[serverFirst], func(t *testing.T) {
 			sess := &pipelineSession{}
-			d := pipelineDescriptor(trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, maxDecoderPeek)
+			d := pipelineDescriptor(trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, decoders.MaxPeek)
 			d.Match[0].IpPrefix = []string{"192.0.2.44"}
 			var meta decoders.ConnMeta
 			installPipelineDecoder(t, d, func(m decoders.ConnMeta) decoders.Session { meta = m; return sess })
@@ -148,9 +148,9 @@ func TestLiveDecoderPeekServerFirstAndBound(t *testing.T) {
 				}
 				s.onApp(true, []byte("client"))
 			} else {
-				payload := bytes.Repeat([]byte{0x80}, maxDecoderPeek*2+7)
+				payload := bytes.Repeat([]byte{0x80}, decoders.MaxPeek*2+7)
 				s.onApp(true, payload)
-				if len(meta.FirstClientBytes) != maxDecoderPeek || s.preBytes != 0 || len(s.preBuf) != 0 || !bytes.Equal(s.flow.RequestBody, payload) {
+				if len(meta.FirstClientBytes) != decoders.MaxPeek || s.preBytes != 0 || len(s.preBuf) != 0 || !bytes.Equal(s.flow.RequestBody, payload) {
 					t.Fatal("peek window or replay exceeded bounds")
 				}
 			}
@@ -221,7 +221,7 @@ func TestCoalesceTurnsBoundsChronologyAndTimestamps(t *testing.T) {
 	}
 	var client []byte
 	for _, turn := range out {
-		if len(turn.Data) > maxDecoderPeek {
+		if len(turn.Data) > decoders.MaxPeek {
 			t.Fatal("unbounded chunk")
 		}
 		if turn.FromClient {

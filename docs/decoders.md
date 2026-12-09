@@ -1,4 +1,4 @@
-# Custom decoders
+# Protocol decoders
 
 Custom TCP and WebSocket payload decoders run in a gateway-managed Python process. HTTP
 classification and declarative matching stay in Go; unmatched traffic never enters Python.
@@ -9,7 +9,7 @@ See [ADR-0016](adr/0016-python-decoder-host.md) for the contract and failure mod
 Installed TrafficDeck includes a prepared decoder host, but no protocol decoder packages.
 MAX is maintained separately as `trafficdeck-max-decoder` and must be enrolled explicitly.
 Normal startup does not invoke uv, install dependencies, or fetch repositories.
-`GATEWAY_DECODERS=off` disables custom decoders. A development build prepares its host as
+`GATEWAY_DECODERS=off` disables protocol decoders. A development build prepares its host as
 part of `make build`.
 
 ```sh
@@ -30,8 +30,9 @@ or passwords into package URLs.
 
 `add` records the request in `$TRAFFIC_DECK_HOME/config.toml` and synchronizes it. `sync`
 applies configuration while preserving compatible locked versions; `update` explicitly
-refreshes versions/revisions. Both prepare a new environment before changing the active
-one. Use `--no-activate` with sync/update to prepare without contacting a running gateway.
+refreshes versions/revisions (including same-version local `file://` sources). Both prepare a
+new environment before changing the active one. Use `--no-activate` with `add`, `sync`, or
+`update` to prepare without contacting a running gateway.
 A prepared environment is used on the next matching gateway launch. Activation of a live
 host interrupts its existing decoder sessions; raw bytes and completed messages remain.
 
@@ -52,17 +53,23 @@ or removed implementations require `restart`. Adding dependencies requires `sync
 reload. The web/TUI decoder controls and MCP `list_decoders`/`reload_decoders` expose the same
 runtime status and discovery errors; mutating MCP control requires `MCP_READONLY=0`.
 
-Installed and development gateways share declarations, not mutable Python environments.
-Each runtime has separately locked generations under `$TRAFFIC_DECK_HOME/decoder-runtimes/`.
-A pending configuration does not replace a working generation on startup. If a new runtime
-has no prepared custom environment, it reports that sync is required and runs the default
-host with an empty protocol registry.
+Installed and development gateways share declarations (`$TRAFFIC_DECK_HOME/config.toml` and
+`$TRAFFIC_DECK_HOME/decoders/*.py`), not mutable Python environments: installed builds store
+their synced environment under `$TRAFFIC_DECK_HOME/decoder-env/` and development checkouts
+under `<checkout>/.decoder-build/decoder-env/`. Each active environment records the
+TrafficDeck build version (`VERSION`, e.g. `0.4.0+g<commit>` or `0.4.0-dev+g<commit>`);
+at most the active and immediately preceding environments are kept on disk.
+A pending configuration does not replace a working environment on startup. If no environment
+matches the current TrafficDeck version, startup reports that sync is required and runs the
+prebuilt host with an empty protocol registry.
 No background package updates occur. `make install` finishes by running the newly installed
-binary's `decoders sync --no-activate`, preparing custom decoders for its runtime without
-restarting a live gateway. This step may download dependencies. If it fails, the application
-remains installed and the installer prints a warning and an exact retry command; preserved
-package declarations and previous runtime generations are not removed. The prepared generation
-is used when the new gateway starts. A running gateway keeps its current host.
+binary's `decoders sync --no-activate`, which is a no-op when `[decoders]` is empty (no `uv`
+calls or writes to `$TRAFFIC_DECK_HOME`) and otherwise prepares protocol decoders for the new
+version without restarting a live gateway. This step may download dependencies. If it fails,
+the application remains installed and the installer prints a warning and an exact retry
+command; preserved package declarations and the previous environment are not removed. The
+prepared environment is used when the new gateway starts. A running gateway keeps its current
+host.
 
 ## Authoring a decoder package
 
@@ -166,6 +173,8 @@ For example, `MatchRules(host=("example.test",), path_prefix=("/chat",),
 combine=MatchMode.ALL)` requires both that host suffix and that path prefix. Import
 `MatchMode` from `trafficdeck_decoder_sdk`; it is an enum, not a string or boolean.
 Host suffixes match at DNS label boundaries across SNI, authority, and inferred names.
+`ip_prefix` accepts dotted IPv4 prefixes (e.g. `155.212`, `155.212.3.4`) and IPv4/IPv6 CIDRs
+(e.g. `10.0.0.0/9`, `2001:db8::/32`).
 Prefix rules support offsets and masks. Code matching is opt-in with `needs_rpc`; it
 sees only connection metadata and bounded initial client bytes, not a provisional claim
 over an arbitrary stream. TCP recognition retains any valid incomplete HTTP method
@@ -173,6 +182,11 @@ token, including extension methods, until more bytes distinguish it from HTTP. I
 remains ambiguous at EOF or the 64 KiB peek limit, it stays undecoded rather than being
 claimed by a custom prefix or hostname rule. Prefix ends and requested peek lengths must
 fit within that same 64 KiB window; SDK validation rejects larger declarations.
+When any candidate decoder depends on `first_client_bytes` (`prefix`, `peek_bytes`, or
+`needs_rpc`), both WebSocket and pushed-TCP selection wait for the first non-empty client
+data before deciding, buffering earlier server frames up to 4,096 frames or 16 MiB and
+replaying them in order once selection completes (or flushing them raw if the bound is hit
+or the stream closes with no client bytes).
 
 ```sh
 trafficdeck decoders test --pcap capture.pcap --keylog key.log --decoder max
@@ -188,9 +202,10 @@ application-level encryption keys are not supplied by the decoder SDK.
 `decoder_failed` identifies a claimed connection whose decoder raised an error, exceeded a
 limit/timeout, or lost its host. Completed messages and available raw bytes remain available.
 An unavailable host's cached declarative claims still identify failed connections. Code-only
-claims cannot be evaluated while it is down. A serialized decoder response is limited to
-16 MiB, including all messages, fields, and the RPC envelope; excessive output fails only
-its connection. The host calls an optional session `close()` once when the connection is
+claims cannot be evaluated while it is down. Input chunks are capped at 15 MiB
+(`MAX_CHUNK_BYTES` in the SDK), and a serialized decoder response is limited to 16 MiB
+(`MAX_RESPONSE_BYTES`), including all messages, fields, and the RPC envelope; excessive
+output fails only its connection. The host calls an optional session `close()` once when the connection is
 closed, fails, or loses its RPC stream. Explicit close errors reach the caller; cleanup
 errors during stream teardown do not prevent other sessions from being released.
 Restart uses bounded exponential backoff and
@@ -198,7 +213,7 @@ stops after five failures in ten minutes; explicit restart resets that limit.
 
 The host log is `decoders` in the gateway log catalog. `GATEWAY_DECODER_TIMEOUT` accepts a Go
 duration, default `10s`. `TRAFFICDECK_SERVICE_DECODERS` overrides the launcher for development.
-Decoders are trusted Python code, not sandboxed plugins.
+Decoders are trusted Python code, not sandboxed extensions.
 
 ## Distribution note
 

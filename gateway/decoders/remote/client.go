@@ -17,7 +17,7 @@ import (
 
 const (
 	DefaultTimeout  = 10 * time.Second
-	MaxChunkBytes   = 4 * 1024 * 1024
+	MaxChunkBytes   = 15 * 1024 * 1024
 	MaxMessageBytes = 16 * 1024 * 1024
 	MaxSessions     = 1024
 	QueueSize       = 64
@@ -30,7 +30,6 @@ type key struct {
 	id  string
 	seq uint64
 }
-type queued struct{ req *trafficv1.DecodeRequest }
 
 // Client owns one multiplexed Decode stream, not its gRPC connection. Close leaves
 // registered declarative descriptors in place so offline claims remain visible.
@@ -42,7 +41,7 @@ type Client struct {
 	mu        sync.Mutex
 	snapshot  *trafficv1.DecoderList
 	started   bool
-	queue     chan queued
+	queue     chan *trafficv1.DecodeRequest
 	pending   map[key]chan *trafficv1.DecodeResponse
 	sessions  map[string]*session
 	err       error
@@ -55,7 +54,7 @@ func New(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration) (*Cl
 		timeout = DefaultTimeout
 	}
 	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	c := &Client{rpc: trafficv1.NewDecoderServiceClient(conn), ctx: lifetime, cancel: cancel, timeout: timeout, queue: make(chan queued, QueueSize), pending: map[key]chan *trafficv1.DecodeResponse{}, sessions: map[string]*session{}}
+	c := &Client{rpc: trafficv1.NewDecoderServiceClient(conn), ctx: lifetime, cancel: cancel, timeout: timeout, queue: make(chan *trafficv1.DecodeRequest, QueueSize), pending: map[key]chan *trafficv1.DecodeResponse{}, sessions: map[string]*session{}}
 	call, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	list, err := c.rpc.ListDecoders(call, &trafficv1.DecoderEmpty{}, grpc.MaxCallRecvMsgSize(MaxMessageBytes))
@@ -215,8 +214,8 @@ func (c *Client) sendLoop(stream trafficv1.DecoderService_DecodeClient) {
 		select {
 		case <-c.ctx.Done():
 			return
-		case q := <-c.queue:
-			if err := stream.Send(q.req); err != nil {
+		case req := <-c.queue:
+			if err := stream.Send(req); err != nil {
 				c.fail(fmt.Errorf("%w: %v", ErrUnavailable, err))
 				return
 			}
@@ -269,7 +268,7 @@ func (c *Client) exchange(id string, seq uint64, req *trafficv1.DecodeRequest) (
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); delete(c.pending, k); c.mu.Unlock() }()
 	select {
-	case c.queue <- queued{req}:
+	case c.queue <- req:
 	case <-c.ctx.Done():
 		return nil, c.failure()
 	case <-timer.C:

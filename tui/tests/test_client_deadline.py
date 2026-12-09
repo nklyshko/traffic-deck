@@ -58,13 +58,13 @@ async def test_decoder_control_round_trip():
         request = None
 
         async def ListDecoders(self, request, context):
-            return dp.DecoderList(running=True, runtime_id="runtime-a")
+            return dp.DecoderList(running=True, version="0.4.0+gaaa")
 
         async def ReloadDecoders(self, request, context):
             self.request = request
-            if request.runtime_id == "wrong":
-                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "runtime mismatch")
-            return dp.DecoderList(generation="new")
+            if request.version == "wrong":
+                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "version mismatch")
+            return dp.DecoderList(version="0.4.0+gaaa", status="ready")
 
     server = grpc.aio.server()
     control = Control()
@@ -73,14 +73,14 @@ async def test_decoder_control_round_trip():
     await server.start()
     c = GatewayClient(f"127.0.0.1:{port}")
     try:
-        assert (await c.list_decoders()).runtime_id == "runtime-a"
-        assert (await c.reload_decoders()).generation == "new"
+        assert (await c.list_decoders()).version == "0.4.0+gaaa"
+        assert (await c.reload_decoders()).status == "ready"
         assert not control.request.restart and not control.request.activate
-        await c.reload_decoders(restart=True, runtime_id="runtime-a", activate=True)
+        await c.reload_decoders(restart=True, version="0.4.0+gaaa", activate=True)
         assert control.request == dp.ReloadDecodersRequest(
-            restart=True, runtime_id="runtime-a", activate=True)
+            restart=True, version="0.4.0+gaaa", activate=True)
         with pytest.raises(grpc.aio.AioRpcError) as err:
-            await c.reload_decoders(runtime_id="wrong")
+            await c.reload_decoders(version="wrong")
         assert err.value.code() == grpc.StatusCode.FAILED_PRECONDITION
     finally:
         await c.close()

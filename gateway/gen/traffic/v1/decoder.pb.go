@@ -654,10 +654,9 @@ type DecoderList struct {
 	ApiVersion    uint32                 `protobuf:"varint,1,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
 	Decoders      []*DecoderDescriptor   `protobuf:"bytes,2,rep,name=decoders,proto3" json:"decoders,omitempty"`
 	Diagnostics   []*DecoderDiagnostic   `protobuf:"bytes,3,rep,name=diagnostics,proto3" json:"diagnostics,omitempty"`
-	RuntimeId     string                 `protobuf:"bytes,4,opt,name=runtime_id,json=runtimeId,proto3" json:"runtime_id,omitempty"`
-	Generation    string                 `protobuf:"bytes,5,opt,name=generation,proto3" json:"generation,omitempty"`
-	Running       bool                   `protobuf:"varint,6,opt,name=running,proto3" json:"running,omitempty"`
-	Status        string                 `protobuf:"bytes,7,opt,name=status,proto3" json:"status,omitempty"`
+	Version       string                 `protobuf:"bytes,4,opt,name=version,proto3" json:"version,omitempty"`
+	Running       bool                   `protobuf:"varint,5,opt,name=running,proto3" json:"running,omitempty"`
+	Status        string                 `protobuf:"bytes,6,opt,name=status,proto3" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -713,16 +712,9 @@ func (x *DecoderList) GetDiagnostics() []*DecoderDiagnostic {
 	return nil
 }
 
-func (x *DecoderList) GetRuntimeId() string {
+func (x *DecoderList) GetVersion() string {
 	if x != nil {
-		return x.RuntimeId
-	}
-	return ""
-}
-
-func (x *DecoderList) GetGeneration() string {
-	if x != nil {
-		return x.Generation
+		return x.Version
 	}
 	return ""
 }
@@ -1338,7 +1330,7 @@ func (x *DecoderReloadResponse) GetStale() []*DecoderRegistration {
 type ReloadDecodersRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Restart       bool                   `protobuf:"varint,1,opt,name=restart,proto3" json:"restart,omitempty"`
-	RuntimeId     string                 `protobuf:"bytes,2,opt,name=runtime_id,json=runtimeId,proto3" json:"runtime_id,omitempty"`
+	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
 	Activate      bool                   `protobuf:"varint,3,opt,name=activate,proto3" json:"activate,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1381,9 +1373,9 @@ func (x *ReloadDecodersRequest) GetRestart() bool {
 	return false
 }
 
-func (x *ReloadDecodersRequest) GetRuntimeId() string {
+func (x *ReloadDecodersRequest) GetVersion() string {
 	if x != nil {
-		return x.RuntimeId
+		return x.Version
 	}
 	return ""
 }
@@ -1445,19 +1437,15 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12?\n" +
 	"\ttransport\x18\x04 \x01(\x0e2\x1c.traffic.v1.DecoderTransportH\x00R\ttransport\x88\x01\x01B\f\n" +
 	"\n" +
-	"_transport\"\x9b\x02\n" +
+	"_transport\"\xf6\x01\n" +
 	"\vDecoderList\x12\x1f\n" +
 	"\vapi_version\x18\x01 \x01(\rR\n" +
 	"apiVersion\x129\n" +
 	"\bdecoders\x18\x02 \x03(\v2\x1d.traffic.v1.DecoderDescriptorR\bdecoders\x12?\n" +
-	"\vdiagnostics\x18\x03 \x03(\v2\x1d.traffic.v1.DecoderDiagnosticR\vdiagnostics\x12\x1d\n" +
-	"\n" +
-	"runtime_id\x18\x04 \x01(\tR\truntimeId\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x05 \x01(\tR\n" +
-	"generation\x12\x18\n" +
-	"\arunning\x18\x06 \x01(\bR\arunning\x12\x16\n" +
-	"\x06status\x18\a \x01(\tR\x06status\"`\n" +
+	"\vdiagnostics\x18\x03 \x03(\v2\x1d.traffic.v1.DecoderDiagnosticR\vdiagnostics\x12\x18\n" +
+	"\aversion\x18\x04 \x01(\tR\aversion\x12\x18\n" +
+	"\arunning\x18\x05 \x01(\bR\arunning\x12\x16\n" +
+	"\x06status\x18\x06 \x01(\tR\x06status\"`\n" +
 	"\x13DecoderMatchRequest\x12\x18\n" +
 	"\adecoder\x18\x01 \x01(\tR\adecoder\x12/\n" +
 	"\x04conn\x18\x02 \x01(\v2\x1b.traffic.v1.DecoderConnMetaR\x04conn\"F\n" +
@@ -1501,11 +1489,10 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\x05error\x18\x04 \x01(\tR\x05error\"{\n" +
 	"\x15DecoderReloadResponse\x12+\n" +
 	"\x04list\x18\x01 \x01(\v2\x17.traffic.v1.DecoderListR\x04list\x125\n" +
-	"\x05stale\x18\x02 \x03(\v2\x1f.traffic.v1.DecoderRegistrationR\x05stale\"l\n" +
+	"\x05stale\x18\x02 \x03(\v2\x1f.traffic.v1.DecoderRegistrationR\x05stale\"g\n" +
 	"\x15ReloadDecodersRequest\x12\x18\n" +
-	"\arestart\x18\x01 \x01(\bR\arestart\x12\x1d\n" +
-	"\n" +
-	"runtime_id\x18\x02 \x01(\tR\truntimeId\x12\x1a\n" +
+	"\arestart\x18\x01 \x01(\bR\arestart\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
 	"\bactivate\x18\x03 \x01(\bR\bactivate*G\n" +
 	"\x10DecoderTransport\x12\x19\n" +
 	"\x15DECODER_TRANSPORT_TCP\x10\x00\x12\x18\n" +

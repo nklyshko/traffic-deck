@@ -326,12 +326,21 @@ type ExportResult struct {
 	Wheels    []Wheel
 }
 type exportManifest struct {
-	FormatVersion int     `toml:"format_version"`
-	SDKContract   int     `toml:"sdk_contract"`
-	Selector      string  `toml:"selector"`
-	BuildID       string  `toml:"build_id"`
-	SourceDigest  string  `toml:"source_digest,omitempty"`
-	Wheels        []Wheel `toml:"wheels"`
+	FormatVersion      int     `toml:"format_version"`
+	SDKContract        int     `toml:"sdk_contract"`
+	Selector           string  `toml:"selector"`
+	TrafficDeckVersion string  `toml:"trafficdeck_version,omitempty"`
+	BuildID            string  `toml:"build_id"`
+	SourceDigest       string  `toml:"source_digest,omitempty"`
+	Wheels             []Wheel `toml:"wheels"`
+}
+
+func wheelDigest(wheels []Wheel, source string) string {
+	parts := []string{source}
+	for _, a := range wheels {
+		parts = append(parts, a.Name, a.Version, a.SHA256)
+	}
+	return digest([]byte(strings.Join(parts, "\x00")))
 }
 
 func (w *Workspace) Export(ctx context.Context, dir, sdkSelector string) (ExportResult, error) {
@@ -373,14 +382,18 @@ func (w *Workspace) Export(ctx context.Context, dir, sdkSelector string) (Export
 	if err != nil {
 		return ExportResult{}, err
 	}
-	buildID := runtimeID(artifacts, "", source)
-	manifest := exportManifest{FormatVersion: 1, SDKContract: 1, Selector: sdkSelector, BuildID: buildID, SourceDigest: source, Wheels: artifacts}
+	buildID := wheelDigest(artifacts, source)
+	manifest := exportManifest{FormatVersion: 1, SDKContract: 1, Selector: sdkSelector, TrafficDeckVersion: w.buildVersion(), BuildID: buildID, SourceDigest: source, Wheels: artifacts}
 	result := ExportResult{Directory: dir, Manifest: filepath.Join(dir, "sdk-export.toml"), BuildID: buildID, Wheels: artifacts}
-	unlock, err := lock(ctx, filepath.Join(dir, ".sdk-export.lock"))
+	lockPath := filepath.Join(os.TempDir(), fmt.Sprintf("trafficdeck-sdk-export-%d-%s.lock", os.Getuid(), digest([]byte(dir))[:16]))
+	unlock, err := lock(ctx, lockPath)
 	if err != nil {
 		return ExportResult{}, err
 	}
 	defer unlock()
+	if err = os.MkdirAll(dir, 0755); err != nil {
+		return ExportResult{}, err
+	}
 	var old exportManifest
 	_, err = toml.DecodeFile(result.Manifest, &old)
 	existing := err == nil

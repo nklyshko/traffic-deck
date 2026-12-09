@@ -4,7 +4,7 @@ Use `trafficdeck decoders init` to create a standalone Python decoder package wi
 locally exported SDK wheel, a small binary protocol, and tests. You do not need protobuf, a gRPC
 server, a running gateway, or a capture to develop and test it.
 
-For the runtime model and command reference, see [Custom decoders](decoders.md).
+For the runtime model and command reference, see [Protocol decoders](decoders.md).
 
 ## 1. Create and test a project
 
@@ -194,16 +194,20 @@ Values inside each group are ORed under either mode: the example requires the ho
 and either path. With no populated identity groups, identity is unconstrained. Port
 and `needs_rpc` predicates are always AND constraints; separate rules are ORed.
 
-Native HTTP/TLS recognition runs before custom raw-TCP matching. A custom decoder is not
+Native HTTP/TLS recognition runs before protocol-decoder raw-TCP matching. A protocol decoder is not
 a replacement HTTP parser or TLS decryptor: encrypted application bytes require the
 appropriate TLS keys first. For WebSocket, custom selection happens after the HTTP
 upgrade and WebSocket framing, against application payload bytes rather than the HTTP
 request or WebSocket wire header.
 
-WebSocket selection happens on the first delivered data message. For this prefix-only
-example, make that a client binary message containing the complete magic at its start.
-The session can buffer later application-frame fragments, but it cannot retroactively
-claim a connection whose initial WebSocket data message did not match.
+When a matching WebSocket decoder depends on `first_client_bytes` (`prefix`, `peek_bytes`,
+or `needs_rpc`), selection waits for the first non-empty client data message (up to 64 KiB)
+and buffers earlier server data frames (up to 4,096 frames or 16 MiB) before replaying them
+in order; control frames always pass through raw immediately. For this prefix-only example,
+make sure that first client binary message starts with the complete magic. The session can
+buffer later application-frame fragments, but it cannot retroactively claim a connection
+whose initial client data message did not match (or a server-only stream that hits the
+buffer bound or closes without client data).
 
 ## 3. Adapt it to your protocol
 

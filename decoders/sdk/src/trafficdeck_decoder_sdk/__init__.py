@@ -4,13 +4,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import IntEnum
+import ipaddress
 import re
 from typing import Iterable
 
 __version__ = "1.0.0"
 API_VERSION = 1
-__all__ = ["API_VERSION", "Decoder", "Session", "Message", "Chunk", "MatchMode", "MatchRules",
-           "Prefix", "ConnMeta", "Name", "Transport", "validate_decoder", "validate_messages"]
+MAX_CHUNK_BYTES = 15 << 20
+MAX_RESPONSE_BYTES = 16 << 20
+__all__ = ["API_VERSION", "MAX_CHUNK_BYTES", "MAX_RESPONSE_BYTES", "Decoder", "Session",
+           "Message", "Chunk", "MatchMode", "MatchRules", "Prefix", "ConnMeta", "Name",
+           "Transport", "validate_decoder", "validate_messages"]
 
 
 class Transport(IntEnum):
@@ -118,9 +122,18 @@ class MatchRules:
                 raise ValueError("host must be a DNS suffix, not a URL or wildcard")
         for prefix in self.ip_prefix:
             _str(prefix, "ip_prefix", nonempty=True)
+            if "/" in prefix:
+                addr, sep, mask = prefix.partition("/")
+                if not sep or "/" in mask or "%" in addr or not mask.isascii() or not mask.isdigit() or (len(mask) > 1 and mask.startswith("0")):
+                    raise ValueError("ip_prefix must be a dotted IPv4 prefix or CIDR")
+                try:
+                    ipaddress.ip_network(prefix, strict=False)
+                except ValueError as exc:
+                    raise ValueError("ip_prefix must be a dotted IPv4 prefix or CIDR") from exc
+                continue
             parts = prefix.removesuffix(".").split(".")
             if len(parts) > 4 or any(not p.isascii() or not p.isdigit() or int(p) > 255 for p in parts):
-                raise ValueError("ip_prefix must be a dotted IPv4 prefix")
+                raise ValueError("ip_prefix must be a dotted IPv4 prefix or CIDR")
         for path in self.path_prefix:
             _str(path, "path_prefix", nonempty=True)
         if any(not isinstance(p, Prefix) for p in self.prefix):
@@ -173,7 +186,11 @@ class Message:
 class Session(ABC):
     @abstractmethod
     def feed(self, chunk: Chunk) -> list[Message]:
-        """Return messages completed by this chunk, buffering partial TCP frames."""
+        """Return messages completed by this chunk, buffering partial TCP frames.
+
+        Input chunks are bounded by MAX_CHUNK_BYTES (15 MiB) and the host caps the
+        serialized response of a single feed() call at MAX_RESPONSE_BYTES (16 MiB).
+        """
         raise NotImplementedError
 
 

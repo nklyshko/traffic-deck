@@ -346,32 +346,11 @@ func isWSUpgrade(resp *http.Response) bool {
 func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 	state := &WSDecoderState{Meta: wsConnMeta(f, h.owner.conn.SNI())}
 	remaining := 2
-	emitMsg := func(opcode string, fromClient bool, payload, raw []byte, fields map[string]string, ts int64, decoderName string) {
-		f.MessageCount++
-		h.onMsg(&Message{ID: uuid.NewString(), FlowID: f.ID, TSUnixMicros: ts,
-			FromClient: fromClient, Opcode: opcode, Payload: payload, Raw: raw, Metadata: fields,
-			DecoderName: decoderName})
-	}
 	emitResults := func(results []WSFrameResult) {
-		for _, res := range results {
-			if res.Handled {
-				// Keep every claimed payload, including partial frames and the failing chunk.
-				if res.Turn.FromClient {
-					f.RequestBody = append(f.RequestBody, res.Turn.Data...)
-				} else {
-					f.ResponseBody = append(f.ResponseBody, res.Turn.Data...)
-				}
-				for _, fr := range res.Messages {
-					emitMsg(res.Frame, fr.FromClient, fr.Payload, res.Turn.Data, fr.Fields, fr.TSUnixMicros, state.Dec.Name())
-				}
-			}
-			if !res.Handled || res.Err != nil {
-				emitMsg(res.Frame, res.Turn.FromClient, res.Turn.Data, nil, nil, res.Turn.TSUnixMicros, "")
-			}
-			if res.Err != nil {
-				DecoderFailure(f, state.Dec.Name(), res.Err)
-			}
-		}
+		state.EmitResults(f, results, func(m *Message) {
+			f.MessageCount++
+			h.onMsg(m)
+		})
 		if len(results) > 0 {
 			h.onFlow(f, false)
 		}
@@ -403,7 +382,7 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 				emitResults(results)
 				if err != nil {
 					u := DecoderFailure(f, state.Dec.Name(), err)
-					u.SNI = decoderSNI(state.Meta)
+					u.SNI = state.Meta.SNI()
 					h.owner.lt.reportUndecoded(u)
 				}
 				h.onFlow(f, false)

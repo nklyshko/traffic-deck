@@ -35,6 +35,7 @@ func TestInstallerSyncsDecodersWithNewBinary(t *testing.T) {
 				t.Fatal(err)
 			}
 			write(filepath.Join(checkout, "scripts", "install.sh"), string(installer))
+			write(filepath.Join(checkout, "VERSION"), "0.4.0\n")
 			for _, project := range []string{"proto/python", "capture/capture_sdk", "decoders/sdk", "decoders/host", "tui", "gateway", "web/ui"} {
 				write(filepath.Join(checkout, project, ".keep"), "")
 			}
@@ -66,8 +67,18 @@ case "$1" in
 esac
 `)
 			write(filepath.Join(tools, "go"), `#!/bin/sh
-[ "$1" = build ] && [ "$2" = -o ] || exit 85
-cp "$INSTALL_TEST_GATEWAY" "$3"
+[ "$1" = build ] || exit 85
+shift
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -ldflags) shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || exit 85
+cp "$INSTALL_TEST_GATEWAY" "$out"
 `)
 			write(filepath.Join(tools, "npm"), "#!/bin/sh\nexit 0\n")
 			write(filepath.Join(tools, "uv"), `#!/bin/sh
@@ -126,8 +137,8 @@ esac
 				if !strings.Contains(string(out), "custom decoder sync failed") || !strings.Contains(string(out), "decoders sync --no-activate") {
 					t.Fatalf("missing sync failure and retry instructions:\n%s", out)
 				}
-				if _, err := os.Stat(filepath.Join(prefix, "install.toml")); err != nil {
-					t.Fatal(err)
+				if b, err := os.ReadFile(filepath.Join(prefix, "install.toml")); err != nil || !strings.Contains(string(b), `version = "0.4.0+g`) {
+					t.Fatalf("install.toml missing version: %q %v", b, err)
 				}
 			} else if strings.Contains(string(out), "sync failed") {
 				t.Fatalf("successful sync reported a failure:\n%s", out)

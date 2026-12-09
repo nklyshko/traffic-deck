@@ -202,9 +202,6 @@ func publishProject(stage, dir string) error {
 		if err != nil || rel == "." {
 			return err
 		}
-		if rel == filepath.Join("wheels", ".sdk-export.lock") {
-			return nil
-		}
 		dest := filepath.Join(dir, rel)
 		if entry.IsDir() {
 			return os.Mkdir(dest, 0755)

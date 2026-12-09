@@ -21,7 +21,6 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -154,23 +153,11 @@ func printVersion() {
 		if err != nil {
 			log.Fatalf("reading the install record: %v", err)
 		}
-		dirty := ""
-		if info.Dirty {
-			dirty = " (dirty)"
-		}
-		fmt.Printf("trafficdeck %s%s\ninstalled %s in %s from %s\n",
-			info.Commit, dirty, info.Date, prefix, info.SourceDir)
+		fmt.Printf("trafficdeck %s\ninstalled %s in %s from %s\n",
+			install.Version(), info.Date, prefix, info.SourceDir)
 		return
 	}
-	rev := "unknown"
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" {
-				rev = s.Value
-			}
-		}
-	}
-	fmt.Printf("trafficdeck %s\ndev build, checkout %s\n", rev, install.Checkout())
+	fmt.Printf("trafficdeck %s\ndev build, checkout %s\n", install.Version(), install.Checkout())
 }
 
 // runPktap runs the macOS per-process capture tool, which the gateway cannot spawn: it needs

@@ -583,6 +583,42 @@ func TestNeedsClientBytes(t *testing.T) {
 			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
 			want: false,
 		},
+		{
+			name: "OR rules order-independent: prefix then matching host",
+			regs: []RemoteRegistration{wsDesc("dup",
+				&trafficv1.DecoderMatchRules{Prefix: magic},
+				&trafficv1.DecoderMatchRules{Host: []string{"ws.test"}},
+			)},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: false,
+		},
+		{
+			name: "OR rules order-independent: matching host then prefix",
+			regs: []RemoteRegistration{wsDesc("dup",
+				&trafficv1.DecoderMatchRules{Host: []string{"ws.test"}},
+				&trafficv1.DecoderMatchRules{Prefix: magic},
+			)},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: false,
+		},
+		{
+			name: "OR rules order-independent: matching host then sibling peek_bytes",
+			regs: []RemoteRegistration{wsDesc("peek-sib",
+				&trafficv1.DecoderMatchRules{Host: []string{"ws.test"}},
+				&trafficv1.DecoderMatchRules{Host: []string{"ws.test"}, PeekBytes: 16},
+			)},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: true,
+		},
+		{
+			name: "OR rules order-independent: sibling peek_bytes then matching host",
+			regs: []RemoteRegistration{wsDesc("peek-sib",
+				&trafficv1.DecoderMatchRules{Host: []string{"ws.test"}, PeekBytes: 16},
+				&trafficv1.DecoderMatchRules{Host: []string{"ws.test"}},
+			)},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: true,
+		},
 	}
 
 	for _, tc := range cases {

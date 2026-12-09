@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18traffic/v1/decoder.proto\x12\ntraffic.v1\"\x0e\n\x0c\x44\x65\x63oderEmpty\"+\n\x0b\x44\x65\x63oderName\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x0e\n\x06source\x18\x02 \x01(\t\"\xd1\x01\n\x0f\x44\x65\x63oderConnMeta\x12/\n\ttransport\x18\x01 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransport\x12&\n\x05names\x18\x02 \x03(\x0b\x32\x17.traffic.v1.DecoderName\x12\x11\n\tserver_ip\x18\x03 \x01(\t\x12\x13\n\x0bserver_port\x18\x04 \x01(\r\x12\x13\n\x0b\x63lient_addr\x18\x05 \x01(\t\x12\x0c\n\x04path\x18\x06 \x01(\t\x12\x1a\n\x12\x66irst_client_bytes\x18\x07 \x01(\x0c\"<\n\rDecoderPrefix\x12\x0e\n\x06offset\x18\x01 \x01(\r\x12\r\n\x05magic\x18\x02 \x01(\x0c\x12\x0c\n\x04mask\x18\x03 \x01(\x0c\"T\n\x13\x44\x65\x63oderRegistration\x12\x0c\n\x04name\x18\x01 \x01(\t\x12/\n\ttransport\x18\x02 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransport\"\xd8\x01\n\x11\x44\x65\x63oderMatchRules\x12-\n\x07\x63ombine\x18\x01 \x01(\x0e\x32\x1c.traffic.v1.DecoderMatchMode\x12\x0c\n\x04host\x18\x02 \x03(\t\x12\x11\n\tip_prefix\x18\x03 \x03(\t\x12)\n\x06prefix\x18\x04 \x03(\x0b\x32\x19.traffic.v1.DecoderPrefix\x12\x13\n\x0bpath_prefix\x18\x05 \x03(\t\x12\x0c\n\x04port\x18\x06 \x03(\r\x12\x11\n\tneeds_rpc\x18\x07 \x01(\x08\x12\x12\n\npeek_bytes\x18\x08 \x01(\r\"\xa3\x01\n\x11\x44\x65\x63oderDescriptor\x12\x0c\n\x04name\x18\x01 \x01(\t\x12/\n\ttransport\x18\x02 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransport\x12,\n\x05match\x18\x03 \x03(\x0b\x32\x1d.traffic.v1.DecoderMatchRules\x12\x11\n\tws_frames\x18\x04 \x03(\t\x12\x0e\n\x06source\x18\x05 \x01(\t\"\x84\x01\n\x11\x44\x65\x63oderDiagnostic\x12\x0e\n\x06source\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\r\n\x05\x65rror\x18\x03 \x01(\t\x12\x34\n\ttransport\x18\x04 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransportH\x00\x88\x01\x01\x42\x0c\n\n_transport\"\xd0\x01\n\x0b\x44\x65\x63oderList\x12\x13\n\x0b\x61pi_version\x18\x01 \x01(\r\x12/\n\x08\x64\x65\x63oders\x18\x02 \x03(\x0b\x32\x1d.traffic.v1.DecoderDescriptor\x12\x32\n\x0b\x64iagnostics\x18\x03 \x03(\x0b\x32\x1d.traffic.v1.DecoderDiagnostic\x12\x12\n\nruntime_id\x18\x04 \x01(\t\x12\x12\n\ngeneration\x18\x05 \x01(\t\x12\x0f\n\x07running\x18\x06 \x01(\x08\x12\x0e\n\x06status\x18\x07 \x01(\t\"Q\n\x13\x44\x65\x63oderMatchRequest\x12\x0f\n\x07\x64\x65\x63oder\x18\x01 \x01(\t\x12)\n\x04\x63onn\x18\x02 \x01(\x0b\x32\x1b.traffic.v1.DecoderConnMeta\"6\n\x14\x44\x65\x63oderMatchResponse\x12\x0f\n\x07matches\x18\x01 \x01(\x08\x12\r\n\x05\x65rror\x18\x02 \x01(\t\"Z\n\x0b\x44\x65\x63oderOpen\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0f\n\x07\x64\x65\x63oder\x18\x02 \x01(\t\x12)\n\x04\x63onn\x18\x03 \x01(\x0b\x32\x1b.traffic.v1.DecoderConnMeta\"y\n\x0c\x44\x65\x63oderChunk\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0b\n\x03seq\x18\x02 \x01(\x04\x12\x13\n\x0b\x66rom_client\x18\x03 \x01(\x08\x12\x0c\n\x04\x64\x61ta\x18\x04 \x01(\x0c\x12\x16\n\x0ets_unix_micros\x18\x05 \x01(\x03\x12\x10\n\x08ws_frame\x18\x06 \x01(\t\",\n\x0c\x44\x65\x63oderClose\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x94\x01\n\rDecodeRequest\x12\'\n\x04open\x18\x01 \x01(\x0b\x32\x17.traffic.v1.DecoderOpenH\x00\x12)\n\x05\x63hunk\x18\x02 \x01(\x0b\x32\x18.traffic.v1.DecoderChunkH\x00\x12)\n\x05\x63lose\x18\x03 \x01(\x0b\x32\x18.traffic.v1.DecoderCloseH\x00\x42\x04\n\x02op\"\xcb\x01\n\x0e\x44\x65\x63oderMessage\x12\x13\n\x0b\x66rom_client\x18\x01 \x01(\x08\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\x12\x14\n\x0c\x63ontent_type\x18\x03 \x01(\t\x12\x16\n\x0ets_unix_micros\x18\x04 \x01(\x03\x12\x36\n\x06\x66ields\x18\x05 \x03(\x0b\x32&.traffic.v1.DecoderMessage.FieldsEntry\x1a-\n\x0b\x46ieldsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"k\n\x0e\x44\x65\x63odeResponse\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0b\n\x03seq\x18\x02 \x01(\x04\x12,\n\x08messages\x18\x03 \x03(\x0b\x32\x1a.traffic.v1.DecoderMessage\x12\r\n\x05\x65rror\x18\x04 \x01(\t\"n\n\x15\x44\x65\x63oderReloadResponse\x12%\n\x04list\x18\x01 \x01(\x0b\x32\x17.traffic.v1.DecoderList\x12.\n\x05stale\x18\x02 \x03(\x0b\x32\x1f.traffic.v1.DecoderRegistration\"N\n\x15ReloadDecodersRequest\x12\x0f\n\x07restart\x18\x01 \x01(\x08\x12\x12\n\nruntime_id\x18\x02 \x01(\t\x12\x10\n\x08\x61\x63tivate\x18\x03 \x01(\x08*G\n\x10\x44\x65\x63oderTransport\x12\x19\n\x15\x44\x45\x43ODER_TRANSPORT_TCP\x10\x00\x12\x18\n\x14\x44\x45\x43ODER_TRANSPORT_WS\x10\x01*J\n\x10\x44\x65\x63oderMatchMode\x12\x1a\n\x16\x44\x45\x43ODER_MATCH_MODE_ANY\x10\x00\x12\x1a\n\x16\x44\x45\x43ODER_MATCH_MODE_ALL\x10\x01\x32\xab\x02\n\x0e\x44\x65\x63oderService\x12\x41\n\x0cListDecoders\x12\x18.traffic.v1.DecoderEmpty\x1a\x17.traffic.v1.DecoderList\x12J\n\x05Match\x12\x1f.traffic.v1.DecoderMatchRequest\x1a .traffic.v1.DecoderMatchResponse\x12\x43\n\x06\x44\x65\x63ode\x12\x19.traffic.v1.DecodeRequest\x1a\x1a.traffic.v1.DecodeResponse(\x01\x30\x01\x12\x45\n\x06Reload\x12\x18.traffic.v1.DecoderEmpty\x1a!.traffic.v1.DecoderReloadResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18traffic/v1/decoder.proto\x12\ntraffic.v1\"\x0e\n\x0c\x44\x65\x63oderEmpty\"+\n\x0b\x44\x65\x63oderName\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x0e\n\x06source\x18\x02 \x01(\t\"\xd1\x01\n\x0f\x44\x65\x63oderConnMeta\x12/\n\ttransport\x18\x01 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransport\x12&\n\x05names\x18\x02 \x03(\x0b\x32\x17.traffic.v1.DecoderName\x12\x11\n\tserver_ip\x18\x03 \x01(\t\x12\x13\n\x0bserver_port\x18\x04 \x01(\r\x12\x13\n\x0b\x63lient_addr\x18\x05 \x01(\t\x12\x0c\n\x04path\x18\x06 \x01(\t\x12\x1a\n\x12\x66irst_client_bytes\x18\x07 \x01(\x0c\"<\n\rDecoderPrefix\x12\x0e\n\x06offset\x18\x01 \x01(\r\x12\r\n\x05magic\x18\x02 \x01(\x0c\x12\x0c\n\x04mask\x18\x03 \x01(\x0c\"T\n\x13\x44\x65\x63oderRegistration\x12\x0c\n\x04name\x18\x01 \x01(\t\x12/\n\ttransport\x18\x02 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransport\"\xd8\x01\n\x11\x44\x65\x63oderMatchRules\x12-\n\x07\x63ombine\x18\x01 \x01(\x0e\x32\x1c.traffic.v1.DecoderMatchMode\x12\x0c\n\x04host\x18\x02 \x03(\t\x12\x11\n\tip_prefix\x18\x03 \x03(\t\x12)\n\x06prefix\x18\x04 \x03(\x0b\x32\x19.traffic.v1.DecoderPrefix\x12\x13\n\x0bpath_prefix\x18\x05 \x03(\t\x12\x0c\n\x04port\x18\x06 \x03(\r\x12\x11\n\tneeds_rpc\x18\x07 \x01(\x08\x12\x12\n\npeek_bytes\x18\x08 \x01(\r\"\xa3\x01\n\x11\x44\x65\x63oderDescriptor\x12\x0c\n\x04name\x18\x01 \x01(\t\x12/\n\ttransport\x18\x02 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransport\x12,\n\x05match\x18\x03 \x03(\x0b\x32\x1d.traffic.v1.DecoderMatchRules\x12\x11\n\tws_frames\x18\x04 \x03(\t\x12\x0e\n\x06source\x18\x05 \x01(\t\"\x84\x01\n\x11\x44\x65\x63oderDiagnostic\x12\x0e\n\x06source\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\r\n\x05\x65rror\x18\x03 \x01(\t\x12\x34\n\ttransport\x18\x04 \x01(\x0e\x32\x1c.traffic.v1.DecoderTransportH\x00\x88\x01\x01\x42\x0c\n\n_transport\"\xb9\x01\n\x0b\x44\x65\x63oderList\x12\x13\n\x0b\x61pi_version\x18\x01 \x01(\r\x12/\n\x08\x64\x65\x63oders\x18\x02 \x03(\x0b\x32\x1d.traffic.v1.DecoderDescriptor\x12\x32\n\x0b\x64iagnostics\x18\x03 \x03(\x0b\x32\x1d.traffic.v1.DecoderDiagnostic\x12\x0f\n\x07version\x18\x04 \x01(\t\x12\x0f\n\x07running\x18\x05 \x01(\x08\x12\x0e\n\x06status\x18\x06 \x01(\t\"Q\n\x13\x44\x65\x63oderMatchRequest\x12\x0f\n\x07\x64\x65\x63oder\x18\x01 \x01(\t\x12)\n\x04\x63onn\x18\x02 \x01(\x0b\x32\x1b.traffic.v1.DecoderConnMeta\"6\n\x14\x44\x65\x63oderMatchResponse\x12\x0f\n\x07matches\x18\x01 \x01(\x08\x12\r\n\x05\x65rror\x18\x02 \x01(\t\"Z\n\x0b\x44\x65\x63oderOpen\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0f\n\x07\x64\x65\x63oder\x18\x02 \x01(\t\x12)\n\x04\x63onn\x18\x03 \x01(\x0b\x32\x1b.traffic.v1.DecoderConnMeta\"y\n\x0c\x44\x65\x63oderChunk\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0b\n\x03seq\x18\x02 \x01(\x04\x12\x13\n\x0b\x66rom_client\x18\x03 \x01(\x08\x12\x0c\n\x04\x64\x61ta\x18\x04 \x01(\x0c\x12\x16\n\x0ets_unix_micros\x18\x05 \x01(\x03\x12\x10\n\x08ws_frame\x18\x06 \x01(\t\",\n\x0c\x44\x65\x63oderClose\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0b\n\x03seq\x18\x02 \x01(\x04\"\x94\x01\n\rDecodeRequest\x12\'\n\x04open\x18\x01 \x01(\x0b\x32\x17.traffic.v1.DecoderOpenH\x00\x12)\n\x05\x63hunk\x18\x02 \x01(\x0b\x32\x18.traffic.v1.DecoderChunkH\x00\x12)\n\x05\x63lose\x18\x03 \x01(\x0b\x32\x18.traffic.v1.DecoderCloseH\x00\x42\x04\n\x02op\"\xcb\x01\n\x0e\x44\x65\x63oderMessage\x12\x13\n\x0b\x66rom_client\x18\x01 \x01(\x08\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\x12\x14\n\x0c\x63ontent_type\x18\x03 \x01(\t\x12\x16\n\x0ets_unix_micros\x18\x04 \x01(\x03\x12\x36\n\x06\x66ields\x18\x05 \x03(\x0b\x32&.traffic.v1.DecoderMessage.FieldsEntry\x1a-\n\x0b\x46ieldsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"k\n\x0e\x44\x65\x63odeResponse\x12\x0f\n\x07\x63onn_id\x18\x01 \x01(\t\x12\x0b\n\x03seq\x18\x02 \x01(\x04\x12,\n\x08messages\x18\x03 \x03(\x0b\x32\x1a.traffic.v1.DecoderMessage\x12\r\n\x05\x65rror\x18\x04 \x01(\t\"n\n\x15\x44\x65\x63oderReloadResponse\x12%\n\x04list\x18\x01 \x01(\x0b\x32\x17.traffic.v1.DecoderList\x12.\n\x05stale\x18\x02 \x03(\x0b\x32\x1f.traffic.v1.DecoderRegistration\"K\n\x15ReloadDecodersRequest\x12\x0f\n\x07restart\x18\x01 \x01(\x08\x12\x0f\n\x07version\x18\x02 \x01(\t\x12\x10\n\x08\x61\x63tivate\x18\x03 \x01(\x08*G\n\x10\x44\x65\x63oderTransport\x12\x19\n\x15\x44\x45\x43ODER_TRANSPORT_TCP\x10\x00\x12\x18\n\x14\x44\x45\x43ODER_TRANSPORT_WS\x10\x01*J\n\x10\x44\x65\x63oderMatchMode\x12\x1a\n\x16\x44\x45\x43ODER_MATCH_MODE_ANY\x10\x00\x12\x1a\n\x16\x44\x45\x43ODER_MATCH_MODE_ALL\x10\x01\x32\xab\x02\n\x0e\x44\x65\x63oderService\x12\x41\n\x0cListDecoders\x12\x18.traffic.v1.DecoderEmpty\x1a\x17.traffic.v1.DecoderList\x12J\n\x05Match\x12\x1f.traffic.v1.DecoderMatchRequest\x1a .traffic.v1.DecoderMatchResponse\x12\x43\n\x06\x44\x65\x63ode\x12\x19.traffic.v1.DecodeRequest\x1a\x1a.traffic.v1.DecodeResponse(\x01\x30\x01\x12\x45\n\x06Reload\x12\x18.traffic.v1.DecoderEmpty\x1a!.traffic.v1.DecoderReloadResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -33,10 +33,10 @@ if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
   _globals['_DECODERMESSAGE_FIELDSENTRY']._loaded_options = None
   _globals['_DECODERMESSAGE_FIELDSENTRY']._serialized_options = b'8\001'
-  _globals['_DECODERTRANSPORT']._serialized_start=2250
-  _globals['_DECODERTRANSPORT']._serialized_end=2321
-  _globals['_DECODERMATCHMODE']._serialized_start=2323
-  _globals['_DECODERMATCHMODE']._serialized_end=2397
+  _globals['_DECODERTRANSPORT']._serialized_start=2224
+  _globals['_DECODERTRANSPORT']._serialized_end=2295
+  _globals['_DECODERMATCHMODE']._serialized_start=2297
+  _globals['_DECODERMATCHMODE']._serialized_end=2371
   _globals['_DECODEREMPTY']._serialized_start=40
   _globals['_DECODEREMPTY']._serialized_end=54
   _globals['_DECODERNAME']._serialized_start=56
@@ -54,29 +54,29 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_DECODERDIAGNOSTIC']._serialized_start=847
   _globals['_DECODERDIAGNOSTIC']._serialized_end=979
   _globals['_DECODERLIST']._serialized_start=982
-  _globals['_DECODERLIST']._serialized_end=1190
-  _globals['_DECODERMATCHREQUEST']._serialized_start=1192
-  _globals['_DECODERMATCHREQUEST']._serialized_end=1273
-  _globals['_DECODERMATCHRESPONSE']._serialized_start=1275
-  _globals['_DECODERMATCHRESPONSE']._serialized_end=1329
-  _globals['_DECODEROPEN']._serialized_start=1331
-  _globals['_DECODEROPEN']._serialized_end=1421
-  _globals['_DECODERCHUNK']._serialized_start=1423
-  _globals['_DECODERCHUNK']._serialized_end=1544
-  _globals['_DECODERCLOSE']._serialized_start=1546
-  _globals['_DECODERCLOSE']._serialized_end=1590
-  _globals['_DECODEREQUEST']._serialized_start=1593
-  _globals['_DECODEREQUEST']._serialized_end=1741
-  _globals['_DECODERMESSAGE']._serialized_start=1744
-  _globals['_DECODERMESSAGE']._serialized_end=1947
-  _globals['_DECODERMESSAGE_FIELDSENTRY']._serialized_start=1902
-  _globals['_DECODERMESSAGE_FIELDSENTRY']._serialized_end=1947
-  _globals['_DECODERESPONSE']._serialized_start=1949
-  _globals['_DECODERESPONSE']._serialized_end=2056
-  _globals['_DECODERRELOADRESPONSE']._serialized_start=2058
-  _globals['_DECODERRELOADRESPONSE']._serialized_end=2168
-  _globals['_RELOADDECODERSREQUEST']._serialized_start=2170
-  _globals['_RELOADDECODERSREQUEST']._serialized_end=2248
-  _globals['_DECODERSERVICE']._serialized_start=2400
-  _globals['_DECODERSERVICE']._serialized_end=2699
+  _globals['_DECODERLIST']._serialized_end=1167
+  _globals['_DECODERMATCHREQUEST']._serialized_start=1169
+  _globals['_DECODERMATCHREQUEST']._serialized_end=1250
+  _globals['_DECODERMATCHRESPONSE']._serialized_start=1252
+  _globals['_DECODERMATCHRESPONSE']._serialized_end=1306
+  _globals['_DECODEROPEN']._serialized_start=1308
+  _globals['_DECODEROPEN']._serialized_end=1398
+  _globals['_DECODERCHUNK']._serialized_start=1400
+  _globals['_DECODERCHUNK']._serialized_end=1521
+  _globals['_DECODERCLOSE']._serialized_start=1523
+  _globals['_DECODERCLOSE']._serialized_end=1567
+  _globals['_DECODEREQUEST']._serialized_start=1570
+  _globals['_DECODEREQUEST']._serialized_end=1718
+  _globals['_DECODERMESSAGE']._serialized_start=1721
+  _globals['_DECODERMESSAGE']._serialized_end=1924
+  _globals['_DECODERMESSAGE_FIELDSENTRY']._serialized_start=1879
+  _globals['_DECODERMESSAGE_FIELDSENTRY']._serialized_end=1924
+  _globals['_DECODERESPONSE']._serialized_start=1926
+  _globals['_DECODERESPONSE']._serialized_end=2033
+  _globals['_DECODERRELOADRESPONSE']._serialized_start=2035
+  _globals['_DECODERRELOADRESPONSE']._serialized_end=2145
+  _globals['_RELOADDECODERSREQUEST']._serialized_start=2147
+  _globals['_RELOADDECODERSREQUEST']._serialized_end=2222
+  _globals['_DECODERSERVICE']._serialized_start=2374
+  _globals['_DECODERSERVICE']._serialized_end=2673
 # @@protoc_insertion_point(module_scope)

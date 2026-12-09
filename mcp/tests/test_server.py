@@ -71,12 +71,12 @@ def test_capture_tools_appear_once_writes_are_enabled():
             "stop_capture", "rename_session", "list_decoders", "reload_decoders"} <= names
 
 
-def test_decoder_tools_preserve_descriptors_diagnostics_and_runtime(monkeypatch):
+def test_decoder_tools_preserve_descriptors_diagnostics_and_version(monkeypatch):
     import asyncio
     from traffic.v1 import decoder_pb2 as dp
 
     result = dp.DecoderList(
-        api_version=1, running=True, runtime_id="runtime-a", generation="gen-1",
+        api_version=1, running=True, version="0.4.0+gaaa",
         status="configuration changed; sync required",
         decoders=[dp.DecoderDescriptor(name="xmpp", source="local:xmpp.py",
                     match=[dp.DecoderMatchRules(host=["example.test"], needs_rpc=True)]),
@@ -98,8 +98,8 @@ def test_decoder_tools_preserve_descriptors_diagnostics_and_runtime(monkeypatch)
     fake = Fake()
     monkeypatch.setattr(S, "client", lambda: fake)
     out = asyncio.run(S.list_decoders())
-    assert out["runtime_id"] == "runtime-a" and out["running"] is True
-    assert out["generation"] == "gen-1" and "sync required" in out["status"]
+    assert out["version"] == "0.4.0+gaaa" and out["running"] is True
+    assert "sync required" in out["status"]
     assert [d["name"] for d in out["decoders"]] == ["xmpp", "xmpp"]
     assert out["decoders"][0].get("transport", "DECODER_TRANSPORT_TCP") == "DECODER_TRANSPORT_TCP"
     assert out["decoders"][1]["transport"] == "DECODER_TRANSPORT_WS"
@@ -107,8 +107,8 @@ def test_decoder_tools_preserve_descriptors_diagnostics_and_runtime(monkeypatch)
     assert out["decoders"][0]["match"][0]["needs_rpc"] is True
     assert out["decoders"][1]["match"][0]["combine"] == "DECODER_MATCH_MODE_ALL"
     assert out["diagnostics"][0]["error"] == "import failed"
-    assert asyncio.run(S.reload_decoders(True, "runtime-a", True)) == out
-    assert fake.request == {"restart": True, "runtime_id": "runtime-a", "activate": True}
+    assert asyncio.run(S.reload_decoders(True, "0.4.0+gaaa", True)) == out
+    assert fake.request == {"restart": True, "version": "0.4.0+gaaa", "activate": True}
 
 
 def test_decoder_tool_does_not_hide_gateway_errors(monkeypatch):

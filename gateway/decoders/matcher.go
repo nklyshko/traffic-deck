@@ -190,23 +190,23 @@ func NeedsClientBytes(m ConnMeta) bool {
 		if d.Transport() != m.Transport {
 			continue
 		}
-		needsBytes, matched := false, false
+		matched, canMatchWithBytes, wantsPeek := false, false, false
 		for _, r := range d.registration.Descriptor.Match {
 			switch ruleClientBytesState(r, m) {
 			case ruleMatched:
 				matched = true
 			case ruleNeedsBytes:
-				needsBytes = true
+				canMatchWithBytes = true
+				if r.PeekBytes > 0 {
+					wantsPeek = true
+				}
 			}
-			if matched {
-				break
-			}
-		}
-		if needsBytes {
-			return true
 		}
 		if matched {
-			return false
+			return wantsPeek
+		}
+		if canMatchWithBytes {
+			return true
 		}
 	}
 	return false

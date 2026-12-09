@@ -18,27 +18,48 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/nklyshko/traffic-deck/gateway/internal/install"
 	"golang.org/x/sys/unix"
 )
 
-// Workspace is bound to an executable-selected install or checkout, never cwd.
-type Workspace struct{ home, checkout, prefix string }
+// Status describes the decoder environment selection state.
+type Status string
 
-func New(home, checkout, prefix string) *Workspace {
+const (
+	StatusBuiltin      Status = "builtin"
+	StatusReady        Status = "ready"
+	StatusPending      Status = "pending"
+	StatusSyncRequired Status = "sync-required"
+	StatusUnavailable  Status = "unavailable"
+)
+
+// Workspace is bound to an executable-selected install or checkout, never cwd.
+type Workspace struct {
+	home     string
+	checkout string
+	prefix   string
+	version  string
+}
+
+func New(home, checkout, prefix string, version ...string) *Workspace {
 	if prefix != "" {
 		checkout = ""
 	}
-	return &Workspace{home: home, checkout: checkout, prefix: prefix}
+	v := ""
+	if len(version) > 0 {
+		v = version[0]
+	}
+	return &Workspace{home: home, checkout: checkout, prefix: prefix, version: v}
 }
 
 // Launch describes selection, not activation of a live gateway.
 type Launch struct {
 	Argv        []string `json:"argv"`
-	RuntimeID   string   `json:"runtime_id"`
-	Generation  string   `json:"generation"`
-	Status      string   `json:"status"`
+	Version     string   `json:"version"`
+	EnvID       string   `json:"env_id,omitempty"`
+	Status      Status   `json:"status"`
 	DesiredHash string   `json:"desired_hash"`
-	ActiveHash  string   `json:"active_hash"`
+	ActiveHash  string   `json:"active_hash,omitempty"`
 	Diagnostics []string `json:"diagnostics,omitempty"`
 }
 
@@ -49,6 +70,7 @@ type declarations struct {
 }
 
 func (d declarations) hash() string { b, _ := json.Marshal(d); return digest(b) }
+
 func declarationState(d declarations) (desired, editable string, err error) {
 	var parts []string
 	for _, path := range d.Editable {
@@ -66,11 +88,44 @@ func declarationState(d declarations) (desired, editable string, err error) {
 	editable = digest([]byte(strings.Join(parts, "\x00")))
 	return stateHash(d, editable), editable, nil
 }
+
 func stateHash(d declarations, editable string) string {
 	return digest([]byte(d.hash() + "\x00" + editable))
 }
-func (d declarations) custom() bool { return len(d.Packages)+len(d.Dependencies)+len(d.Editable) > 0 }
-func digest(b []byte) string        { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func (d declarations) custom() bool {
+	return len(d.Packages)+len(d.Dependencies)+len(d.Editable) > 0
+}
+
+func digest(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+func (w *Workspace) buildVersion() string {
+	if w.version != "" {
+		return w.version
+	}
+	if w.prefix != "" {
+		var info install.Info
+		if _, err := toml.DecodeFile(filepath.Join(w.prefix, "install.toml"), &info); err == nil {
+			if info.Version != "" {
+				return info.Version
+			}
+		}
+	}
+	return install.Version()
+}
+
+func (w *Workspace) envRoot() string {
+	if w.prefix == "" && w.checkout != "" {
+		return filepath.Join(w.checkout, ".decoder-build", "decoder-env")
+	}
+	if w.home == "" {
+		return ""
+	}
+	return filepath.Join(w.home, "decoder-env")
+}
 
 // A clean checkout has no host interpreter yet. Only explicit Sync may prepare it;
 // Select and installed startup never provision Python environments.
@@ -99,6 +154,7 @@ func (w *Workspace) python() string {
 	}
 	return ""
 }
+
 func command(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
@@ -111,22 +167,7 @@ func command(ctx context.Context, dir string, env []string, name string, args ..
 	}
 	return out, nil
 }
-func (w *Workspace) abi(ctx context.Context) (string, error) {
-	p := w.python()
-	if p == "" {
-		return "", errors.New("no selected TrafficDeck install or checkout")
-	}
-	out, err := command(ctx, "", nil, p, "-I", "-c", `import json,sys,sysconfig; print(json.dumps([sys.implementation.name,sys.implementation.cache_tag,sysconfig.get_config_var("SOABI"),sysconfig.get_platform(),list(sys.version_info[:3])]))`)
-	if err != nil {
-		return "", fmt.Errorf("prepared decoder host Python unavailable: %w", err)
-	}
-	var identity []any
-	if err = json.Unmarshal(out, &identity); err != nil || len(identity) < 4 {
-		return "", errors.New("invalid Python ABI response")
-	}
-	normalized, _ := json.Marshal(identity)
-	return string(normalized), nil
-}
+
 func readConfig(home string) (map[string]any, declarations, error) {
 	raw := map[string]any{}
 	var d declarations
@@ -250,84 +291,105 @@ func (w *Workspace) Add(ctx context.Context, spec string, editable bool) (Launch
 	return w.Sync(ctx, false)
 }
 
-// Select performs no builds, downloads or writes, even when a sync is required.
-func (w *Workspace) Select(ctx context.Context) (Launch, error) {
-	_, d, err := readConfig(w.home)
-	if err != nil {
-		return Launch{}, err
+var safeID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+type activeState struct {
+	EnvID              string `toml:"env_id"`
+	TrafficDeckVersion string `toml:"trafficdeck_version"`
+	SourceDigest       string `toml:"source_digest,omitempty"`
+	DesiredHash        string `toml:"desired_hash"`
+}
+
+func (w *Workspace) devSourceDigest() (string, error) {
+	if w.prefix != "" || w.checkout == "" {
+		return "", nil
 	}
-	desired, _, err := declarationState(d)
-	if err != nil {
-		return Launch{Status: "unavailable"}, err
+	_, source, err := w.sourceFiles(hostPackages)
+	return source, err
+}
+
+func (w *Workspace) builtinLaunch(ver, desired string, status Status, diagnostics ...string) (Launch, error) {
+	result := Launch{Version: ver, DesiredHash: desired, Status: status, Diagnostics: diagnostics}
+	if w.python() == "" {
+		result.Status = StatusUnavailable
+		return result, errors.New("no selected TrafficDeck install or checkout")
 	}
-	result := Launch{DesiredHash: desired}
-	artifacts, source, err := w.artifacts(ctx, false, hostPackages)
-	if err != nil {
-		result.Status = "unavailable"
-		return result, err
-	}
-	abi, err := w.abi(ctx)
-	if err != nil {
-		result.Status = "unavailable"
-		return result, err
-	}
-	result.RuntimeID = runtimeID(artifacts, abi, source)
-	root := filepath.Join(w.home, "decoder-runtimes", result.RuntimeID)
-	var active activePointer
-	err = os.ErrNotExist
-	if w.home != "" {
-		_, err = toml.DecodeFile(filepath.Join(root, "active.toml"), &active)
-	}
-	if err == nil {
-		if !safeID.MatchString(active.Generation) {
-			result.Status = "unavailable"
-			return result, errors.New("invalid active decoder generation")
-		}
-		path := filepath.Join(root, "generations", active.Generation)
-		var meta generationMetadata
-		if _, err = toml.DecodeFile(filepath.Join(path, "generation.toml"), &meta); err != nil {
-			result.Status = "unavailable"
-			return result, fmt.Errorf("selected decoder generation unavailable: %w", err)
-		}
-		if meta.RuntimeID != result.RuntimeID || meta.Generation != active.Generation {
-			result.Status = "unavailable"
-			return result, errors.New("selected decoder generation identity mismatch")
-		}
-		if err = validateGeneration(path, meta, artifacts); err != nil {
-			result.Status = "unavailable"
-			return result, fmt.Errorf("selected decoder generation unavailable: %w", err)
-		}
-		python := filepath.Join(path, ".venv", "bin", "python")
-		if err = executable(python); err != nil {
-			result.Status = "unavailable"
-			return result, fmt.Errorf("selected decoder generation unavailable: %w", err)
-		}
-		result.Argv = []string{python, "-I", "-m", "trafficdeck_decoders.host"}
-		result.Generation = active.Generation
-		result.ActiveHash = meta.DesiredHash
-		result.Status = "ready"
-		if result.DesiredHash != result.ActiveHash {
-			result.Status = "pending"
-		}
-		return result, nil
-	}
-	if !os.IsNotExist(err) {
-		result.Status = "unavailable"
-		return result, err
-	}
-	if err = executable(w.python()); err != nil {
-		result.Status = "unavailable"
+	if err := executable(w.python()); err != nil {
+		result.Status = StatusUnavailable
 		return result, err
 	}
 	result.Argv = []string{w.python(), "-I", "-m", "trafficdeck_decoders.host"}
-	result.Status = "builtin"
-	if d.custom() {
-		result.Status = "sync-required"
-		result.Diagnostics = []string{"configured decoder packages need an explicit sync for this runtime; using built-ins only"}
-	}
 	return result, nil
 }
-func (w *Workspace) Status(ctx context.Context) (Launch, error) { return w.Select(ctx) }
+
+// Select performs no builds, downloads, Python invocations, or writes.
+func (w *Workspace) Select(_ context.Context) (Launch, error) {
+	_, d, err := readConfig(w.home)
+	if err != nil {
+		return Launch{Status: StatusUnavailable}, err
+	}
+	desired, _, err := declarationState(d)
+	if err != nil {
+		return Launch{Status: StatusUnavailable}, err
+	}
+	ver := w.buildVersion()
+	sourceDigest, err := w.devSourceDigest()
+	if err != nil {
+		return Launch{Version: ver, DesiredHash: desired, Status: StatusUnavailable}, err
+	}
+	root := w.envRoot()
+	var active activeState
+	activeErr := os.ErrNotExist
+	if root != "" {
+		_, activeErr = toml.DecodeFile(filepath.Join(root, "active.toml"), &active)
+	}
+	if activeErr == nil {
+		if !safeID.MatchString(active.EnvID) {
+			return Launch{Version: ver, DesiredHash: desired, Status: StatusUnavailable},
+				errors.New("invalid active decoder environment pointer")
+		}
+		if active.TrafficDeckVersion != ver {
+			if !d.custom() {
+				return w.builtinLaunch(ver, desired, StatusBuiltin)
+			}
+			return w.builtinLaunch(ver, desired, StatusSyncRequired,
+				fmt.Sprintf("decoder environment was built for TrafficDeck %s (current: %s); run trafficdeck decoders sync", active.TrafficDeckVersion, ver))
+		}
+		if sourceDigest != "" && active.SourceDigest != sourceDigest {
+			if !d.custom() {
+				return w.builtinLaunch(ver, desired, StatusBuiltin)
+			}
+			return w.builtinLaunch(ver, desired, StatusSyncRequired,
+				"first-party decoder sources changed; run trafficdeck decoders sync")
+		}
+		python := filepath.Join(root, "envs", active.EnvID, ".venv", "bin", "python")
+		if err := executable(python); err != nil {
+			return Launch{Version: ver, EnvID: active.EnvID, DesiredHash: desired, Status: StatusUnavailable},
+				fmt.Errorf("selected decoder environment unavailable: %w", err)
+		}
+		status := StatusReady
+		if desired != active.DesiredHash {
+			status = StatusPending
+		}
+		return Launch{
+			Argv:        []string{python, "-I", "-m", "trafficdeck_decoders.host"},
+			Version:     ver,
+			EnvID:       active.EnvID,
+			Status:      status,
+			DesiredHash: desired,
+			ActiveHash:  active.DesiredHash,
+		}, nil
+	}
+	if !os.IsNotExist(activeErr) {
+		return Launch{Version: ver, DesiredHash: desired, Status: StatusUnavailable}, activeErr
+	}
+	if d.custom() {
+		return w.builtinLaunch(ver, desired, StatusSyncRequired,
+			"configured decoder packages need an explicit sync; using built-in host only")
+	}
+	return w.builtinLaunch(ver, desired, StatusBuiltin)
+}
+
 func executable(path string) error {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -339,93 +401,54 @@ func executable(path string) error {
 	return nil
 }
 
-var safeID = regexp.MustCompile(`^[a-f0-9]{32}$`)
-
-type activePointer struct {
-	Generation string `toml:"generation"`
-}
-type generationMetadata struct {
-	RuntimeID    string       `toml:"runtime_id"`
-	Generation   string       `toml:"generation"`
-	DesiredHash  string       `toml:"desired_hash"`
-	LockHash     string       `toml:"lock_sha256"`
-	ProjectHash  string       `toml:"project_sha256"`
-	EditableHash string       `toml:"editable_metadata_sha256"`
-	PythonABI    string       `toml:"python_abi"`
-	SourceDigest string       `toml:"source_digest"`
-	Requested    declarations `toml:"requested"`
-	Artifacts    []Wheel      `toml:"artifacts"`
-}
-
-func validateGeneration(dir string, meta generationMetadata, expected []Wheel) error {
-	b, err := os.ReadFile(filepath.Join(dir, "uv.lock"))
-	if err != nil {
-		return err
-	}
-	if digest(b) != meta.LockHash || stateHash(meta.Requested, meta.EditableHash) != meta.DesiredHash {
-		return errors.New("generation metadata or lock checksum mismatch")
-	}
-	b, err = os.ReadFile(filepath.Join(dir, "pyproject.toml"))
-	if err != nil {
-		return err
-	}
-	if digest(b) != meta.ProjectHash {
-		return errors.New("generation project checksum mismatch")
-	}
-	actual, err := wheelsAt(filepath.Join(dir, "wheels"), hostPackages)
-	if err != nil {
-		return err
-	}
-	if runtimeID(actual, "", "") != runtimeID(expected, "", "") || runtimeID(meta.Artifacts, "", "") != runtimeID(expected, "", "") {
-		return errors.New("generation first-party artifact checksum mismatch")
-	}
-	return nil
-}
-
-func runtimeID(wheels []Wheel, abi, source string) string {
-	parts := []string{abi, source}
-	for _, a := range wheels {
-		parts = append(parts, a.Name, a.Version, a.SHA256)
-	}
-	return digest([]byte(strings.Join(parts, "\x00")))
-}
-
-// Sync builds at final paths; only the atomic pointer write can change selection.
+// Sync builds a new environment at its final path, probes discovery, atomically
+// updates active.toml, and prunes older environments (keeping at most the previous
+// active one for any still-running host). When [decoders] is empty, Sync is a no-op
+// (or removes an obsolete active.toml to return to the prebuilt host).
 func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
-	if w.home == "" {
-		return Launch{}, errors.New("decoder workspace requires a home directory")
-	}
 	if w.prefix == "" && w.checkout != "" {
 		if err := w.prepareDevHost(ctx); err != nil {
 			return Launch{}, err
 		}
 	}
+	_, d, err := readConfig(w.home)
+	if err != nil {
+		return Launch{}, err
+	}
+	root := w.envRoot()
+	if !d.custom() {
+		return w.syncEmpty(ctx, root)
+	}
+	if root == "" {
+		return Launch{}, errors.New("decoder workspace requires a home directory")
+	}
+	if executable(w.python()) != nil {
+		return Launch{}, fmt.Errorf("prepared decoder host Python unavailable: %s", w.python())
+	}
 	artifacts, source, err := w.artifacts(ctx, true, hostPackages)
 	if err != nil {
 		return Launch{}, err
 	}
-	abi, err := w.abi(ctx)
-	if err != nil {
-		return Launch{}, err
-	}
-	id := runtimeID(artifacts, abi, source)
-	root := filepath.Join(w.home, "decoder-runtimes", id)
+	ver := w.buildVersion()
 	unlock, err := lock(ctx, filepath.Join(root, "sync.lock"))
 	if err != nil {
 		return Launch{}, err
 	}
 	defer unlock()
-	_, d, err := readConfig(w.home)
+	_, d, err = readConfig(w.home)
 	if err != nil {
 		return Launch{}, err
 	}
-	desired, editableHash, err := declarationState(d)
+	if !d.custom() {
+		return w.clearActiveLocked(ctx, root)
+	}
+	desired, _, err := declarationState(d)
 	if err != nil {
 		return Launch{}, err
 	}
 	if !update {
 		selected, selectErr := w.Select(ctx)
-		if selectErr == nil && selected.RuntimeID == id && selected.Generation != "" && selected.Status == "ready" && selected.DesiredHash == desired {
+		if selectErr == nil && selected.EnvID != "" && selected.Status == StatusReady && selected.DesiredHash == desired {
 			return selected, nil
 		}
 	}
@@ -433,12 +456,12 @@ func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
 	if _, err = rand.Read(nonce); err != nil {
 		return Launch{}, err
 	}
-	gen := hex.EncodeToString(nonce)
-	dir := filepath.Join(root, "generations", gen)
+	envID := hex.EncodeToString(nonce)
+	dir := filepath.Join(root, "envs", envID)
 	if err = os.MkdirAll(filepath.Join(dir, "wheels"), 0700); err != nil {
 		return Launch{}, err
 	}
-	// Failed generations are disposable; the active one is never touched or removed.
+	// Failed builds are disposable; the active environment is never touched or removed.
 	success := false
 	defer func() {
 		if !success {
@@ -450,27 +473,31 @@ func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
 			return Launch{}, err
 		}
 	}
-	project, err := project(d, artifacts)
+	proj, err := project(d, artifacts)
 	if err != nil {
 		return Launch{}, err
 	}
-	if err = writeTOML(filepath.Join(dir, "pyproject.toml"), project); err != nil {
+	if err = writeTOML(filepath.Join(dir, "pyproject.toml"), proj); err != nil {
 		return Launch{}, err
 	}
-	var active activePointer
-	if _, err = toml.DecodeFile(filepath.Join(root, "active.toml"), &active); err == nil {
-		if !safeID.MatchString(active.Generation) {
-			return Launch{}, errors.New("invalid active decoder generation")
-		}
-		if err = copyFile(filepath.Join(root, "generations", active.Generation, "uv.lock"), filepath.Join(dir, "uv.lock")); err != nil {
-			return Launch{}, fmt.Errorf("preserve selected lock: %w", err)
+	var prev activeState
+	prevID := ""
+	if _, err = toml.DecodeFile(filepath.Join(root, "active.toml"), &prev); err == nil {
+		if safeID.MatchString(prev.EnvID) {
+			prevID = prev.EnvID
+			prevLock := filepath.Join(root, "envs", prevID, "uv.lock")
+			if _, statErr := os.Stat(prevLock); statErr == nil {
+				if err = copyFile(prevLock, filepath.Join(dir, "uv.lock")); err != nil {
+					return Launch{}, fmt.Errorf("preserve selected lock: %w", err)
+				}
+			}
 		}
 	} else if !os.IsNotExist(err) {
 		return Launch{}, err
 	}
 	args := []string{"sync", "--python", w.python(), "--no-python-downloads"}
 	if update {
-		args = append(args, "--upgrade")
+		args = append(args, "--upgrade", "--refresh")
 	}
 	env := []string{"UV_PROJECT_ENVIRONMENT=" + filepath.Join(dir, ".venv"), "UV_PYTHON_DOWNLOADS=never", "UV_NO_SOURCES=false"}
 	if _, err = command(ctx, dir, env, "uv", args...); err != nil {
@@ -483,7 +510,7 @@ func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
 	if _, err = command(ctx, dir, env, "uv", "pip", "check", "--python", python); err != nil {
 		return Launch{}, err
 	}
-	out, err := command(ctx, dir, append(env, "TRAFFIC_DECK_HOME="+w.home, "DECODER_RUNTIME_ID="+id, "DECODER_GENERATION="+gen), python, "-I", "-m", "trafficdeck_decoders.host", "--probe")
+	out, err := command(ctx, dir, append(env, "TRAFFIC_DECK_HOME="+w.home, "TRAFFICDECK_VERSION="+ver), python, "-I", "-m", "trafficdeck_decoders.host", "--probe")
 	if err != nil {
 		return Launch{}, fmt.Errorf("decoder discovery probe: %w", err)
 	}
@@ -500,24 +527,67 @@ func (w *Workspace) Sync(ctx context.Context, update bool) (Launch, error) {
 	if len(probe.Diagnostics) > 0 {
 		return Launch{}, fmt.Errorf("decoder discovery probe diagnostics: %s", out)
 	}
-	lockBytes, err := os.ReadFile(filepath.Join(dir, "uv.lock"))
-	if err != nil {
-		return Launch{}, err
+	next := activeState{
+		EnvID:              envID,
+		TrafficDeckVersion: ver,
+		SourceDigest:       source,
+		DesiredHash:        desired,
 	}
-	projectBytes, err := os.ReadFile(filepath.Join(dir, "pyproject.toml"))
-	if err != nil {
-		return Launch{}, err
-	}
-	meta := generationMetadata{RuntimeID: id, Generation: gen, DesiredHash: desired, LockHash: digest(lockBytes), ProjectHash: digest(projectBytes), EditableHash: editableHash, PythonABI: abi, SourceDigest: source, Requested: d, Artifacts: artifacts}
-	if err = writeTOML(filepath.Join(dir, "generation.toml"), meta); err != nil {
-		return Launch{}, err
-	}
-	if err = writeTOML(filepath.Join(root, "active.toml"), activePointer{Generation: gen}); err != nil {
+	if err = writeTOML(filepath.Join(root, "active.toml"), next); err != nil {
 		return Launch{}, err
 	}
 	success = true
-	return Launch{Argv: []string{python, "-I", "-m", "trafficdeck_decoders.host"}, RuntimeID: id, Generation: gen, Status: "ready", DesiredHash: desired, ActiveHash: desired}, nil
+	pruneOldEnvs(filepath.Join(root, "envs"), envID, prevID)
+	return Launch{
+		Argv:        []string{python, "-I", "-m", "trafficdeck_decoders.host"},
+		Version:     ver,
+		EnvID:       envID,
+		Status:      StatusReady,
+		DesiredHash: desired,
+		ActiveHash:  desired,
+	}, nil
 }
+
+func (w *Workspace) syncEmpty(ctx context.Context, root string) (Launch, error) {
+	if root != "" {
+		if _, err := os.Stat(filepath.Join(root, "active.toml")); err == nil {
+			unlock, lockErr := lock(ctx, filepath.Join(root, "sync.lock"))
+			if lockErr != nil {
+				return Launch{}, lockErr
+			}
+			defer unlock()
+			return w.clearActiveLocked(ctx, root)
+		}
+	}
+	return w.Select(ctx)
+}
+
+func (w *Workspace) clearActiveLocked(ctx context.Context, root string) (Launch, error) {
+	var prev activeState
+	_, _ = toml.DecodeFile(filepath.Join(root, "active.toml"), &prev)
+	if err := os.Remove(filepath.Join(root, "active.toml")); err != nil && !os.IsNotExist(err) {
+		return Launch{}, err
+	}
+	pruneOldEnvs(filepath.Join(root, "envs"), prev.EnvID, "")
+	return w.Select(ctx)
+}
+
+// pruneOldEnvs removes superseded environments while keeping keepA (current) and
+// keepB (immediately previous, which a still-running gateway may still execute).
+func pruneOldEnvs(envsDir, keepA, keepB string) {
+	entries, err := os.ReadDir(envsDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == keepA || name == keepB {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(envsDir, name))
+	}
+}
+
 func editableName(path string) (string, error) {
 	var p struct {
 		Project struct {
@@ -538,6 +608,7 @@ var packageName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])
 func normalize(s string) string {
 	return regexp.MustCompile(`[-_.]+`).ReplaceAllString(strings.ToLower(s), "-")
 }
+
 func project(d declarations, wheels []Wheel) (map[string]any, error) {
 	deps := append(append([]string{}, d.Packages...), d.Dependencies...)
 	sources := map[string]any{}
@@ -556,8 +627,22 @@ func project(d declarations, wheels []Wheel) (map[string]any, error) {
 		sources[name] = map[string]any{"path": path, "editable": true}
 		deps = append(deps, name)
 	}
-	return map[string]any{"project": map[string]any{"name": "trafficdeck-decoder-environment", "version": "0.0.0", "requires-python": ">=3.12", "dependencies": deps}, "tool": map[string]any{"uv": map[string]any{"package": false, "sources": sources}}}, nil
+	return map[string]any{
+		"project": map[string]any{
+			"name":            "trafficdeck-decoder-environment",
+			"version":         "0.0.0",
+			"requires-python": ">=3.12",
+			"dependencies":    deps,
+		},
+		"tool": map[string]any{
+			"uv": map[string]any{
+				"package": false,
+				"sources": sources,
+			},
+		},
+	}, nil
 }
+
 func lock(ctx context.Context, path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
@@ -583,6 +668,7 @@ func lock(ctx context.Context, path string) (func(), error) {
 		}
 	}
 }
+
 func writeTOML(path string, v any) error {
 	var b bytes.Buffer
 	if err := toml.NewEncoder(&b).Encode(v); err != nil {
@@ -590,6 +676,7 @@ func writeTOML(path string, v any) error {
 	}
 	return atomicWrite(path, b.Bytes(), 0600)
 }
+
 func atomicWrite(path string, b []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -622,6 +709,7 @@ func atomicWrite(path string, b []byte, mode os.FileMode) error {
 	defer d.Close()
 	return d.Sync()
 }
+
 func copyFile(from, to string) error {
 	b, err := os.ReadFile(from)
 	if err != nil {
@@ -629,6 +717,7 @@ func copyFile(from, to string) error {
 	}
 	return atomicWrite(to, b, 0600)
 }
+
 func sortedNames(m map[string]string) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

@@ -88,6 +88,11 @@ type Ingest struct {
 	tcpStates map[string]*tcpPushState
 }
 
+const (
+	tcpPendingByteLimit  = 16 << 20
+	tcpPendingFrameLimit = 4096
+)
+
 // Matching waits for the byte peek: a name-only provisional claim could disagree
 // with an RPC matcher and leave a decoder without a session.
 type tcpPushState struct {
@@ -98,6 +103,7 @@ type tcpPushState struct {
 	sid                    string
 	decided, closed, dirty bool
 	pending                []*decode.Message
+	pendingBytes           int
 	peek                   []byte
 	err                    error
 }
@@ -182,7 +188,7 @@ func (i *Ingest) pushAnalysis(ctx context.Context, sid string) (string, error) {
 
 // Raw-TCP flows already use the TCP host session; only upgraded connections need
 // a WebSocket descriptor match on their delivered data frames.
-func (i *Ingest) recordWSMeta(pf *trafficv1.Flow, sessionID ...string) {
+func (i *Ingest) recordWSMeta(pf *trafficv1.Flow, sessionID string) {
 	if !pf.GetWebsocket() || pf.GetProtocol() == "TCP" {
 		return
 	}
@@ -208,8 +214,8 @@ func (i *Ingest) recordWSMeta(pf *trafficv1.Flow, sessionID ...string) {
 	st := i.wsStates[pf.GetId()]
 	st.flow = mergePushedFlow(st.flow, pf)
 	st.dirty = true
-	if len(sessionID) > 0 {
-		st.sid = sessionID[0]
+	if sessionID != "" {
+		st.sid = sessionID
 	}
 }
 
@@ -224,7 +230,7 @@ const (
 
 // The source re-pushes final status as TCP. Preserve a binding decoder decision
 // without re-matching, but leave undecided connections' protocol and outcome alone.
-func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID ...string) {
+func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID string) {
 	if pf.GetProtocol() != "TCP" {
 		return
 	}
@@ -244,8 +250,8 @@ func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID ...string) {
 	}
 	st.flow = mergePushedFlow(st.flow, pf)
 	st.dirty = true
-	if len(sessionID) > 0 {
-		st.sid = sessionID[0]
+	if sessionID != "" {
+		st.sid = sessionID
 	}
 }
 
@@ -275,21 +281,13 @@ func pushedConnMeta(pf *trafficv1.Flow) decoders.ConnMeta {
 	return m
 }
 
-func decoderSNI(meta decoders.ConnMeta) string {
-	for _, n := range meta.Names {
-		if n.Source == "sni" {
-			return n.Name
-		}
-	}
-	return ""
-}
-
-func pushedDecoded(pm *decode.Message, frames []decoders.Message, opcode string) []*decode.Message {
+func pushedDecoded(pm *decode.Message, frames []decoders.Message, opcode, decoderName string) []*decode.Message {
 	var out []*decode.Message
 	for _, fr := range frames {
 		out = append(out, &decode.Message{ID: uuid.NewString(), FlowID: pm.FlowID,
 			FrameNumber: pm.FrameNumber, TSUnixMicros: fr.TSUnixMicros, FromClient: fr.FromClient,
-			Opcode: opcode, Payload: fr.Payload, Raw: pm.Payload, Metadata: fr.Fields})
+			Opcode: opcode, Payload: fr.Payload, Raw: pm.Payload, Metadata: fr.Fields,
+			DecoderName: decoderName})
 	}
 	return out
 }
@@ -339,13 +337,14 @@ func (st *tcpPushState) release() []*decode.Message {
 			continue
 		}
 		frames, err := st.sess.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, "")
-		out = append(out, pushedDecoded(pm, frames, st.dec.Name())...)
+		out = append(out, pushedDecoded(pm, frames, st.dec.Name(), st.dec.Name())...)
 		if err != nil {
 			st.err = err
 			out = append(out, pm)
 		}
 	}
 	st.pending = nil
+	st.pendingBytes = 0
 	if st.dec != nil {
 		st.flow.Protocol = strings.ToUpper(st.dec.Name())
 		delete(st.flow.Metadata, connOutcomeKey)
@@ -355,18 +354,8 @@ func (st *tcpPushState) release() []*decode.Message {
 
 func (st *wsPushState) emitResults(results []decode.WSFrameResult) []*decode.Message {
 	var out []*decode.Message
-	for _, res := range results {
-		pm := res.Tag.(*decode.Message)
-		if !res.Handled {
-			out = append(out, pm)
-			continue
-		}
+	if st.state.EmitResults(st.flow, results, func(m *decode.Message) { out = append(out, m) }) {
 		st.dirty = true
-		appendPushedRaw(st.flow, pm)
-		out = append(out, pushedDecoded(pm, res.Messages, pm.Opcode)...)
-		if res.Err != nil {
-			out = append(out, pm)
-		}
 	}
 	return out
 }
@@ -377,12 +366,21 @@ func (i *Ingest) decodePushedMessage(pm *decode.Message) []*decode.Message {
 		st.dirty = true
 		appendPushedRaw(st.flow, pm)
 		st.pending = append(st.pending, pm)
+		st.pendingBytes += len(pm.Payload)
 		if !st.decided && pm.FromClient {
-			n := min(len(pm.Payload), (64<<10)-len(st.peek))
+			n := min(len(pm.Payload), decoders.MaxPeek-len(st.peek))
 			st.peek = append(st.peek, pm.Payload[:n]...)
 		}
 		var out []*decode.Message
-		if st.decided || !pm.FromClient || len(st.peek) >= min(max(decoders.MaxPeekBytes(), 1), 64<<10) {
+		waitForServerFirst := !pm.FromClient && len(st.peek) == 0 &&
+			decoders.NeedsClientBytes(st.meta) &&
+			len(st.pending) <= tcpPendingFrameLimit &&
+			st.pendingBytes <= tcpPendingByteLimit
+		needMoreClient := pm.FromClient &&
+			len(st.peek) < min(max(decoders.MaxPeekBytes(), 1), decoders.MaxPeek) &&
+			len(st.pending) <= tcpPendingFrameLimit &&
+			st.pendingBytes <= tcpPendingByteLimit
+		if st.decided || (!waitForServerFirst && !needMoreClient) {
 			out = st.release()
 		}
 		i.tcpDecMu.Unlock()
@@ -421,7 +419,7 @@ func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls 
 		}
 		if st.err != nil {
 			u := decode.DecoderFailure(st.flow, st.dec.Name(), st.err)
-			u.SNI = decoderSNI(st.meta)
+			u.SNI = st.meta.SNI()
 			failures = append(failures, u)
 		}
 		f := *st.flow
@@ -444,7 +442,7 @@ func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls 
 		}
 		if st.state.Err != nil {
 			u := decode.DecoderFailure(st.flow, st.state.Dec.Name(), st.state.Err)
-			u.SNI = decoderSNI(st.state.Meta)
+			u.SNI = st.state.Meta.SNI()
 			failures = append(failures, u)
 		}
 		f := *st.flow

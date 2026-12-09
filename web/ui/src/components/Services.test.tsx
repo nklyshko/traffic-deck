@@ -6,7 +6,7 @@ import * as api from '../lib/api'
 import type { DecoderList } from '../lib/types'
 
 const data: DecoderList = {
-  running: true, runtimeId: 'runtime-a', generation: 'gen-1', status: 'configuration changed; sync required',
+  running: true, version: '0.4.0+gaaa', status: 'configuration changed; sync required',
   decoders: [
     { name: 'xmpp', source: '<local>/xmpp.py', match: [{ host: ['example.test'], needsRpc: true }] },
     { name: 'xmpp', source: '<local>/xmpp.py', transport: 'DECODER_TRANSPORT_WS',
@@ -21,9 +21,9 @@ const render = (state: DecoderList | null, error = '', busy = false) => renderTo
 afterEach(() => vi.unstubAllGlobals())
 
 describe('decoder service settings', () => {
-  it('shows runtime, pending configuration, descriptor provenance and separate diagnostics', () => {
+  it('shows version, pending configuration, descriptor provenance and separate diagnostics', () => {
     const html = render(data)
-    for (const text of ['running', 'runtime-a', 'gen-1', 'sync required', 'xmpp', '>TCP<', '>WS<', 'WS frames: text', 'DECODER_MATCH_MODE_ALL',
+    for (const text of ['running', '0.4.0+gaaa', 'sync required', 'xmpp', '>TCP<', '>WS<', 'WS frames: text', 'DECODER_MATCH_MODE_ALL',
       'Match rules', 'example.test', 'needsRpc', 'Discovery diagnostics', 'broken', 'ImportError: &lt;missing&gt;']) expect(html).toContain(text)
     expect(html).toContain('&lt;local&gt;/xmpp.py')
     expect(html).not.toContain('<missing>')
@@ -45,12 +45,12 @@ describe('decoder service settings', () => {
     expect(render(null, '', true)).toContain('Loading decoder state')
     expect(render(null, '', true).match(/disabled=""/g)).toHaveLength(3)
     expect(render(null, 'gateway offline')).toContain('gateway offline')
-    expect(render(null, 'gateway offline')).not.toContain('No custom decoders')
+    expect(render(null, 'gateway offline')).not.toContain('No protocol decoders')
     expect(render({})).toContain('stopped')
-    expect(render({})).toContain('No custom decoders loaded.')
+    expect(render({})).toContain('No protocol decoders loaded.')
     expect(render({})).toContain('—')
     expect(render(data, 'restart failed')).toContain('Last loaded decoder state is shown.')
-    expect(render(data, 'restart failed')).toContain('runtime-a')
+    expect(render(data, 'restart failed')).toContain('0.4.0+gaaa')
   })
 })
 
@@ -66,9 +66,9 @@ describe('decoder management API', () => {
     expect(await api.reloadDecoders()).toEqual(data)
     expect(fetch).toHaveBeenLastCalledWith('/api/rpc/ReloadDecoders', expect.objectContaining({ body: '{}' }))
     fetch.mockResolvedValue(new Response(JSON.stringify(data)))
-    await api.reloadDecoders({ restart: true, runtimeId: 'runtime-a', activate: true })
+    await api.reloadDecoders({ restart: true, version: '0.4.0+gaaa', activate: true })
     expect(fetch).toHaveBeenLastCalledWith('/api/rpc/ReloadDecoders', expect.objectContaining({
-      body: JSON.stringify({ restart: true, runtimeId: 'runtime-a', activate: true }),
+      body: JSON.stringify({ restart: true, version: '0.4.0+gaaa', activate: true }),
     }))
   })
 

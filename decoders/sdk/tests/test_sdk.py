@@ -103,7 +103,11 @@ def test_peek_bytes_is_bounded_by_match_peek_limit():
     lambda: Prefix(b""), lambda: Prefix(b"a", mask=b"bb"), lambda: Prefix(b"a", offset=-1),
     lambda: Prefix(b"ab", offset=2**32 - 1), lambda: Prefix("a"),
     lambda: MatchRules(host=["https://example.com"]), lambda: MatchRules(host=["*.example.com"]),
-    lambda: MatchRules(ip_prefix=["256.1"]), lambda: MatchRules(port=[0]),
+    lambda: MatchRules(ip_prefix=["256.1"]), lambda: MatchRules(ip_prefix=["10.0.0.0/33"]),
+    lambda: MatchRules(ip_prefix=["2001:db8::/129"]), lambda: MatchRules(ip_prefix=["not-an-ip/24"]),
+    lambda: MatchRules(ip_prefix=["10.0.0.0/255.0.0.0"]), lambda: MatchRules(ip_prefix=["10.0.0.0/08"]),
+    lambda: MatchRules(ip_prefix=["10.0.0.0/8 "]), lambda: MatchRules(ip_prefix=["fe80::1%eth0/64"]),
+    lambda: MatchRules(port=[0]),
     lambda: MatchRules(port=[True]), lambda: MatchRules(combine=0),
     lambda: MatchRules(combine=True), lambda: MatchRules(combine=2), lambda: MatchRules(combine="ALL"),
     lambda: MatchRules(prefix=[b"a"]), lambda: MatchRules(peek_bytes=-1),
@@ -131,6 +135,11 @@ def test_descriptor_validation(attr, value):
     setattr(decoder, attr, value)
     with pytest.raises(ValueError):
         validate_decoder(decoder)
+
+
+def test_ip_prefix_accepts_dotted_ipv4_and_cidr():
+    rule = MatchRules(ip_prefix=["155.212", "155.212.", "155.212.3.4", "10.0.0.0/9", "10.0.0.1/24", "2001:db8::/32", "0.0.0.0/0"])
+    assert rule.ip_prefix == ("155.212", "155.212.", "155.212.3.4", "10.0.0.0/9", "10.0.0.1/24", "2001:db8::/32", "0.0.0.0/0")
 
 
 def test_match_modes_and_transport_specific_rules():

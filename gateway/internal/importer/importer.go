@@ -120,14 +120,11 @@ func Finalize(ctx context.Context, st *store.Store, engine, tsharkPath, sessionI
 	return &Result{SessionID: sessionID, FlowCount: n}, nil
 }
 
-// RedecodeCustom re-runs decode over a stored capture and inserts ONLY the custom
-// (non-HTTP) decoder output — synthetic protocol flows + their messages. Lets an
-// already-captured session be re-read by a decoder that has since been added or fixed,
-// without re-importing (and without touching the HTTP flows).
-//
-// It *replaces*: the session's existing custom-protocol flows are deleted first. Appending
-// was the old behaviour and it made the command unusable more than once — each run left
-// another copy of every MAX connection beside the last.
+// RedecodeCustom re-runs decode over a stored capture and updates custom-protocol output:
+// raw-TCP synthetic protocol flows (replaced) and WebSocket Upgrade flows whose frames
+// are (or previously were) reframed by a WebSocket decoder (messages replaced in place,
+// preserving the HTTP Upgrade flow row and its annotations). Any decoder_failed outcomes
+// are persisted to the session's undecoded index.
 //
 // engine selects the decode pipeline ("native" or "tshark"). Native matters here: it is
 // what the live capture path uses, so a session decoded live — an Android capture, whose
@@ -139,44 +136,105 @@ func RedecodeCustom(ctx context.Context, st *store.Store, engine, tsharkPath, se
 		return 0, fmt.Errorf("decode: %w", err)
 	}
 	custom := map[string]bool{}
-	protocols := make([]string, 0, len(decoders.All()))
+	var protocols []string
 	for _, d := range decoders.All() {
-		custom[strings.ToUpper(d.Name())] = true
-		protocols = append(protocols, strings.ToUpper(d.Name()))
+		proto := strings.ToUpper(d.Name())
+		if !custom[proto] {
+			custom[proto] = true
+			protocols = append(protocols, proto)
+		}
+	}
+	msgsByFlow := map[string][]*decode.Message{}
+	for _, m := range ds.Messages {
+		msgsByFlow[m.FlowID] = append(msgsByFlow[m.FlowID], m)
 	}
 	var flows []*decode.Flow
-	keep := map[string]bool{}
+	var msgs []*decode.Message
+	var wsFlows []*decode.Flow
 	for _, f := range ds.Flows {
 		if custom[f.Protocol] {
 			flows = append(flows, f)
-			keep[f.ID] = true
+			msgs = append(msgs, msgsByFlow[f.ID]...)
+		} else if f.Websocket {
+			wsFlows = append(wsFlows, f)
 		}
 	}
-	var msgs []*decode.Message
-	for _, m := range ds.Messages {
-		if keep[m.FlowID] {
-			msgs = append(msgs, m)
+	if len(flows) > 0 {
+		if n, err := st.DeleteCustomProtocolFlows(ctx, sessionID, protocols); err != nil {
+			return 0, fmt.Errorf("replace previous custom flows: %w", err)
+		} else if n > 0 {
+			log.Printf("redecode: replacing %d previously decoded custom-protocol flow(s)", n)
+		}
+		analysisID := uuid.NewString()
+		if err := st.CreateAnalysis(ctx, store.NewAnalysis{ID: analysisID, SessionID: sessionID, Engine: decode.EngineDecoders}); err != nil {
+			return 0, fmt.Errorf("create analysis: %w", err)
+		}
+		if _, err := st.InsertFlows(ctx, sessionID, analysisID, flows); err != nil {
+			return 0, fmt.Errorf("insert flows: %w", err)
+		}
+		if _, err := st.InsertMessages(ctx, sessionID, msgs); err != nil {
+			return 0, fmt.Errorf("insert custom messages: %w", err)
 		}
 	}
-	if len(flows) == 0 {
-		return 0, nil
+
+	reframedWS := 0
+	if len(wsFlows) > 0 {
+		existing, err := st.ListWSFlowRefs(ctx, sessionID)
+		if err != nil {
+			return 0, fmt.Errorf("list existing ws flows: %w", err)
+		}
+		used := make([]bool, len(existing))
+		for _, f := range wsFlows {
+			idx := matchWSFlowRef(existing, used, f)
+			if idx < 0 {
+				continue
+			}
+			used[idx] = true
+			fMsgs := msgsByFlow[f.ID]
+			freshDecoded := f.Error != ""
+			for _, m := range fMsgs {
+				if m.DecoderName != "" {
+					freshDecoded = true
+					break
+				}
+			}
+			if !freshDecoded && !existing[idx].HadDecoded {
+				continue
+			}
+			if err := st.ReplaceFlowMessages(ctx, sessionID, existing[idx].ID, fMsgs, f.RequestBody, f.ResponseBody, f.Error); err != nil {
+				return 0, fmt.Errorf("replace ws messages for %s: %w", existing[idx].ID, err)
+			}
+			reframedWS++
+		}
 	}
-	if n, err := st.DeleteCustomProtocolFlows(ctx, sessionID, protocols); err != nil {
-		return 0, fmt.Errorf("replace previous custom flows: %w", err)
-	} else if n > 0 {
-		log.Printf("redecode: replacing %d previously decoded custom-protocol flow(s)", n)
+
+	var failures []*decode.UndecodedConn
+	for _, u := range ds.Undecoded {
+		if u.Reason == decode.UndecodedDecoderFailed {
+			failures = append(failures, u)
+		}
 	}
-	analysisID := uuid.NewString()
-	if err := st.CreateAnalysis(ctx, store.NewAnalysis{ID: analysisID, SessionID: sessionID, Engine: decode.EngineDecoders}); err != nil {
-		return 0, fmt.Errorf("create analysis: %w", err)
+	if len(failures) > 0 {
+		if err := st.InsertUndecoded(ctx, sessionID, failures); err != nil {
+			return 0, fmt.Errorf("record decoder failures: %w", err)
+		}
 	}
-	if _, err := st.InsertFlows(ctx, sessionID, analysisID, flows); err != nil {
-		return 0, fmt.Errorf("insert flows: %w", err)
+	return len(flows) + reframedWS, nil
+}
+
+func matchWSFlowRef(refs []store.WSFlowRef, used []bool, f *decode.Flow) int {
+	for i, r := range refs {
+		if !used[i] && r.SrcAddr == f.SrcAddr && r.DstAddr == f.DstAddr &&
+			r.Authority == f.Authority && r.Path == f.Path && r.TSMicros == f.TSUnixMicros {
+			return i
+		}
 	}
-	if _, err := st.InsertMessages(ctx, sessionID, msgs); err != nil {
-		return 0, fmt.Errorf("insert ws messages: %w", err)
+	for i, r := range refs {
+		if !used[i] && r.SrcAddr == f.SrcAddr && r.DstAddr == f.DstAddr && r.Path == f.Path {
+			return i
+		}
 	}
-	return len(flows), nil
+	return -1
 }
 
 // decodeBatch runs a whole-pcap decode with the selected engine. tsharkPath is used only

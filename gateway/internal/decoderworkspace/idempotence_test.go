@@ -2,6 +2,7 @@ package decoderworkspace
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -17,33 +18,33 @@ func TestSyncNoOpTracksEditableMetadataNotCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(path, "decoder.py"), "code_changed = True\n", 0600)
-	current, err := w.Status(ctx)
+	current, err := w.Select(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Status != "ready" {
+	if current.Status != StatusReady {
 		t.Fatal("code-only change should need restart, not dependency sync")
 	}
 	current, err = w.Sync(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Generation != first.Generation || countEvents(t, log, "sync") != 1 {
+	if current.EnvID != first.EnvID || countEvents(t, log, "sync") != 1 {
 		t.Fatal("code-only edit forced new environment")
 	}
 	writeTestFile(t, project, "[project]\nname='editable-decoder'\nversion='0.2.0'\n", 0600)
-	current, err = w.Status(ctx)
+	current, err = w.Select(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Status != "pending" {
+	if current.Status != StatusPending {
 		t.Fatal("editable metadata change not pending")
 	}
 	second, err := w.Sync(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Generation == first.Generation || countEvents(t, log, "sync") != 2 {
+	if second.EnvID == first.EnvID || countEvents(t, log, "sync") != 2 {
 		t.Fatal("editable metadata change did not sync")
 	}
 	writeTestFile(t, filepath.Join(path, "uv.lock"), "changed lock\n", 0600)
@@ -51,33 +52,34 @@ func TestSyncNoOpTracksEditableMetadataNotCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if third.Generation == second.Generation || countEvents(t, log, "sync") != 3 {
+	if third.EnvID == second.EnvID || countEvents(t, log, "sync") != 3 {
 		t.Fatal("editable lock change did not sync")
 	}
 	current, err = w.Sync(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Generation != third.Generation || countEvents(t, log, "sync") != 3 {
+	if current.EnvID != third.EnvID || countEvents(t, log, "sync") != 3 {
 		t.Fatal("unchanged editable sync not idempotent")
 	}
 }
 
-func TestNoOpRequiresIntactGeneration(t *testing.T) {
+func TestNoOpRequiresIntactEnvironment(t *testing.T) {
 	w, log := fixture(t)
 	ctx := context.Background()
-	first, err := w.Sync(ctx, false)
+	first, err := w.Add(ctx, "demo-decoder>=1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Dir(filepath.Dir(filepath.Dir(first.Argv[0])))
-	writeTestFile(t, filepath.Join(dir, "pyproject.toml"), "tampered", 0600)
+	if err := os.Remove(first.Argv[0]); err != nil {
+		t.Fatal(err)
+	}
 	next, err := w.Sync(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Generation == next.Generation || countEvents(t, log, "sync") != 2 {
-		t.Fatal("no-op accepted broken generation")
+	if first.EnvID == next.EnvID || countEvents(t, log, "sync") != 2 {
+		t.Fatal("no-op accepted broken environment")
 	}
 }
 

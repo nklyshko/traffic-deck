@@ -6,12 +6,14 @@ import os
 import threading
 
 from traffic.v1 import decoder_pb2 as pb, decoder_pb2_grpc as rpc
-from trafficdeck_decoder_sdk import API_VERSION, Chunk, ConnMeta, Name, Transport, validate_messages
+from trafficdeck_decoder_sdk import (
+    API_VERSION, MAX_RESPONSE_BYTES, Chunk, ConnMeta, Name, Transport, validate_messages,
+)
 
 from .discovery import Registry, safe_error
 
 # Match remote.MaxMessageBytes: a larger response would terminate every connection's stream.
-MAX_MESSAGE_BYTES = 16 << 20
+MAX_MESSAGE_BYTES = MAX_RESPONSE_BYTES
 MAX_SESSIONS = 1024
 
 
@@ -46,13 +48,12 @@ class _Connection:
 
 class DecoderService(rpc.DecoderServiceServicer):
     def __init__(self, registry: Registry | None = None, *, max_sessions: int = MAX_SESSIONS,
-                 runtime_id: str | None = None, generation: str | None = None) -> None:
+                 version: str | None = None) -> None:
         self.registry = registry if registry is not None else Registry()
-        self.runtime_id = runtime_id if runtime_id is not None else os.environ.get("DECODER_RUNTIME_ID", "")
-        self.generation = generation if generation is not None else os.environ.get("DECODER_GENERATION", "")
+        self.version = version if version is not None else os.environ.get("TRAFFICDECK_VERSION", "")
         self.max_sessions = max_sessions
         self._active_sessions = 0
-        # Multiple RPC worker threads must not concurrently run non-thread-safe plugin code.
+        # Multiple RPC worker threads must not concurrently run non-thread-safe decoder code.
         self._execution = threading.RLock()
 
     def ListDecoders(self, request, context):
@@ -63,7 +64,7 @@ class DecoderService(rpc.DecoderServiceServicer):
                 diagnostics=[pb.DecoderDiagnostic(source=d.source, name=d.name, error=d.error,
                                                   transport=d.transport)
                              for d in self.registry.diagnostics],
-                runtime_id=self.runtime_id, generation=self.generation, running=True,
+                version=self.version, running=True,
                 status="degraded" if self.registry.diagnostics else "running",
             )
 
@@ -100,7 +101,7 @@ class DecoderService(rpc.DecoderServiceServicer):
         def release(conn_id):
             state = sessions.pop(conn_id, None)
             if state is not None:
-                # Retire state before plugin cleanup, which may itself fail.
+                # Retire state before decoder session cleanup, which may itself fail.
                 self._active_sessions -= 1
                 closer = getattr(state.session, "close", None)
                 if callable(closer):
@@ -154,7 +155,7 @@ class DecoderService(rpc.DecoderServiceServicer):
                                     raise ValueError("TCP chunk must not specify a WebSocket frame kind")
                                 messages = state.session.feed(chunk)
                                 validate_messages(messages)
-                                # Check before protobuf copies a plugin's potentially huge batch.
+                                # Check before protobuf copies a decoder's potentially huge batch.
                                 size = 0
                                 for message in messages:
                                     size += len(message.payload) + len(message.content_type.encode()) + 64

@@ -441,7 +441,7 @@ async def test_services_decoder_status_reload_restart_and_errors():
     from traffic.v1 import decoder_pb2 as dp
     app = make_app()
     requests = []
-    state = dp.DecoderList(running=True, runtime_id="runtime-a", generation="gen-1",
+    state = dp.DecoderList(running=True, version="0.4.0+gaaa",
         status="configuration changed; sync required",
         decoders=[dp.DecoderDescriptor(name="xmpp", source="[local]/xmpp.py"),
                   dp.DecoderDescriptor(name="xmpp", source="[local]/xmpp.py", transport=1,
@@ -466,7 +466,7 @@ async def test_services_decoder_status_reload_restart_and_errors():
         screen = app.screen
         assert isinstance(screen, screens.ServicesScreen)
         status = str(screen.query_one("#decoder-status", Static).content)
-        assert "runtime-a" in status and "gen-1" in status and "sync required" in status
+        assert "0.4.0+gaaa" in status and "sync required" in status
         table = screen.query_one("#decoders", DataTable)
         assert table.row_count == 2
         assert str(table.get_row("xmpp:0")[0]) == "xmpp"
@@ -522,7 +522,7 @@ async def test_services_decoder_initial_error_can_retry_to_empty():
         await pilot.press("r")
         await settle(pilot)
         status = str(screen.query_one("#decoder-status", Static).content)
-        assert "stopped" in status and "No custom decoders" in status
+        assert "stopped" in status and "No protocol decoders" in status
         assert screen.query_one("#decoders", DataTable).row_count == 0
 
 

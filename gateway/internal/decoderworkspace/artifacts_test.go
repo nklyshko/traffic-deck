@@ -89,6 +89,9 @@ func TestInstalledExportSelectorsIdempotenceAndChecksums(t *testing.T) {
 			if string(mustRead(t, filepath.Join(out, "unrelated.txt"))) != "leave alone" {
 				t.Fatal("changed unrelated file")
 			}
+			if _, err = os.Stat(filepath.Join(out, ".sdk-export.lock")); !os.IsNotExist(err) {
+				t.Fatalf("export left lockfile inside wheels directory: %v", err)
+			}
 			if len(events(t, log)) != 0 {
 				t.Fatal("installed export ran an executable")
 			}
@@ -196,7 +199,7 @@ func devFixture(t *testing.T) (*Workspace, string) {
 	t.Helper()
 	installed, log := fixture(t)
 	checkout := filepath.Join(t.TempDir(), "selected checkout")
-	w := New(installed.home, checkout, "")
+	w := New(installed.home, checkout, "", "0.4.0-dev+g111111111111")
 	for name, rel := range projects {
 		writeTestFile(t, filepath.Join(checkout, rel, "pyproject.toml"), "[project]\nname = '"+name+"'\nversion = '"+baseVersions[name]+"'\n[build-system]\nrequires = ['hatchling']\nbuild-backend = 'hatchling.build'\n", 0600)
 		writeTestFile(t, filepath.Join(checkout, rel, "source.py"), "source = 1\n", 0600)
@@ -209,8 +212,10 @@ func TestDevBuildExplicitContentProvenanceAndReuse(t *testing.T) {
 	w, log := devFixture(t)
 	ctx := context.Background()
 	before := mustRead(t, filepath.Join(w.checkout, "decoders", "sdk", "pyproject.toml"))
-	if _, err := w.Select(ctx); err == nil {
-		t.Fatal("unprepared dev startup should report explicit build requirement")
+	// Empty config selects the prepared dev host directly without building wheels.
+	initial, err := w.Select(ctx)
+	if err != nil || initial.Status != StatusBuiltin {
+		t.Fatalf("empty dev select: %+v %v", initial, err)
 	}
 	if len(events(t, log)) != 0 {
 		t.Fatal("dev startup built or ran tools")
@@ -232,6 +237,7 @@ func TestDevBuildExplicitContentProvenanceAndReuse(t *testing.T) {
 	if firstBuildCount != 1 {
 		t.Fatalf("SDK export built private packages: %d", firstBuildCount)
 	}
+	writeTestFile(t, filepath.Join(w.home, "config.toml"), "[decoders]\npackages = ['demo-decoder>=1']\n", 0600)
 	first, err := w.Sync(ctx, false)
 	if err != nil {
 		t.Fatal(err)
@@ -251,25 +257,26 @@ func TestDevBuildExplicitContentProvenanceAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selected.RuntimeID != first.RuntimeID {
-		t.Fatal("cache output changed identity")
+	if selected.Status != StatusReady || selected.EnvID != first.EnvID {
+		t.Fatalf("cache output invalidated dev env: %+v", selected)
 	}
 	writeTestFile(t, filepath.Join(w.checkout, "decoders", "sdk", "source.py"), "source = 2\n", 0600)
-	if _, err = w.Select(ctx); err == nil {
-		t.Fatal("dirty code silently selected old artifact set")
+	stale, err := w.Select(ctx)
+	if err != nil || stale.Status != StatusSyncRequired {
+		t.Fatalf("dirty code did not require sync: %+v %v", stale, err)
 	}
 	second, err := w.Sync(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.RuntimeID == first.RuntimeID {
-		t.Fatal("dirty source did not isolate runtime")
+	if second.EnvID == first.EnvID {
+		t.Fatal("dirty source did not build new dev env")
 	}
 	if countEvents(t, log, "build") != 6 {
 		t.Fatal("new source did not build exact new wheel set")
 	}
 	if _, err = os.Stat(first.Argv[0]); err != nil {
-		t.Fatal("new dev runtime removed old live generation")
+		t.Fatal("new dev env removed immediately previous live env")
 	}
 }
 

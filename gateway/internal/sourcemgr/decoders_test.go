@@ -1,12 +1,15 @@
 package sourcemgr
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,8 +113,8 @@ func TestDecoderHostLifecycleAndCachedClaims(t *testing.T) {
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := host.Reload(ctx, &trafficv1.ReloadDecodersRequest{Restart: true, RuntimeId: "wrong"}); err == nil {
-		t.Fatal("accepted wrong runtime")
+	if _, err := host.Reload(ctx, &trafficv1.ReloadDecodersRequest{Restart: true, Version: "wrong"}); err == nil {
+		t.Fatal("accepted wrong version")
 	}
 	host.Close()
 	state, _ = host.List(ctx)
@@ -190,4 +193,68 @@ func TestDecoderHostLongHomeUsesLoopback(t *testing.T) {
 	if !state.Running {
 		t.Fatal(state)
 	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestDecoderHostCrashLoopBackoffPruningAndGiveUpLog(t *testing.T) {
+	oldBase := restartBaseDelay
+	restartBaseDelay = 10 * time.Millisecond
+	t.Cleanup(func() { restartBaseDelay = oldBase })
+
+	// Verify 10-minute pruning and exponential backoff sequence.
+	h := NewDecoderHost()
+	now := time.Now()
+	h.exits = []time.Time{now.Add(-11 * time.Minute), now.Add(-12 * time.Minute)}
+	for i, want := range []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond} {
+		delay, giveUp := h.recordExitLocked(now)
+		if giveUp || delay != want {
+			t.Fatalf("step %d: delay=%v giveUp=%v, want %v false", i, delay, giveUp, want)
+		}
+	}
+	if _, giveUp := h.recordExitLocked(now); !giveUp {
+		t.Fatal("5th exit in 10 minutes did not give up")
+	}
+
+	// Verify real crash-loop gives up and logs that decoders are off.
+	var logs syncBuffer
+	oldOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldOut) })
+
+	host := helperHost(t)
+	// Point restarts at a failing command so monitor loops through failed starts quickly.
+	t.Setenv("TRAFFICDECK_SERVICE_DECODERS", "/bin/false")
+	host.mu.Lock()
+	_ = host.cmd.Process.Kill()
+	host.mu.Unlock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		state, _ := host.List(context.Background())
+		if !state.Running && strings.Contains(state.Status, "five exits in ten minutes") {
+			if !strings.Contains(logs.String(), "five exits in ten minutes") {
+				t.Fatalf("give-up was not logged: %q", logs.String())
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	state, _ := host.List(context.Background())
+	t.Fatalf("host did not give up after 5 exits: status=%q logs=%q", state.Status, logs.String())
 }

@@ -17,6 +17,11 @@ GATEWAY_DIR := gateway
 GATEWAY_BIN := trafficdeck
 WEB_DIR     := web
 WEB_BIN     := trafficdeck-web
+TD_VERSION  := $(strip $(shell cat VERSION 2>/dev/null || echo 0.4.0))
+TD_COMMIT   := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+TD_DIRTY    := $(if $(shell git status --porcelain 2>/dev/null),.dirty,)
+TD_DEV_VER  := $(TD_VERSION)-dev+g$(TD_COMMIT)$(TD_DIRTY)
+GO_LDFLAGS  := -X github.com/nklyshko/traffic-deck/gateway/internal/install.BuildVersion=$(TD_DEV_VER)
 
 # Where the gateway looks for plugin manifests — mirrors config.Home().
 TD_HOME     ?= $(if $(TRAFFIC_DECK_HOME),$(TRAFFIC_DECK_HOME),$(HOME)/.traffic-deck)
@@ -32,7 +37,7 @@ PKTAP_CMD   ?= $(if $(wildcard $(PKTAP_INSTALLED)),trafficdeck pktap,$(CURDIR)/c
 
 build: web-ui ## build the gateway, decoder host and web viewer binaries
 	@echo "==> building $(GATEWAY_BIN) (a first build can take minutes)"
-	@cd $(GATEWAY_DIR) && $(GO) build -o ../$(GATEWAY_BIN) ./cmd/gateway
+	@cd $(GATEWAY_DIR) && $(GO) build -ldflags "$(GO_LDFLAGS)" -o ../$(GATEWAY_BIN) ./cmd/gateway
 	@echo "==> preparing the development decoder host"
 	@./$(GATEWAY_BIN) decoders sync --no-activate
 	@echo "==> building $(WEB_BIN)"

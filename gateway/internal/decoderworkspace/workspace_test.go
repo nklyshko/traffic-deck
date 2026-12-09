@@ -106,7 +106,7 @@ func fixture(t *testing.T) (*Workspace, string) {
 	t.Setenv("WORKSPACE_BUSY", filepath.Join(root, "busy"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	writeTestFile(t, filepath.Join(bin, "uv"), helperScript(t, "uv"), 0700)
-	w := New(home, "", prefix)
+	w := New(home, "", prefix, "0.4.0+g111111111111")
 	writeTestFile(t, w.python(), helperScript(t, "python"), 0700)
 	seedWheels(t, filepath.Join(prefix, "wheels"), "g111111111111")
 	return w, log
@@ -186,12 +186,7 @@ func TestCommandHelper(t *testing.T) {
 	fail := func(err error) { fmt.Fprintln(os.Stderr, err); os.Exit(17) }
 	switch kind {
 	case "python":
-		if contains(args, "-c") {
-			emit(event{Kind: "abi", Args: args})
-			fmt.Printf("[\"cpython\",\"%s\",\"linux-x86_64\",\"platform\"]\n", os.Getenv("WORKSPACE_ABI"))
-			os.Exit(0)
-		}
-		emit(event{Kind: "probe", Args: args, PythonEnv: os.Getenv("DECODER_RUNTIME_ID") + ":" + os.Getenv("DECODER_GENERATION")})
+		emit(event{Kind: "probe", Args: args, PythonEnv: os.Getenv("TRAFFICDECK_VERSION")})
 		switch os.Getenv("WORKSPACE_MODE") {
 		case "probe-exit":
 			fail(errors.New("bad import"))
@@ -278,7 +273,7 @@ func TestCommandHelper(t *testing.T) {
 		}
 		os.Exit(0)
 	case "sync-workspace":
-		launch, err := New(args[0], "", args[1]).Sync(context.Background(), true)
+		launch, err := New(args[0], "", args[1], "0.4.0+g111111111111").Sync(context.Background(), true)
 		if err != nil {
 			fail(err)
 		}
@@ -305,36 +300,53 @@ func TestCommandHelper(t *testing.T) {
 	}
 }
 
-func TestInstalledSelectionHasNoMutationOrUV(t *testing.T) {
+func TestInstalledSelectionAndEmptySyncHaveNoMutationOrUV(t *testing.T) {
 	w, log := fixture(t)
 	w.checkout = filepath.Join(t.TempDir(), "foreign checkout")
 	launch, err := w.Select(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if launch.Status != "builtin" || launch.Generation != "" || !reflect.DeepEqual(launch.Argv, []string{w.python(), "-I", "-m", "trafficdeck_decoders.host"}) {
+	if launch.Status != StatusBuiltin || launch.EnvID != "" || !reflect.DeepEqual(launch.Argv, []string{w.python(), "-I", "-m", "trafficdeck_decoders.host"}) {
 		t.Fatalf("selection: %+v", launch)
+	}
+	if launch.Version != "0.4.0+g111111111111" {
+		t.Fatalf("unexpected version: %q", launch.Version)
 	}
 	if _, err = os.Stat(w.home); !os.IsNotExist(err) {
 		t.Fatalf("startup created home: %v", err)
 	}
-	if countEvents(t, log, "sync") != 0 || countEvents(t, log, "build") != 0 || countEvents(t, log, "probe") != 0 {
-		t.Fatal("startup invoked a mutating tool")
+	if len(events(t, log)) != 0 {
+		t.Fatalf("startup invoked a tool: %+v", events(t, log))
 	}
-	if len(launch.RuntimeID) != 64 {
-		t.Fatal("missing runtime identity")
+	// Empty config Sync is a no-op: no home writes, no uv, no network (ADR-0017 / ADR-0016 §6.4).
+	synced, err := w.Sync(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if synced.Status != StatusBuiltin || synced.EnvID != "" {
+		t.Fatalf("empty sync: %+v", synced)
+	}
+	if _, err = os.Stat(w.home); !os.IsNotExist(err) {
+		t.Fatalf("empty sync wrote to home: %v", err)
+	}
+	if len(events(t, log)) != 0 {
+		t.Fatalf("empty sync ran tools: %+v", events(t, log))
 	}
 	writeTestFile(t, filepath.Join(w.home, "config.toml"), "[decoders]\npackages = ['external-decoder>=1,<2']\n", 0600)
 	pending, err := w.Select(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pending.Status != "sync-required" || len(pending.Argv) == 0 || pending.RuntimeID != launch.RuntimeID {
+	if pending.Status != StatusSyncRequired || len(pending.Argv) == 0 || pending.Version != launch.Version {
 		t.Fatalf("degraded selection: %+v", pending)
+	}
+	if len(events(t, log)) != 0 {
+		t.Fatalf("Select spawned subprocesses: %+v", events(t, log))
 	}
 }
 
-func TestGenerationsPreserveLockUpgradeOnlyExplicitly(t *testing.T) {
+func TestEnvsPreserveLockUpgradeWithRefreshAndPrune(t *testing.T) {
 	w, log := fixture(t)
 	ctx := context.Background()
 	first, err := w.Add(ctx, "decoder-demo>=1,<2", false)
@@ -347,25 +359,33 @@ func TestGenerationsPreserveLockUpgradeOnlyExplicitly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if unchanged.Generation != first.Generation || countEvents(t, log, "sync") != 1 {
+	if unchanged.EnvID != first.EnvID || countEvents(t, log, "sync") != 1 {
 		t.Fatal("unchanged sync was not a no-op")
 	}
 	second, err := w.Add(ctx, "second-decoder>=1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Generation == second.Generation || first.RuntimeID != second.RuntimeID {
-		t.Fatal("sync did not make an isolated generation")
+	if first.EnvID == second.EnvID {
+		t.Fatal("sync did not make an isolated environment")
 	}
 	if !bytes.Equal(mustRead(t, first.Argv[0]), original) {
 		t.Fatal("sync mutated live environment")
 	}
 	if _, err = os.Stat(firstDir); err != nil {
-		t.Fatal("old generation removed")
+		t.Fatal("immediately previous environment removed")
 	}
 	third, err := w.Sync(ctx, true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Disk usage stays bounded: first is pruned once third replaces second, keeping second + third.
+	if _, err = os.Stat(firstDir); !os.IsNotExist(err) {
+		t.Fatalf("superseded third-oldest env was not pruned: %v", err)
+	}
+	dirs, err := os.ReadDir(filepath.Join(w.home, "decoder-env", "envs"))
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("expected 2 retained envs, got %v (%v)", dirs, err)
 	}
 	var syncs []event
 	for _, e := range events(t, log) {
@@ -377,8 +397,8 @@ func TestGenerationsPreserveLockUpgradeOnlyExplicitly(t *testing.T) {
 		t.Fatalf("locks not preserved: %+v", syncs)
 	}
 	for i, e := range syncs {
-		if contains(e.Args, "--upgrade") != (i == 2) {
-			t.Fatalf("unexpected upgrade args: %v", e.Args)
+		if contains(e.Args, "--upgrade") != (i == 2) || contains(e.Args, "--refresh") != (i == 2) {
+			t.Fatalf("unexpected upgrade/refresh args: %v", e.Args)
 		}
 		if !contains(e.Args, w.python()) || !contains(e.Args, "--no-python-downloads") {
 			t.Fatalf("Python not pinned: %v", e.Args)
@@ -391,16 +411,25 @@ func TestGenerationsPreserveLockUpgradeOnlyExplicitly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selected.Generation != third.Generation || selected.Status != "ready" {
+	if selected.EnvID != third.EnvID || selected.Status != StatusReady {
 		t.Fatalf("bad selection: %+v", selected)
 	}
 	for _, e := range events(t, log) {
-		if e.Kind == "pip" && (!contains(e.Args, "--python") || !strings.HasPrefix(e.Args[len(e.Args)-1], filepath.Join(w.home, "decoder-runtimes"))) {
+		if e.Kind == "pip" && (!contains(e.Args, "--python") || !strings.HasPrefix(e.Args[len(e.Args)-1], filepath.Join(w.home, "decoder-env"))) {
 			t.Fatalf("check used wrong interpreter: %v", e.Args)
 		}
-		if e.Kind == "probe" && e.PythonEnv == ":" {
-			t.Fatal("probe missing identity environment")
+		if e.Kind == "probe" && e.PythonEnv != "0.4.0+g111111111111" {
+			t.Fatalf("probe missing version env: %q", e.PythonEnv)
 		}
+	}
+	// Removing all custom decoders and syncing reverts cleanly to builtin.
+	writeTestFile(t, filepath.Join(w.home, "config.toml"), "[decoders]\npackages = []\n", 0600)
+	reverted, err := w.Sync(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reverted.Status != StatusBuiltin || reverted.EnvID != "" {
+		t.Fatalf("empty sync did not revert to builtin: %+v", reverted)
 	}
 }
 
@@ -409,11 +438,11 @@ func TestFailedSyncLeavesActiveAndDesiredConfiguration(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			w, _ := fixture(t)
 			ctx := context.Background()
-			first, err := w.Sync(ctx, false)
+			first, err := w.Add(ctx, "existing-decoder>=0.1", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			root := filepath.Join(w.home, "decoder-runtimes", first.RuntimeID)
+			root := filepath.Join(w.home, "decoder-env")
 			pointer := mustRead(t, filepath.Join(root, "active.toml"))
 			oldPython := mustRead(t, first.Argv[0])
 			t.Setenv("WORKSPACE_MODE", mode)
@@ -430,16 +459,16 @@ func TestFailedSyncLeavesActiveAndDesiredConfiguration(t *testing.T) {
 			if !contains(desired.Packages, "new-decoder>=0.2") {
 				t.Fatal("failed add lost desired package")
 			}
-			launch, err := w.Status(ctx)
+			launch, err := w.Select(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if launch.Status != "pending" || launch.Generation != first.Generation {
+			if launch.Status != StatusPending || launch.EnvID != first.EnvID {
 				t.Fatalf("desired/active status: %+v", launch)
 			}
-			dirs, err := os.ReadDir(filepath.Join(root, "generations"))
+			dirs, err := os.ReadDir(filepath.Join(root, "envs"))
 			if err != nil || len(dirs) != 1 {
-				t.Fatalf("failed generation remained: %v %v", dirs, err)
+				t.Fatalf("failed env remained: %v %v", dirs, err)
 			}
 		})
 	}
@@ -510,77 +539,66 @@ func TestRejectCredentialSpecsBeforeConfigMutation(t *testing.T) {
 	}
 }
 
-func TestRuntimeIdentityIsContentAndABISeparated(t *testing.T) {
+func TestVersionMismatchRequiresSyncWithoutLaunchingStaleEnv(t *testing.T) {
 	w, _ := fixture(t)
 	ctx := context.Background()
-	a, err := w.Select(ctx)
+	first, err := w.Add(ctx, "demo-decoder>=1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix2 := filepath.Join(t.TempDir(), "copy")
-	seedWheels(t, filepath.Join(prefix2, "wheels"), "g111111111111")
-	w2 := New(w.home, "ignored", prefix2)
-	writeTestFile(t, w2.python(), helperScript(t, "python"), 0700)
-	b, err := w2.Select(ctx)
+	if first.Status != StatusReady {
+		t.Fatalf("first: %+v", first)
+	}
+	// A newer installed build sharing $TRAFFIC_DECK_HOME refuses the old version's env.
+	upgraded := New(w.home, "", w.prefix, "0.4.0+g222222222222")
+	selected, err := upgraded.Select(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.RuntimeID != b.RuntimeID {
-		t.Fatal("path became runtime identity")
+	if selected.Status != StatusSyncRequired || selected.EnvID != "" || selected.Argv[0] != upgraded.python() {
+		t.Fatalf("upgraded select did not fall back to builtin with sync-required: %+v", selected)
 	}
-	v := "1.0.0+g111111111111"
-	if err = makeWheel(wheelPath(filepath.Join(prefix2, "wheels"), "trafficdeck-decoder-sdk", v), "trafficdeck-decoder-sdk", v, "different bytes same version"); err != nil {
-		t.Fatal(err)
+	if len(selected.Diagnostics) == 0 || !strings.Contains(selected.Diagnostics[0], "0.4.0+g111111111111") || !strings.Contains(selected.Diagnostics[0], "0.4.0+g222222222222") {
+		t.Fatalf("missing version diagnostic: %+v", selected.Diagnostics)
 	}
-	b, err = w2.Select(ctx)
+	// Dev checkout is isolated in .decoder-build/decoder-env, never colliding with installed home.
+	dev, _ := devFixture(t)
+	dev.home = w.home
+	devSel, err := dev.Select(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.RuntimeID == b.RuntimeID {
-		t.Fatal("wheel bytes not in identity")
-	}
-	t.Setenv("WORKSPACE_ABI", "other-abi")
-	b, err = w.Select(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.RuntimeID == b.RuntimeID {
-		t.Fatal("ABI not in identity")
+	if devSel.Status != StatusSyncRequired || devSel.Argv[0] != dev.python() {
+		t.Fatalf("dev select: %+v", devSel)
 	}
 }
 
-func TestSelectedBrokenGenerationDoesNotFallBack(t *testing.T) {
-	for _, broken := range []string{"python", "lock", "wheel", "pointer", "metadata"} {
+func TestSelectedBrokenEnvDoesNotFallBack(t *testing.T) {
+	for _, broken := range []string{"python", "pointer"} {
 		t.Run(broken, func(t *testing.T) {
 			w, _ := fixture(t)
 			ctx := context.Background()
-			a, err := w.Sync(ctx, false)
+			a, err := w.Add(ctx, "demo-decoder>=1", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			dir := filepath.Dir(filepath.Dir(filepath.Dir(a.Argv[0])))
 			switch broken {
 			case "python":
 				_ = os.Remove(a.Argv[0])
-			case "lock":
-				writeTestFile(t, filepath.Join(dir, "uv.lock"), "tampered", 0600)
-			case "wheel":
-				_ = os.Remove(wheelPath(filepath.Join(dir, "wheels"), "trafficdeck-decoder-sdk", "1.0.0+g111111111111"))
 			case "pointer":
-				writeTestFile(t, filepath.Join(w.home, "decoder-runtimes", a.RuntimeID, "active.toml"), "generation = '../../escape'\n", 0600)
-			case "metadata":
-				_ = os.Remove(filepath.Join(dir, "generation.toml"))
+				writeTestFile(t, filepath.Join(w.home, "decoder-env", "active.toml"), "env_id = '../../escape'\n", 0600)
 			}
 			selected, err := w.Select(ctx)
-			if err == nil || selected.Status != "unavailable" || len(selected.Argv) != 0 {
+			if err == nil || selected.Status != StatusUnavailable || len(selected.Argv) != 0 {
 				t.Fatalf("silently fell back: %+v %v", selected, err)
 			}
 		})
 	}
 }
 
-func TestInterprocessSyncSerializesAndKeepsBothGenerations(t *testing.T) {
+func TestInterprocessSyncSerializesAndKeepsPreviousEnv(t *testing.T) {
 	w, _ := fixture(t)
+	writeTestFile(t, filepath.Join(w.home, "config.toml"), "[decoders]\npackages = ['demo-decoder>=1']\n", 0600)
 	t.Setenv("WORKSPACE_MODE", "concurrent")
 	exe, err := os.Executable()
 	if err != nil {
@@ -607,18 +625,14 @@ func TestInterprocessSyncSerializesAndKeepsBothGenerations(t *testing.T) {
 		if err = json.Unmarshal(out, &a); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
-		ids = append(ids, a.Generation)
+		ids = append(ids, a.EnvID)
 	}
 	if ids[0] == ids[1] {
-		t.Fatal("generation collision")
+		t.Fatal("env id collision")
 	}
-	a, err := w.Select(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	dirs, err := os.ReadDir(filepath.Join(w.home, "decoder-runtimes", a.RuntimeID, "generations"))
+	dirs, err := os.ReadDir(filepath.Join(w.home, "decoder-env", "envs"))
 	if err != nil || len(dirs) != 2 {
-		t.Fatalf("generations not retained: %v %v", dirs, err)
+		t.Fatalf("expected active + previous env retained: %v %v", dirs, err)
 	}
 }
 

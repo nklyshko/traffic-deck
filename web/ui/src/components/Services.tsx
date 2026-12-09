@@ -59,10 +59,9 @@ export function DecoderStatus({ data, error, busy, onRefresh, onReload, onRestar
       {data && <div className="space-y-3 rounded-lg border border-edge-card bg-raised px-3.5 py-3">
         {data.status && <p className="text-12 text-body break-words">{data.status}</p>}
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-12">
-          <dt className="text-muted">Runtime</dt><dd className="font-mono break-all text-ink">{data.runtimeId || '—'}</dd>
-          <dt className="text-muted">Generation</dt><dd className="font-mono break-all text-ink">{data.generation || '—'}</dd>
+          <dt className="text-muted">Version</dt><dd className="font-mono break-all text-ink">{data.version || '—'}</dd>
         </dl>
-        {(data.decoders ?? []).length === 0 ? <p className="text-12 text-muted">No custom decoders loaded.</p> : <ul className="space-y-3">
+        {(data.decoders ?? []).length === 0 ? <p className="text-12 text-muted">No protocol decoders loaded.</p> : <ul className="space-y-3">
           {data.decoders!.map((d) => <li key={`${d.name}-${d.transport ?? 'DECODER_TRANSPORT_TCP'}`} className="space-y-0.5 text-12">
             <div className="flex gap-2 items-baseline flex-wrap"><span className="font-semibold text-ink">{d.name || 'Unnamed decoder'}</span><span className="text-muted">{(d.transport ?? 'DECODER_TRANSPORT_TCP').replace('DECODER_TRANSPORT_', '')}</span></div>
             <p className="text-muted break-all">Source: {d.source || '—'}</p>

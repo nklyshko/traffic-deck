@@ -25,6 +25,16 @@ type ConnMeta struct {
 	FirstClientBytes []byte
 }
 
+// SNI returns the first TLS SNI name carried in Names, or "".
+func (m ConnMeta) SNI() string {
+	for _, n := range m.Names {
+		if n.Source == "sni" {
+			return n.Name
+		}
+	}
+	return ""
+}
+
 type Turn struct {
 	FromClient   bool
 	Data         []byte

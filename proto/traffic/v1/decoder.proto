@@ -44,10 +44,9 @@ message DecoderList {
   uint32 api_version = 1;
   repeated DecoderDescriptor decoders = 2;
   repeated DecoderDiagnostic diagnostics = 3;
-  string runtime_id = 4;
-  string generation = 5;
-  bool running = 6;
-  string status = 7;
+  string version = 4;
+  bool running = 5;
+  string status = 6;
 }
 message DecoderMatchRequest { string decoder = 1; DecoderConnMeta conn = 2; }
 message DecoderMatchResponse { bool matches = 1; string error = 2; }
@@ -78,4 +77,4 @@ message DecodeResponse {
   string error = 4;
 }
 message DecoderReloadResponse { DecoderList list = 1; repeated DecoderRegistration stale = 2; }
-message ReloadDecodersRequest { bool restart = 1; string runtime_id = 2; bool activate = 3; }
+message ReloadDecodersRequest { bool restart = 1; string version = 2; bool activate = 3; }

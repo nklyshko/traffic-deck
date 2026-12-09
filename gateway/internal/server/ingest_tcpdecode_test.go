@@ -102,7 +102,7 @@ func TestPushedConnMetaPreservesProvenanceAndEndpoint(t *testing.T) {
 	pf.DstAddr, pf.Authority = "unresolved.test:443", "192.0.2.44:443"
 	pf.Metadata = map[string]string{hostnameSourceKey: "ip"}
 	m = pushedConnMeta(pf)
-	if m.ServerIP != "" || len(m.Names) != 0 || decoderSNI(m) != "" || m.ServerPort != 443 {
+	if m.ServerIP != "" || len(m.Names) != 0 || m.SNI() != "" || m.ServerPort != 443 {
 		t.Fatalf("hostname became IP or IP became name: %+v", m)
 	}
 }
@@ -374,6 +374,94 @@ func TestPushedWSServerOnlyFlushesRawOnClose(t *testing.T) {
 	}
 }
 
+func TestPushedTCPServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	sess := &pushedPipelineSession{}
+	var meta decoders.ConnMeta
+	initBytes := []byte{0x0a, 0x00, 0x00, 0x01, 0x00, 0x06, 'i', 'n', 'i', 't'}
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
+		Name:      "max",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match: []*trafficv1.DecoderMatchRules{{
+			Combine: trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+			Host:    []string{"oneme.ru"},
+			Prefix:  []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}, Mask: []byte{0xff, 0xff, 0x00, 0x00, 0xff, 0xff}}},
+		}},
+	}, func(m decoders.ConnMeta) decoders.Session { meta = m; return sess })
+
+	pf := pushedTCP("tcp-max", "api.oneme.ru", "203.0.113.10:443",
+		map[string]string{tlsSNIKey: "api.oneme.ru", hostnameSourceKey: "sni", connOutcomeKey: "tcp_passthrough"})
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "tcp", "srv-first", 10, false)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("server-first pushed TCP should wait for client bytes: msgs=%+v err=%v", msgs, err)
+	}
+	// Client prefix arrives split across two chunks.
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Messages: []*trafficv1.Message{
+			pushPipelineMessage(pf.Id, "tcp", string(initBytes[:3]), 15, true),
+			pushPipelineMessage(pf.Id, "tcp", string(initBytes[3:]), 20, true),
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	flow, err := st.GetFlow(ctx, sid, pf.Id)
+	if err != nil || flow.Protocol != "MAX" || flow.Metadata[connOutcomeKey] != "" {
+		t.Fatalf("flow not claimed as MAX: %+v err=%v", flow, err)
+	}
+	msgs, err = st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 3 {
+		t.Fatalf("got %d messages, want 3: %+v err=%v", len(msgs), msgs, err)
+	}
+	if string(msgs[0].Payload.GetInline()) != "D:srv-first" || msgs[0].FromClient {
+		t.Fatalf("decoded server-first msg = %+v", msgs[0])
+	}
+	if !bytes.Equal(meta.FirstClientBytes, initBytes) {
+		t.Fatalf("FirstClientBytes=%x, want %x", meta.FirstClientBytes, initBytes)
+	}
+}
+
+func TestPushedTCPServerOnlyFlushesRawOnClose(t *testing.T) {
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	opens := 0
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
+		Name:      "max",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match: []*trafficv1.DecoderMatchRules{{
+			Combine: trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+			Host:    []string{"oneme.ru"},
+			Prefix:  []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}, Mask: []byte{0xff, 0xff, 0x00, 0x00, 0xff, 0xff}}},
+		}},
+	}, func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} })
+
+	pf := pushedTCP("tcp-srv-only", "api.oneme.ru", "203.0.113.10:443",
+		map[string]string{tlsSNIKey: "api.oneme.ru", hostnameSourceKey: "sni", connOutcomeKey: "tcp_passthrough"})
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "tcp", "srv-only", 10, false)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ing.persistPushedDecoders(ctx, sid, ing.pushAnalyses[sid], nil, true); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 1 || string(msgs[0].Payload.GetInline()) != "srv-only" || opens != 0 {
+		t.Fatalf("server-only TCP close flush: msgs=%+v opens=%d err=%v", msgs, opens, err)
+	}
+}
+
 func pushedTCP(id, authority, dst string, meta map[string]string) *trafficv1.Flow {
 	return &trafficv1.Flow{Id: id, Protocol: "TCP", Websocket: true, Authority: authority,
 		DstAddr: dst, Metadata: meta}
@@ -436,7 +524,7 @@ func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
 func TestPushedTCPChunksAreReframedPerDirection(t *testing.T) {
 	installLineDecoder(t)
 	i := &Ingest{}
-	i.claimPushedTCP(pushedTCP("a", "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"}))
+	i.claimPushedTCP(pushedTCP("a", "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"}), "")
 	if msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", FromClient: true, Payload: []byte("hel")}); len(msgs) != 0 {
 		t.Fatalf("a partial record produced %d messages", len(msgs))
 	}
@@ -449,7 +537,7 @@ func TestPushedTCPChunksAreReframedPerDirection(t *testing.T) {
 	}
 
 	other := pushedTCP("z", "mtalk.google.com", "142.250.1.1:5228", map[string]string{tlsSNIKey: "mtalk.google.com"})
-	i.claimPushedTCP(other)
+	i.claimPushedTCP(other, "")
 	if other.Protocol != "TCP" {
 		t.Fatalf("unclaimed flow became %q", other.Protocol)
 	}

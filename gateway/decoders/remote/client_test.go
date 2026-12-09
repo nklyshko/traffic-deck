@@ -32,7 +32,7 @@ type fakeHost struct {
 }
 
 func newHost() *fakeHost {
-	return &fakeHost{list: &trafficv1.DecoderList{ApiVersion: 1, Running: true, RuntimeId: "runtime", Generation: "one", Decoders: []*trafficv1.DecoderDescriptor{
+	return &fakeHost{list: &trafficv1.DecoderList{ApiVersion: 1, Running: true, Version: "0.4.0+g1", Status: "ready", Decoders: []*trafficv1.DecoderDescriptor{
 		{Name: "remote-test", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}}}},
 		{Name: "remote-test", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}}}, WsFrames: []string{"text"}},
 	}}, requests: make(chan *trafficv1.DecodeRequest, 1024)}
@@ -517,7 +517,7 @@ func TestStreamLossFailsSessionsAndOfflineMatching(t *testing.T) {
 }
 func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
 	h := newHost()
-	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Generation: "two", Decoders: []*trafficv1.DecoderDescriptor{{Name: "new", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{}}}}}, Stale: []*trafficv1.DecoderRegistration{{Name: "old", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS}}}
+	h.reload = &trafficv1.DecoderReloadResponse{List: &trafficv1.DecoderList{ApiVersion: 1, Version: "0.4.0+g2", Decoders: []*trafficv1.DecoderDescriptor{{Name: "new", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, Match: []*trafficv1.DecoderMatchRules{{}}}}}, Stale: []*trafficv1.DecoderRegistration{{Name: "old", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS}}}
 	c := clientFor(t, h, time.Second)
 	if err := c.Register(); err != nil {
 		t.Fatal(err)
@@ -541,8 +541,8 @@ func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
 	if got := decoders.Match(decoders.ConnMeta{}); len(got) != 1 || got[0].Name() != "new" {
 		t.Fatal(got)
 	}
-	if c.Snapshot().Generation != "two" {
-		t.Fatal("generation not updated")
+	if c.Snapshot().Version != "0.4.0+g2" {
+		t.Fatal("version not updated")
 	}
 }
 func TestInvalidReloadKeepsPreviousSnapshot(t *testing.T) {
@@ -552,7 +552,7 @@ func TestInvalidReloadKeepsPreviousSnapshot(t *testing.T) {
 	if _, err := c.Reload(context.Background()); err == nil {
 		t.Fatal("invalid reload accepted")
 	}
-	if got := c.Snapshot(); got.Generation != "one" || got.Decoders[0].Name != "remote-test" {
+	if got := c.Snapshot(); got.Version != "0.4.0+g1" || got.Decoders[0].Name != "remote-test" {
 		t.Fatal("failed reload replaced snapshot", got)
 	}
 }

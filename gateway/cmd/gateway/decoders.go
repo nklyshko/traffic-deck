@@ -33,7 +33,7 @@ func startDecoderHost(ctx context.Context) *sourcemgr.DecoderHost {
 	return h
 }
 func workspace() *decoderworkspace.Workspace {
-	return decoderworkspace.New(config.Home(), install.Checkout(), install.Prefix())
+	return decoderworkspace.New(config.Home(), install.Checkout(), install.Prefix(), install.Version())
 }
 
 func runSDK(args []string) {
@@ -75,6 +75,7 @@ func runDecoders(args []string) {
 	case "add":
 		fs := flag.NewFlagSet("decoders add", flag.ExitOnError)
 		editable := fs.Bool("editable", false, "install a local checkout editable")
+		noActivate := fs.Bool("no-activate", false, "prepare without restarting a running gateway's decoder host")
 		spec, ok := parsePositionalFlags(fs, args[1:])
 		if !ok {
 			log.Fatal("decoders add requires a package specification or editable path")
@@ -83,7 +84,12 @@ func runDecoders(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		activateDecoders(ctx, launch)
+		if *noActivate {
+			b, _ := json.MarshalIndent(launch, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			activateDecoders(ctx, launch)
+		}
 	case "sync", "update":
 		fs := flag.NewFlagSet("decoders "+args[0], flag.ExitOnError)
 		noActivate := fs.Bool("no-activate", false, "prepare without restarting a running gateway's decoder host")
@@ -106,7 +112,7 @@ func runDecoders(args []string) {
 			return c.ListDecoders(ctx, &trafficv1.Empty{})
 		})
 		if err != nil {
-			launch, e := workspace().Status(ctx)
+			launch, e := workspace().Select(ctx)
 			if e != nil {
 				log.Fatal(e)
 			}
@@ -150,7 +156,7 @@ func activateDecoders(ctx context.Context, launch decoderworkspace.Launch) {
 	b, _ := json.MarshalIndent(launch, "", "  ")
 	fmt.Println(string(b))
 	out, err := decoderControl(ctx, func(ctx context.Context, c trafficv1.ControlServiceClient) (*trafficv1.DecoderList, error) {
-		return c.ReloadDecoders(ctx, &trafficv1.ReloadDecodersRequest{Restart: true, Activate: true, RuntimeId: launch.RuntimeID})
+		return c.ReloadDecoders(ctx, &trafficv1.ReloadDecodersRequest{Restart: true, Activate: true, Version: launch.Version})
 	})
 	if err == nil {
 		printDecoderList(out)

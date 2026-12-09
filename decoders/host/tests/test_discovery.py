@@ -218,11 +218,11 @@ def test_entrypoint_package_helper_change_and_removal(tmp_path, monkeypatch):
 
 def test_probe_json_and_import_failure_exit(tmp_path):
     import os
-    env = dict(os.environ, TRAFFIC_DECK_HOME=str(tmp_path), DECODER_RUNTIME_ID="runtime", DECODER_GENERATION="gen")
+    env = dict(os.environ, TRAFFIC_DECK_HOME=str(tmp_path), TRAFFICDECK_VERSION="0.4.0+g1234567890ab")
     result = subprocess.run([sys.executable, "-m", "trafficdeck_decoders.host", "--probe"], env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     document = json.loads(result.stdout)
-    assert document["runtime_id"] == "runtime" and document["generation"] == "gen"
+    assert document["version"] == "0.4.0+g1234567890ab"
     assert document["decoders"] == []
     path = write_local(tmp_path)
     result = subprocess.run([sys.executable, "-m", "trafficdeck_decoders.host", "--probe"], env=env, text=True, capture_output=True)

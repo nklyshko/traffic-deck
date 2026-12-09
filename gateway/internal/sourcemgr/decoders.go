@@ -47,7 +47,11 @@ type DecoderHost struct {
 }
 
 func NewDecoderHost() *DecoderHost {
-	return &DecoderHost{workspace: decoderworkspace.New(config.Home(), install.Checkout(), install.Prefix()), last: &trafficv1.DecoderList{Status: "not started"}}
+	ver := install.Version()
+	return &DecoderHost{
+		workspace: decoderworkspace.New(config.Home(), install.Checkout(), install.Prefix(), ver),
+		last:      &trafficv1.DecoderList{Version: ver, Status: "not started"},
+	}
 }
 
 func (h *DecoderHost) Start(ctx context.Context) error {
@@ -85,8 +89,9 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 		if err != nil {
 			h.mu.Lock()
 			h.launch = launch
-			h.last.RuntimeId = launch.RuntimeID
-			h.last.Generation = launch.Generation
+			if launch.Version != "" {
+				h.last.Version = launch.Version
+			}
 			h.mu.Unlock()
 			h.setStatus(err.Error())
 			return err
@@ -95,6 +100,7 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 	argv := launch.Argv
 	if override != "" {
 		argv = strings.Fields(override)
+		launch.Version = install.Version()
 		launch.Status = "explicit service override"
 	}
 	if len(argv) == 0 {
@@ -134,7 +140,11 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 	if network == "unix" {
 		hostAddress = "unix:" + address
 	}
-	cmd.Env = append(cmd.Env, "DECODER_HOST_ADDR="+hostAddress, "TRAFFIC_DECK_HOME="+config.Home(), "DECODER_RUNTIME_ID="+launch.RuntimeID, "DECODER_GENERATION="+launch.Generation)
+	ver := launch.Version
+	if ver == "" {
+		ver = install.Version()
+	}
+	cmd.Env = append(cmd.Env, "DECODER_HOST_ADDR="+hostAddress, "TRAFFIC_DECK_HOME="+config.Home(), "TRAFFICDECK_VERSION="+ver)
 	cmd.SysProcAttr = detachedProcAttr()
 	output := logging.ChildLog("decoders")
 	cmd.Stdout, cmd.Stderr = output, output
@@ -207,10 +217,12 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 	h.socket = dir
 	h.cancel = monitorCancel
 	h.last = client.Snapshot()
-	h.last.RuntimeId = launch.RuntimeID
-	h.last.Generation = launch.Generation
+	h.last.Version = ver
 	h.last.Running = true
-	h.last.Status = launch.Status
+	h.last.Status = string(launch.Status)
+	if len(launch.Diagnostics) > 0 {
+		h.last.Status = launch.Diagnostics[0]
+	}
 	h.mu.Unlock()
 	client.SetFailureHandler(func(err error) {
 		log.Printf("decoder host stream failed: %v", err)
@@ -221,7 +233,7 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 	})
-	log.Printf("decoder host started (runtime %s, generation %s)", launch.RuntimeID, launch.Generation)
+	log.Printf("decoder host started (version %s, status %s)", ver, launch.Status)
 	go h.monitor(monitorCtx, cmd, wait)
 	return nil
 }
@@ -239,9 +251,11 @@ func stopDecoderProcess(cmd *exec.Cmd, wait <-chan error) {
 	}
 }
 
-func (h *DecoderHost) stop() {
+var restartBaseDelay = time.Second
+
+func (h *DecoderHost) stop(cancelMonitor bool) {
 	h.mu.Lock()
-	if h.cancel != nil {
+	if cancelMonitor && h.cancel != nil {
 		h.cancel()
 		h.cancel = nil
 	}
@@ -274,27 +288,7 @@ func (h *DecoderHost) stop() {
 	}
 }
 
-func (h *DecoderHost) monitor(ctx context.Context, cmd *exec.Cmd, wait <-chan error) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-wait:
-	}
-	h.op.Lock()
-	defer h.op.Unlock()
-	select {
-	case <-ctx.Done():
-		return
-	default:
-	}
-	h.mu.Lock()
-	current := h.cmd == cmd
-	h.mu.Unlock()
-	if !current {
-		return
-	}
-	h.stop()
-	now := time.Now()
+func (h *DecoderHost) recordExitLocked(now time.Time) (time.Duration, bool) {
 	kept := h.exits[:0]
 	for _, t := range h.exits {
 		if now.Sub(t) < 10*time.Minute {
@@ -303,70 +297,102 @@ func (h *DecoderHost) monitor(ctx context.Context, cmd *exec.Cmd, wait <-chan er
 	}
 	h.exits = append(kept, now)
 	if len(h.exits) >= 5 {
-		h.setStatus("host unavailable: five exits in ten minutes; restart decoders explicitly")
-		return
+		return 0, true
 	}
-	delay := time.Second << uint(len(h.exits)-1)
+	delay := restartBaseDelay << uint(len(h.exits)-1)
 	if delay > 30*time.Second {
 		delay = 30 * time.Second
 	}
-	h.setStatus(fmt.Sprintf("host unavailable; restarting in %s", delay))
-	// Do not hold the operation mutex while waiting: shutdown must cancel backoff promptly.
-	go func() {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		<-timer.C
-		h.op.Lock()
-		defer h.op.Unlock()
-		h.mu.Lock()
-		closed := h.closed
-		running := h.cmd != nil
-		h.mu.Unlock()
-		if closed || running {
-			return
-		}
-		if err := h.start(context.Background(), false); err != nil {
-			log.Printf("decoder host restart: %v", err)
-			h.retryFailedStart()
-		}
-	}()
+	return delay, false
 }
 
-func (h *DecoderHost) retryFailedStart() {
-	h.exits = append(h.exits, time.Now())
-	if len(h.exits) >= 5 {
-		h.setStatus("host unavailable: restart limit reached; restart decoders explicitly")
+func (h *DecoderHost) monitor(ctx context.Context, cmd *exec.Cmd, wait <-chan error) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-wait:
+	}
+	h.op.Lock()
+	h.mu.Lock()
+	current := ctx.Err() == nil && h.cmd == cmd
+	h.mu.Unlock()
+	if !current {
+		h.op.Unlock()
 		return
 	}
-	go func() {
-		time.AfterFunc(30*time.Second, func() {
-			h.op.Lock()
-			defer h.op.Unlock()
-			h.mu.Lock()
-			closed := h.closed
-			running := h.cmd != nil
-			h.mu.Unlock()
-			if !closed && !running {
-				if err := h.start(context.Background(), false); err != nil {
-					h.retryFailedStart()
-				}
-			}
-		})
-	}()
+	h.stop(false)
+	for {
+		delay, giveUp := h.recordExitLocked(time.Now())
+		if giveUp {
+			const msg = "host unavailable: five exits in ten minutes; decoders are off until explicit restart"
+			log.Printf("decoder host: %s", msg)
+			h.setStatus(msg)
+			h.op.Unlock()
+			return
+		}
+		h.setStatus(fmt.Sprintf("host unavailable; restarting in %s", delay))
+		h.op.Unlock()
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		h.op.Lock()
+		h.mu.Lock()
+		skip := ctx.Err() != nil || h.closed || h.cmd != nil
+		h.mu.Unlock()
+		if skip {
+			h.op.Unlock()
+			return
+		}
+		err := h.start(ctx, false)
+		if err == nil {
+			h.op.Unlock()
+			return
+		}
+		log.Printf("decoder host restart: %v", err)
+	}
 }
 
 func (h *DecoderHost) List(ctx context.Context) (*trafficv1.DecoderList, error) {
 	h.mu.Lock()
 	out := proto.Clone(h.last).(*trafficv1.DecoderList)
+	runningEnv := h.launch.EnvID
+	runningVer := h.launch.Version
 	if h.client != nil {
 		snapshot := h.client.Snapshot()
 		out.Decoders = snapshot.Decoders
 		out.Diagnostics = snapshot.Diagnostics
 	}
 	h.mu.Unlock()
-	// Status must not wait behind a decoder stuck in Python. It is a local snapshot.
-	if selected, err := h.workspace.Status(ctx); err == nil && selected.RuntimeID == out.RuntimeId && selected.Status == "pending" {
-		out.Status = "pending configuration; run trafficdeck decoders sync"
+	if runningVer == "" {
+		runningVer = install.Version()
+	}
+	if out.Version == "" {
+		out.Version = runningVer
+	}
+	// Select is a fast local config/active.toml check (no Python spawn or wheel unzip).
+	if os.Getenv("TRAFFICDECK_SERVICE_DECODERS") == "" && !strings.EqualFold(os.Getenv("GATEWAY_DECODERS"), "off") {
+		if selected, err := h.workspace.Select(ctx); err == nil {
+			switch {
+			case selected.Status == decoderworkspace.StatusSyncRequired:
+				if len(selected.Diagnostics) > 0 {
+					out.Status = selected.Diagnostics[0]
+				} else {
+					out.Status = "configuration requires sync; run trafficdeck decoders sync"
+				}
+			case selected.Status == decoderworkspace.StatusPending:
+				out.Status = "pending configuration; run trafficdeck decoders sync"
+			case selected.Status == decoderworkspace.StatusReady && selected.EnvID != runningEnv:
+				out.Status = "newer decoder environment prepared; restart decoders to activate"
+			case selected.Status == decoderworkspace.StatusBuiltin && runningEnv != "":
+				out.Status = "custom decoders cleared; restart decoders to use built-in host"
+			}
+		}
 	}
 	return out, nil
 }
@@ -375,15 +401,18 @@ func (h *DecoderHost) Reload(ctx context.Context, req *trafficv1.ReloadDecodersR
 	h.op.Lock()
 	defer h.op.Unlock()
 	h.mu.Lock()
-	runtimeID := h.launch.RuntimeID
+	currentVersion := h.launch.Version
+	if currentVersion == "" {
+		currentVersion = install.Version()
+	}
 	client := h.client
 	cc := h.conn
 	h.mu.Unlock()
 	if strings.EqualFold(os.Getenv("GATEWAY_DECODERS"), "off") {
 		return nil, errors.New("decoders disabled by GATEWAY_DECODERS=off")
 	}
-	if req.GetActivate() && req.GetRuntimeId() == "" {
-		return nil, errors.New("activation requires runtime_id")
+	if req.GetActivate() && req.GetVersion() == "" {
+		return nil, errors.New("activation requires TrafficDeck version")
 	}
 	var prepared *decoderworkspace.Launch
 	if req.GetActivate() {
@@ -391,18 +420,18 @@ func (h *DecoderHost) Reload(ctx context.Context, req *trafficv1.ReloadDecodersR
 		if err != nil {
 			return nil, err
 		}
-		if selected.RuntimeID != req.GetRuntimeId() || (runtimeID != "" && runtimeID != selected.RuntimeID) {
-			return nil, errors.New("decoder runtime identity differs from selected gateway")
+		if selected.Version != req.GetVersion() || currentVersion != selected.Version {
+			return nil, fmt.Errorf("TrafficDeck version mismatch (request %s, gateway %s)", req.GetVersion(), currentVersion)
 		}
 		if len(selected.Argv) == 0 {
 			return nil, errors.New("selected decoder environment is unavailable")
 		}
 		prepared = &selected
-	} else if req.GetRuntimeId() != "" && req.GetRuntimeId() != runtimeID {
-		return nil, errors.New("decoder runtime identity differs from selected gateway")
+	} else if req.GetVersion() != "" && req.GetVersion() != currentVersion {
+		return nil, fmt.Errorf("TrafficDeck version mismatch (request %s, gateway %s)", req.GetVersion(), currentVersion)
 	}
 	if req.GetRestart() || req.GetActivate() {
-		h.stop()
+		h.stop(true)
 		h.exits = nil
 		if prepared != nil {
 			h.mu.Lock()
@@ -443,5 +472,5 @@ func (h *DecoderHost) Close() {
 	h.mu.Lock()
 	h.closed = true
 	h.mu.Unlock()
-	h.stop()
+	h.stop(true)
 }

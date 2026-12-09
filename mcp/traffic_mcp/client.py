@@ -141,10 +141,10 @@ class GatewayClient:
     async def list_decoders(self):
         return await self._c().ListDecoders(control_pb2.Empty())
 
-    async def reload_decoders(self, restart: bool = False, runtime_id: str = "",
+    async def reload_decoders(self, restart: bool = False, version: str = "",
                               activate: bool = False):
         return await self._c().ReloadDecoders(decoder_pb2.ReloadDecodersRequest(
-            restart=restart, runtime_id=runtime_id, activate=activate),
+            restart=restart, version=version, activate=activate),
             timeout=self.SPAWN_DEADLINE)
 
     async def list_tags(self):

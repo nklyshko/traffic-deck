@@ -100,7 +100,7 @@ def _load_local(path: Path) -> list[object]:
     module_name = "_trafficdeck_local_" + hashlib.sha256(str(path).encode()).hexdigest()
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise ImportError("cannot create local decoder module")
+        raise ImportError("cannot create local protocol decoder module")
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
@@ -196,7 +196,7 @@ class Registry:
         decoders = []
         diagnostics = []
         try:
-            # Plugin stdout must never corrupt --probe's single JSON document.
+            # Decoder stdout must never corrupt --probe's single JSON document.
             with redirect_stdout(io.StringIO()):
                 candidates = source.load()
         except Exception as exc:

@@ -68,7 +68,7 @@ type fakeControl struct {
 
 func (f *fakeControl) ListDecoders(context.Context, *trafficv1.Empty, ...grpc.CallOption) (*trafficv1.DecoderList, error) {
 	return &trafficv1.DecoderList{
-		RuntimeId: "runtime-a", Generation: "gen-1", Running: true, Status: "needs sync",
+		Version: "0.4.0+gaaa", Running: true, Status: "needs sync",
 		Decoders:    []*trafficv1.DecoderDescriptor{{Name: "xmpp", Source: "local:xmpp.py", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP}},
 		Diagnostics: []*trafficv1.DecoderDiagnostic{{Source: "local:bad.py", Error: "import failed"}},
 	}, f.decoderError
@@ -91,13 +91,13 @@ func TestDecoderManagementRoutes(t *testing.T) {
 	if err := protojson.Unmarshal(w.Body.Bytes(), &got); err != nil || !proto.Equal(&got, want) {
 		t.Fatalf("list: %s (%v)", w.Body, err)
 	}
-	for _, body := range []string{`{}`, `{"restart":true,"runtimeId":"runtime-a","activate":true}`} {
+	for _, body := range []string{`{}`, `{"restart":true,"version":"0.4.0+gaaa","activate":true}`} {
 		w = post(h, "/api/rpc/ReloadDecoders", "application/json", body)
 		if w.Code != http.StatusOK || c.decoderReload == nil {
 			t.Fatalf("reload: %d %s", w.Code, w.Body)
 		}
 	}
-	if !c.decoderReload.Restart || !c.decoderReload.Activate || c.decoderReload.RuntimeId != "runtime-a" {
+	if !c.decoderReload.Restart || !c.decoderReload.Activate || c.decoderReload.Version != "0.4.0+gaaa" {
 		t.Fatalf("request: %v", c.decoderReload)
 	}
 	c.decoderReload = nil

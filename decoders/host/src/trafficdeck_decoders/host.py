@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
     try:
-        # Plugin prints are not an RPC protocol; keep stdout exclusively for probe JSON.
+        # Decoder prints are not an RPC protocol; keep stdout exclusively for probe JSON.
         with redirect_stdout(sys.stderr):
             service = DecoderService(Registry())
         if args.probe:
@@ -138,8 +138,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe:
             print(json.dumps({"api_version": 1, "decoders": [], "diagnostics": [
                 {"source": "host", "name": "", "error": safe_error(exc)}
-            ], "runtime_id": os.environ.get("DECODER_RUNTIME_ID", ""),
-                "generation": os.environ.get("DECODER_GENERATION", ""), "running": False, "status": "failed"}))
+            ], "version": os.environ.get("TRAFFICDECK_VERSION", ""),
+                "running": False, "status": "failed"}))
         else:
             logging.getLogger(__name__).error("decoder host failed: %s", safe_error(exc))
         return 1

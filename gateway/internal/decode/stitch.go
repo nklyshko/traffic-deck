@@ -161,10 +161,10 @@ func (s *stitcher) finish() {
 	for _, f := range s.ds.Flows {
 		if state := s.wsStates[f.ID]; state != nil {
 			results, err := state.Close()
-			s.emitWSResults(f, state, results)
+			state.EmitResults(f, results, func(m *Message) { s.emitMessage(f, m) })
 			if err != nil {
 				u := DecoderFailure(f, state.Dec.Name(), err)
-				u.SNI = decoderSNI(state.Meta)
+				u.SNI = state.Meta.SNI()
 				s.ds.Undecoded = append(s.ds.Undecoded, u)
 			}
 		}
@@ -296,7 +296,7 @@ func (s *stitcher) addWebsocket(l layers, tcp, opcode string) {
 	if opName == "binary" || opName == "text" {
 		state := s.wsState(f)
 		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opName, frameNum)
-		s.emitWSResults(f, state, results)
+		state.EmitResults(f, results, func(m *Message) { s.emitMessage(f, m) })
 		return
 	}
 
@@ -331,51 +331,6 @@ func (s *stitcher) wsState(f *Flow) *WSDecoderState {
 		s.wsStates[f.ID] = state
 	}
 	return state
-}
-
-func (s *stitcher) emitWSResults(f *Flow, state *WSDecoderState, results []WSFrameResult) {
-	for _, res := range results {
-		frameNum, _ := res.Tag.(uint64)
-		if res.Handled {
-			if res.Turn.FromClient {
-				f.RequestBody = append(f.RequestBody, res.Turn.Data...)
-			} else {
-				f.ResponseBody = append(f.ResponseBody, res.Turn.Data...)
-			}
-			for _, fr := range res.Messages {
-				s.emitMessage(f, &Message{
-					ID:           uuid.NewString(),
-					FlowID:       f.ID,
-					FrameNumber:  frameNum,
-					TSUnixMicros: fr.TSUnixMicros,
-					FromClient:   fr.FromClient,
-					// The WebSocket opcode this protocol frame arrived in, not the
-					// protocol's own — that is in Metadata, where it cannot be confused
-					// with a control frame of the same name.
-					Opcode:      res.Frame,
-					Payload:     fr.Payload,
-					Raw:         res.Turn.Data,
-					Metadata:    fr.Fields,
-					DecoderName: state.Dec.Name(),
-				})
-			}
-			if res.Err != nil {
-				DecoderFailure(f, state.Dec.Name(), res.Err)
-			}
-			if res.Err == nil {
-				continue
-			} // a decoder failure must retain this raw frame too
-		}
-		s.emitMessage(f, &Message{
-			ID:           uuid.NewString(),
-			FlowID:       f.ID,
-			FrameNumber:  frameNum,
-			TSUnixMicros: res.Turn.TSUnixMicros,
-			FromClient:   res.Turn.FromClient,
-			Opcode:       res.Frame,
-			Payload:      res.Turn.Data,
-		})
-	}
 }
 
 // wsPayload returns a frame's application payload. With permessage-deflate

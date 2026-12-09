@@ -1,8 +1,8 @@
-# 0016 — Custom decoders are Python modules in a gateway-managed decoder host
+# 0016 — Protocol decoders are Python packages in a gateway-managed decoder host
 
-Status: accepted. See implementation notes below for verification and packaging limits. Replaces ADR-0004 (compiled-in Go decoder modules); the earlier
-record is consolidated below rather than maintained as a separate file. Custom decoders
-are Python modules, not compiled-in Go extensions. Go retains only connection metadata,
+Status: accepted. See implementation notes below for verification and packaging limits. Replaces ADR-0004 (compiled-in Go protocol decoders); the earlier
+record is consolidated below rather than maintained as a separate file. Protocol decoders
+are Python packages or files, not compiled-in Go extensions. Go retains only connection metadata,
 declarative matching and the remote-host client needed by the capture pipelines.
 
 ## Replaced decision: ADR-0004
@@ -18,7 +18,7 @@ compatibility layer have been removed. The original record remains available in 
 
 ## Context
 
-A custom decoder today is a Go package under `gateway/decoders/<name>/`, blank-imported in
+A protocol decoder today is a Go package under `gateway/decoders/<name>/`, blank-imported in
 `cmd/gateway` and compiled into the binary (the former ADR-0004, summarized above). That
 bought a trivial build and no IPC, and it was the right first step for one decoder written
 by the gateway's own author. It does not hold for the second decoder written by anyone else:
@@ -38,7 +38,7 @@ by the gateway's own author. It does not hold for the second decoder written by 
   `Matches(StreamMeta)` and a WebSocket one through a second interface, `MatchesWS(WSMeta)`,
   registered separately; the two meta types carry different fields and the batch path has to
   fake an SNI to fill one of them. Hostname, address and byte-prefix decisions hidden in
-  plugin code cannot be evaluated without running that code. A declarative descriptor
+  decoder code cannot be evaluated without running that code. A declarative descriptor
   keeps these decisions inspectable when the implementation moves out of process.
 
 The alternatives considered, and why they lose:
@@ -171,7 +171,7 @@ resolved by the same executable-based install resolver as the MCP server —
 `TRAFFICDECK_SERVICE_DECODERS` override, else a prepared dev host from `decoders/host/` or
 the installed host, with the custom environment selection in decision 6 — and switched off
 with `GATEWAY_DECODERS=off`. A gateway that cannot locate it logs that and runs with no
-custom decoders, as it does today for a missing MCP launcher.
+protocol decoders, as it does today for a missing MCP launcher.
 
 **2. The host speaks `DecoderService`; the gateway is the client.** The same inversion as
 `CaptureSourceService`: the gateway spawns, allocates the address, and dials.
@@ -249,7 +249,7 @@ message ConnMeta {
   uint32 server_port = 4;
   string client_addr = 5;
   string path = 6;                    // WS: the Upgrade request path; "" elsewhere
-  bytes  first_client_bytes = 7;      // TCP: the peeked stream; WS: the first delivered frame
+  bytes  first_client_bytes = 7;      // TCP: peeked client stream; WS: first non-empty client data message (up to 64 KiB)
 }
 ```
 
@@ -312,7 +312,7 @@ enum MatchMode { ANY = 0; ALL = 1; }
 message MatchRules {
   MatchMode combine = 1;             // ANY (default) or ALL across populated identity groups
   repeated string host = 2;           // suffix on any of ConnMeta.names (label boundary)
-  repeated string ip_prefix = 3;      // dotted prefix on server_ip
+  repeated string ip_prefix = 3;      // dotted IPv4 prefix or IPv4/IPv6 CIDR on server_ip
   repeated PrefixRule prefix = 4;     // bytes at an offset of first_client_bytes
   repeated string path_prefix = 5;    // WS only; rejected on TCP registrations
   repeated uint32 port = 6;           // AND: constrains the rules above
@@ -341,7 +341,7 @@ to imply one (an MTProto `full` or obfuscated2 stream needs 64 bytes to judge) �
 a connection native protocol classification did not take, holds dispatch until it has
 that many client bytes, the server supplies a non-native prefix, or the connection ends.
 Supported native layers (transport, TLS, HTTP and WebSocket framing) are handled or checked
-before any custom decoder API is reached, including an optional `Match` RPC. The native
+before any protocol decoder API is reached, including an optional `Match` RPC. The native
 HTTP implementations own recognition and return `NeedMore`, `Recognized`, or `NotRecognized`;
 there is no separate protocol classifier. Only `NotRecognized` from all native application
 handlers permits custom matching. Recognition is independent of emitted flows and remains
@@ -353,7 +353,7 @@ Fragmented native prefixes remain buffered within the 64 KiB peek limit; an unre
 `NeedMore` at EOF or the limit is indexed as undecoded without custom matching. Unclaimed
 `NotRecognized` plaintext is also indexed directly, rather than fed to a fallback HTTP parser.
 The batch path asks the same native handlers for their verdict even when native control
-frames produced no HTTP request/response flow. WebSocket custom decoders receive only payloads after native
+frames produced no HTTP request/response flow. WebSocket protocol decoders receive only payloads after native
 upgrade and frame parsing. Thus a decoder's host rule never swallows a recognized HTTP
 connection to the same host. When several decoders claim a connection the lowest name wins.
 
@@ -396,9 +396,12 @@ class ExampleWebSocketDecoder(Decoder):
 
 Both registrations require a matching hostname **and** the prefix. Values inside the host
 group remain alternatives. No-name prefix fallback is not implicit: a package that wants
-it adds another rule, which is OR'd with the first. WS selection still uses the first
-delivered data message, so this strict rule requires client bytes containing the prefix at
-selection time. Native HTTP classification remains prior to raw-TCP matching.
+it adds another rule, which is OR'd with the first. For WebSocket, when any candidate
+decoder depends on `first_client_bytes` (`prefix`, `peek_bytes`, or `needs_rpc`), selection
+waits for the first non-empty client data message (up to 64 KiB) and buffers earlier server
+frames up to 4,096 frames or 16 MiB before replaying them once selection finishes (or
+flushing them raw on limit/close); control frames pass through raw immediately. Native HTTP
+classification remains prior to raw-TCP matching.
 
 **6. The decoder SDK is exported as a wheel; external decoders are ordinary packages.**
 A decoder author's project and the gateway's execution environment are different things.
@@ -502,9 +505,10 @@ A repository can register any number of decoders. Its minimal project looks like
 
 ```text
 example-decoder/
+  .gitignore                # ignores wheels/
   pyproject.toml
-  uv.lock
-  wheels/
+  uv.lock                   # optional; may remain tracked
+  wheels/                   # generated locally via `trafficdeck sdk export`; Git-ignored
     trafficdeck_decoder_sdk-<version>-py3-none-any.whl
     sdk-export.toml
   src/example_decoder/__init__.py
@@ -521,28 +525,39 @@ dependencies = ["trafficdeck-decoder-sdk>=1.0,<2"]
 [project.entry-points."trafficdeck.decoders"]
 example_tcp = "example_decoder:ExampleTCPDecoder"
 
-[tool.uv]
-find-links = ["wheels"]
+[[tool.uv.index]]
+name = "trafficdeck-sdk"
+url = "wheels"
+format = "flat"
+explicit = true
+
+[tool.uv.sources]
+trafficdeck-decoder-sdk = { index = "trafficdeck-sdk" }
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 ```
 
-The author exports the SDK, then runs `uv sync` and their unit tests in this repository's
-own `.venv`. The SDK's test helpers instantiate sessions, feed directional chunks and
-inspect messages without a running gateway, a phone or a capture. Build/test dependencies
-remain the project's to declare. A repository committed with its wheel export and lockfile
-has no absolute dependency on the author's app location or TrafficDeck checkout. Obtaining
-other dependencies still requires an index/cache unless separately vendored.
+The author exports the SDK into the Git-ignored `wheels/` directory, then runs `uv sync`
+and their unit tests in this repository's own `.venv`. The SDK's test helpers instantiate
+sessions, feed directional chunks and inspect messages without a running gateway, a phone
+or a capture. Build/test dependencies remain the project's to declare. `wheels/` and its
+provenance manifest are generated local development artifacts and are not committed to the
+decoder repository; `uv.lock` can remain tracked (or ignored). On a fresh clone, the author
+re-exports the SDK (`trafficdeck sdk export ./wheels --sdk decoders`), refreshes the SDK
+entry if locked (`uv lock --upgrade-package trafficdeck-decoder-sdk`), and runs `uv sync` —
+with no absolute dependency on an app bundle or TrafficDeck checkout. Obtaining other
+dependencies still requires an index/cache unless separately vendored.
 
 The package's dependency on the SDK is a compatibility range, not an absolute wheel path
-or a direct reference to the author's app. `find-links` supplies that dependency for local
-uv development; it is not a transitive installer instruction. When TrafficDeck installs the
-package, TrafficDeck supplies its own exact compatible SDK wheel. The author's `uv.lock`,
-`.venv` and vendored test SDK are not copied into the host environment. Each external package
-owns its codec dependencies; the SDK remains lightweight. Multiple repositories are just
-multiple installed distributions, not nested venvs or separate servers.
+or a direct reference to the author's app. The explicit named flat index supplies only
+`trafficdeck-decoder-sdk` for local uv development without pinning a wheel filename; it is
+not a transitive installer instruction. When TrafficDeck installs the package, TrafficDeck
+supplies its own exact compatible SDK wheel. The author's `uv.lock`, `.venv` and locally
+exported test SDK are not copied into the host environment. Each external package owns its
+codec dependencies; the SDK remains lightweight. Multiple repositories are just multiple
+installed distributions, not nested venvs or separate servers.
 
 ### 6.4 Configuration and TrafficDeck-managed environments
 
@@ -574,56 +589,62 @@ commit in the managed lockfile; ordinary sync preserves existing compatible reso
 whereas update deliberately refreshes them. No credentials are written into package specs;
 private repositories use the user's Git credential setup.
 
-Each runtime uses its own environment generations:
+Installed and development builds keep separate environment roots:
 
 ```text
 $TRAFFIC_DECK_HOME/
   config.toml
   decoders/*.py
-  decoder-runtimes/<runtime-id>/
-    active.toml
-    generations/<generation-id>/
+  decoder-env/                 # installed build's synced environments (only when customized)
+    active.toml                # env_id, trafficdeck_version, desired_hash
+    envs/<env-id>/
       pyproject.toml
       uv.lock
       wheels/                  # exact first-party host, SDK and proto wheels
       .venv/
+
+<checkout>/.decoder-build/
+  decoder-env/                 # dev checkout's synced environments (only when customized)
 ```
 
-`runtime-id` identifies the first-party artifact set, Python ABI and platform; it does not
-mean the shared home or just a checkout pathname. Dirty dev source changes produce a new
-identity. Generation metadata records the requested configuration, the resolved lock and
-artifact hashes. Resolution explicitly sources all first-party distributions from this local
-wheel set and pins them; an index or a plugin's wheelhouse cannot replace them. Dev and
-installed gateways may share declarations and local files, but never mutate one another's
-environments. A shared config change can require a separate sync for each runtime.
+Each TrafficDeck binary carries an explicit version (`VERSION` + commit hash, e.g.
+`0.4.0+g<commit12>` for installs and `0.4.0-dev+g<commit12>[.dirty]` for dev builds), also
+recorded in `$PREFIX/install.toml` and `active.toml` (dev builds additionally record the
+first-party Python source digest). Resolution explicitly sources all first-party distributions
+from the local wheel set and pins them; an index or external wheelhouse cannot replace them.
+Dev and installed gateways share declarations and local files, but never mutate one another's
+environments.
 
-Sync takes a per-runtime interprocess lock, creates a new generation at its final path
-(venvs must not be renamed), resolves and installs packages, checks dependency consistency,
-and probes discovery in a disposable process. A failed build or compatibility/import probe
-leaves the current generation active and reports the errors. Valid package metadata cannot
-prove a decoder's behavior correct; it still needs fixtures. No existing environment is
-mutated while a host uses it. An atomic `active.toml` update selects the successfully built
-generation; activation restarts that gateway's host, and existing sessions fail as in decision
-8. A running gateway receives the activation request through its control endpoint; an offline
-sync only prepares the next launch. The selected gateway must match the runtime identity,
-so a dev CLI cannot silently switch an installed gateway's host. Other live gateways retain
-their current generations until explicitly activated/restarted. Generations still in use
-are not removed automatically. Configuration changes from `add` remain visible even if sync
-fails, with desired and active state reported separately; a failed sync never claims the
-package is running.
+Sync takes an interprocess lock, creates a new environment at its final path (venvs must not
+be renamed), resolves and installs packages (`update` adds `--upgrade --refresh` so
+same-version local `file://` sources rebuild cleanly), checks dependency consistency, and
+probes discovery in a disposable process. A failed build or compatibility/import probe deletes
+the staging directory, leaves `active.toml` untouched, and reports the errors. Valid package
+metadata cannot prove a decoder's behavior correct; it still needs fixtures. No existing
+environment is mutated while a host uses it. An atomic `active.toml` update selects the
+successfully built environment, and superseded directories beyond the active and immediately
+preceding environment are pruned to bound disk usage. Activation restarts that gateway's host,
+and existing sessions fail as in decision 8. A running gateway receives the activation request
+through its control endpoint; an offline sync (or `--no-activate` on `add`/`sync`/`update`)
+only prepares the next launch. Activation verifies that the request's TrafficDeck version
+matches the running gateway, so a dev CLI cannot silently switch an installed gateway's host.
+Configuration changes from `add` remain visible even if sync fails, with desired and active
+state reported separately; a failed sync never claims the package is running.
 
 A fresh installation has a prebuilt host venv, following ADR-0017, with no protocol decoders
-bundled. With no external customization it launches directly with an empty decoder registry,
-without `uv`, downloads or home-directory setup. Custom package environments are prepared only by explicit add/sync/update commands;
-starting the gateway executes the selected generation's Python directly, not `uv run`.
-If configuration has changed, startup retains this runtime's last valid selected generation
-and reports that the desired state needs sync. If a new TrafficDeck runtime has no prepared
-custom generation, it reports that sync is required and uses the default empty host, with an
-explicit degraded status. It never silently drops a configured custom environment while claiming it
-is active, never fetches newer Git code, and never modifies a signed/frozen install. An
-already selected but broken generation is reported as unavailable, not silently replaced. A dev gateway needs
-an explicit build/sync of its host environment; source builds may provide that through the
-normal development build target.
+bundled. With no external customization (`[decoders]` empty), `Select` and `Sync` launch or
+return that prebuilt host directly without `uv`, downloads, or writing to `$TRAFFIC_DECK_HOME`
+(removing `active.toml` if the user cleared their last configured decoder). Custom package
+environments are prepared only by explicit add/sync/update commands; starting the gateway
+executes the selected environment's Python directly, not `uv run`. `Select` never spawns
+Python or unzips wheels. If configuration has changed, startup retains the current version's
+last valid environment and reports that sync is pending. If `active.toml` is missing or was
+built for a different TrafficDeck version, startup reports that sync is required and runs the
+prebuilt empty host with an explicit degraded status. It never silently loads an environment
+built for another TrafficDeck version, never fetches newer Git code, and never modifies a
+signed/frozen install. An already selected but corrupted environment for the current version
+is reported as unavailable, not silently replaced. A dev gateway prepares its default host
+venv via `make build` / explicit sync.
 
 ### 6.5 Discovery after environment selection
 
@@ -698,7 +719,7 @@ filterability, exportability or detail-view visibility.
   `viewer.columns` metadata. Extend the presentation contract with optional ordered
   message-column defaults for source-specific workflows; do not reinterpret the
   existing flow-only key.
-- **Decoder modules** declare optional presentation hints in their descriptors:
+- **Protocol decoders** declare optional presentation hints in their descriptors:
   ordered default message fields and field definitions with labels and preferred
   widths. The gateway transports these as data; web and TUI viewers interpret them
   consistently. No renderer code, HTML or executable formatting crosses this interface.
@@ -737,7 +758,7 @@ web/TUI parity, override precedence, empty selections and late-arriving fields.
   bodies (protobuf, msgpack, gRPC-web over POST) and raw UDP (dropped today as
   `undecoded.udp`) become additive work at the call sites, with no decoder changing. That is
   what the TCP/WS unification buys beyond tidiness.
-- **Python becomes a runtime requirement for custom decoders.** It already is one for the
+- **Python becomes a runtime requirement for protocol decoders.** It already is one for the
   TUI, the MCP server and every capture source, so the set of installations that lose
   something is empty; the gateway still decodes HTTP/1.1, HTTP/2, HTTP/3 and WebSocket
   with no host at all.

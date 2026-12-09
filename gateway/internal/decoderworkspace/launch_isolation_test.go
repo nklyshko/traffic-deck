@@ -52,6 +52,7 @@ func TestSyncProbeAndManagedHostIgnorePythonPath(t *testing.T) {
 	writeTestFile(t, w.python(), pythonProxy(python), 0700)
 	t.Setenv("WORKSPACE_REAL_PYTHON", python)
 	t.Setenv("PYTHONPATH", shadowHostFixture(t))
+	writeTestFile(t, filepath.Join(w.home, "config.toml"), "[decoders]\npackages = ['demo-decoder>=1']\n", 0600)
 	launch, err := w.Sync(context.Background(), false)
 	if err != nil {
 		t.Fatalf("sync selected host: %v", err)

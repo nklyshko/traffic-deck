@@ -95,7 +95,7 @@ func TestNativePendingAtPeekLimitDoesNotReachCustom(t *testing.T) {
 	var messages []*Message
 	var failures []*UndecodedConn
 	s := pipelineStream(&messages, &failures)
-	s.onApp(true, []byte("GET /"+strings.Repeat("a", maxDecoderPeek)))
+	s.onApp(true, []byte("GET /"+strings.Repeat("a", decoders.MaxPeek)))
 	s.ReassemblyComplete(nil)
 	s.lt.wg.Wait()
 	if calls != 0 || s.isHTTP || s.isH2 || len(failures) != 1 || failures[0].Reason != UndecodedUnparsed {

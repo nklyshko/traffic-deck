@@ -116,22 +116,20 @@ class DecoderDiagnostic(_message.Message):
     def __init__(self, source: _Optional[str] = ..., name: _Optional[str] = ..., error: _Optional[str] = ..., transport: _Optional[_Union[DecoderTransport, str]] = ...) -> None: ...
 
 class DecoderList(_message.Message):
-    __slots__ = ("api_version", "decoders", "diagnostics", "runtime_id", "generation", "running", "status")
+    __slots__ = ("api_version", "decoders", "diagnostics", "version", "running", "status")
     API_VERSION_FIELD_NUMBER: _ClassVar[int]
     DECODERS_FIELD_NUMBER: _ClassVar[int]
     DIAGNOSTICS_FIELD_NUMBER: _ClassVar[int]
-    RUNTIME_ID_FIELD_NUMBER: _ClassVar[int]
-    GENERATION_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
     RUNNING_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     api_version: int
     decoders: _containers.RepeatedCompositeFieldContainer[DecoderDescriptor]
     diagnostics: _containers.RepeatedCompositeFieldContainer[DecoderDiagnostic]
-    runtime_id: str
-    generation: str
+    version: str
     running: bool
     status: str
-    def __init__(self, api_version: _Optional[int] = ..., decoders: _Optional[_Iterable[_Union[DecoderDescriptor, _Mapping]]] = ..., diagnostics: _Optional[_Iterable[_Union[DecoderDiagnostic, _Mapping]]] = ..., runtime_id: _Optional[str] = ..., generation: _Optional[str] = ..., running: bool = ..., status: _Optional[str] = ...) -> None: ...
+    def __init__(self, api_version: _Optional[int] = ..., decoders: _Optional[_Iterable[_Union[DecoderDescriptor, _Mapping]]] = ..., diagnostics: _Optional[_Iterable[_Union[DecoderDiagnostic, _Mapping]]] = ..., version: _Optional[str] = ..., running: bool = ..., status: _Optional[str] = ...) -> None: ...
 
 class DecoderMatchRequest(_message.Message):
     __slots__ = ("decoder", "conn")
@@ -235,11 +233,11 @@ class DecoderReloadResponse(_message.Message):
     def __init__(self, list: _Optional[_Union[DecoderList, _Mapping]] = ..., stale: _Optional[_Iterable[_Union[DecoderRegistration, _Mapping]]] = ...) -> None: ...
 
 class ReloadDecodersRequest(_message.Message):
-    __slots__ = ("restart", "runtime_id", "activate")
+    __slots__ = ("restart", "version", "activate")
     RESTART_FIELD_NUMBER: _ClassVar[int]
-    RUNTIME_ID_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
     ACTIVATE_FIELD_NUMBER: _ClassVar[int]
     restart: bool
-    runtime_id: str
+    version: str
     activate: bool
-    def __init__(self, restart: bool = ..., runtime_id: _Optional[str] = ..., activate: bool = ...) -> None: ...
+    def __init__(self, restart: bool = ..., version: _Optional[str] = ..., activate: bool = ...) -> None: ...

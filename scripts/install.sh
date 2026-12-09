@@ -64,8 +64,10 @@ if [[ -e "$PREFIX" && ! -e "$PREFIX/install.toml" && ! -e "$PREFIX/.incomplete" 
   die "$PREFIX exists and is not an install; refusing to replace it"
 fi
 
+base_version="0.4.0"
+[[ -f "$ROOT/VERSION" ]] && base_version="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 commit="$(git rev-parse HEAD)"
-version="0.0.0+g${commit:0:12}"
+version="${base_version}+g${commit:0:12}"
 $dirty && version+=".dirty"
 branch="$(git rev-parse --abbrev-ref HEAD)"
 remote_name="$(git config "branch.$branch.remote" || true)"
@@ -138,7 +140,7 @@ for c in $builds; do
   uv export --quiet --frozen --no-dev --no-emit-project --no-emit-local --no-header \
     --project "$dir" -o "$stage/out/requirements/$c.txt" >/dev/null
 done
-(cd gateway && go build -o "$stage/out/bin/trafficdeck" ./cmd/gateway)
+(cd gateway && go build -ldflags "-X github.com/nklyshko/traffic-deck/gateway/internal/install.BuildVersion=$version" -o "$stage/out/bin/trafficdeck" ./cmd/gateway)
 echo "building web"
 mkdir -p "$stage/out/libexec"
 (cd "$stage/src/web/ui" && npm ci --silent && npm run --silent build)
@@ -277,6 +279,7 @@ branch_toml="$(toml_str "${merge#refs/heads/}")"
 
 # Written last: its presence is what makes this directory an install.
 cat > "$PREFIX/install.toml" <<EOF
+version = "$version"
 commit = "$commit"
 dirty = $dirty
 source_dir = $source_toml

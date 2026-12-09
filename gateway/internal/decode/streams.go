@@ -54,9 +54,9 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			if !turn.FromClient {
 				break
 			}
-			n := min(len(turn.Data), maxDecoderPeek-len(meta.FirstClientBytes))
+			n := min(len(turn.Data), decoders.MaxPeek-len(meta.FirstClientBytes))
 			meta.FirstClientBytes = append(meta.FirstClientBytes, turn.Data[:n]...)
-			if len(meta.FirstClientBytes) >= maxDecoderPeek {
+			if len(meta.FirstClientBytes) >= decoders.MaxPeek {
 				break
 			}
 		}
@@ -134,7 +134,7 @@ func nativeStreamResult(turns []decoders.Turn) nativeRecognition {
 		if turn.FromClient {
 			dst = &client
 		}
-		n := min(len(turn.Data), maxDecoderPeek-len(client)-len(server))
+		n := min(len(turn.Data), decoders.MaxPeek-len(client)-len(server))
 		*dst = append(*dst, turn.Data[:n]...)
 		h1, h2 := recognizeHTTP1(client, server), recognizeHTTP2(client, server)
 		if h1 == nativeRecognized || h2 == nativeRecognized {
@@ -147,7 +147,7 @@ func nativeStreamResult(turns []decoders.Turn) nativeRecognition {
 		if result == nativeNotRecognized && (!turn.FromClient || len(client) >= max(1, decoderPeekBytes())) {
 			return result
 		}
-		if len(client)+len(server) == maxDecoderPeek {
+		if len(client)+len(server) == decoders.MaxPeek {
 			return result
 		}
 	}

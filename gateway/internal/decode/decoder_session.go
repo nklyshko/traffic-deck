@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 )
-
-const maxDecoderPeek = 64 << 10
 
 func tcpConnMeta(sni, serverHost, serverPort, clientAddr string) decoders.ConnMeta {
 	port, _ := strconv.ParseUint(serverPort, 10, 16)
@@ -35,16 +35,7 @@ func wsConnMeta(f *Flow, sni string) decoders.ConnMeta {
 	return m
 }
 
-func decoderPeekBytes() int { return min(max(decoders.MaxPeekBytes(), 0), maxDecoderPeek) }
-
-func decoderSNI(meta decoders.ConnMeta) string {
-	for _, n := range meta.Names {
-		if n.Source == "sni" {
-			return n.Name
-		}
-	}
-	return ""
-}
+func decoderPeekBytes() int { return min(max(decoders.MaxPeekBytes(), 0), decoders.MaxPeek) }
 
 func decoderError(name string, err error) string {
 	line, _, _ := strings.Cut(err.Error(), "\n")
@@ -114,7 +105,7 @@ func (s *WSDecoderState) Feed(turn decoders.Turn, frame string, tag any) []WSFra
 	}
 	if !s.decided {
 		if turn.FromClient && len(turn.Data) > 0 {
-			s.Meta.FirstClientBytes = append([]byte(nil), turn.Data[:min(len(turn.Data), maxDecoderPeek)]...)
+			s.Meta.FirstClientBytes = append([]byte(nil), turn.Data[:min(len(turn.Data), decoders.MaxPeek)]...)
 			return s.decideAndFlush(wsPendingFrame{turn: turn, frame: frame, tag: tag})
 		}
 		if decoders.NeedsClientBytes(s.Meta) &&
@@ -192,17 +183,84 @@ func (s *WSDecoderState) Close() ([]WSFrameResult, error) {
 	return flushed, s.Err
 }
 
+// EmitResults applies a batch of WebSocket frame outcomes to f and invokes emit
+// for each resulting decoded or raw pass-through message. It returns true when
+// at least one frame was claimed by the selected decoder.
+//
+// When a WSFrameResult carries a *Message Tag (pushed capture path), raw
+// pass-through frames re-emit that original message and decoded messages inherit
+// its FrameNumber. When Tag is a uint64 (pcap stitcher), FrameNumber is set from
+// that value.
+func (s *WSDecoderState) EmitResults(f *Flow, results []WSFrameResult, emit func(*Message)) bool {
+	handled := false
+	for _, res := range results {
+		var frameNum uint64
+		orig, isOrig := res.Tag.(*Message)
+		if isOrig {
+			frameNum = orig.FrameNumber
+		} else {
+			frameNum, _ = res.Tag.(uint64)
+		}
+		if res.Handled {
+			handled = true
+			// Keep every claimed payload, including partial frames and the failing chunk.
+			if res.Turn.FromClient {
+				f.RequestBody = append(f.RequestBody, res.Turn.Data...)
+				f.RequestBytes = uint64(len(f.RequestBody))
+			} else {
+				f.ResponseBody = append(f.ResponseBody, res.Turn.Data...)
+			}
+			for _, fr := range res.Messages {
+				emit(&Message{
+					ID:           uuid.NewString(),
+					FlowID:       f.ID,
+					FrameNumber:  frameNum,
+					TSUnixMicros: fr.TSUnixMicros,
+					FromClient:   fr.FromClient,
+					// The WebSocket opcode this protocol frame arrived in, not the
+					// protocol's own — that is in Metadata, where it cannot be confused
+					// with a control frame of the same name.
+					Opcode:      res.Frame,
+					Payload:     fr.Payload,
+					Raw:         res.Turn.Data,
+					Metadata:    fr.Fields,
+					DecoderName: s.Dec.Name(),
+				})
+			}
+			if res.Err != nil {
+				DecoderFailure(f, s.Dec.Name(), res.Err)
+			}
+		}
+		if !res.Handled || res.Err != nil {
+			if isOrig {
+				emit(orig)
+			} else {
+				emit(&Message{
+					ID:           uuid.NewString(),
+					FlowID:       f.ID,
+					FrameNumber:  frameNum,
+					TSUnixMicros: res.Turn.TSUnixMicros,
+					FromClient:   res.Turn.FromClient,
+					Opcode:       res.Frame,
+					Payload:      res.Turn.Data,
+				})
+			}
+		}
+	}
+	return handled
+}
+
 // CoalesceTurns reduces RPC overhead without moving bytes across a direction change.
 // The final byte's capture time is the completion time of a coarse chunk.
 func CoalesceTurns(turns []decoders.Turn) []decoders.Turn {
 	var out []decoders.Turn
 	for _, t := range turns {
 		for len(t.Data) > 0 {
-			if len(out) == 0 || out[len(out)-1].FromClient != t.FromClient || len(out[len(out)-1].Data) == maxDecoderPeek {
+			if len(out) == 0 || out[len(out)-1].FromClient != t.FromClient || len(out[len(out)-1].Data) == decoders.MaxPeek {
 				out = append(out, decoders.Turn{FromClient: t.FromClient})
 			}
 			p := &out[len(out)-1]
-			n := min(len(t.Data), maxDecoderPeek-len(p.Data))
+			n := min(len(t.Data), decoders.MaxPeek-len(p.Data))
 			p.Data = append(p.Data, t.Data[:n]...)
 			p.TSUnixMicros = t.TSUnixMicros
 			t.Data = t.Data[n:]

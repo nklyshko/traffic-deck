@@ -312,10 +312,10 @@ class GatewayClient:
     async def list_decoders(self):
         return await self._ctrl().ListDecoders(control_pb2.Empty())
 
-    async def reload_decoders(self, restart: bool = False, runtime_id: str = "",
+    async def reload_decoders(self, restart: bool = False, version: str = "",
                               activate: bool = False):
         return await self._ctrl().ReloadDecoders(decoder_pb2.ReloadDecodersRequest(
-            restart=restart, runtime_id=runtime_id, activate=activate), timeout=150.0)
+            restart=restart, version=version, activate=activate), timeout=150.0)
 
     async def list_services(self):
         """The gateway-owned auxiliary services and whether each is running."""

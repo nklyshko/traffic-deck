@@ -802,7 +802,7 @@ func (s *tcpStream) onApp(fromClient bool, plain []byte) {
 	}
 	if !s.decided {
 		// Only the peek is held; a large decrypted record must not grow this window.
-		n := min(len(plain), maxDecoderPeek-s.preBytes)
+		n := min(len(plain), decoders.MaxPeek-s.preBytes)
 		if n > 0 {
 			s.preBuf = append(s.preBuf, appChunk{fromClient, append([]byte(nil), plain[:n]...), s.curTS})
 			s.preBytes += n
@@ -813,7 +813,7 @@ func (s *tcpStream) onApp(fromClient bool, plain []byte) {
 			}
 		}
 		result := s.offerNative(s.peek)
-		if result != nativeRecognized && s.preBytes < maxDecoderPeek &&
+		if result != nativeRecognized && s.preBytes < decoders.MaxPeek &&
 			(result == nativeNeedMore || (fromClient && len(s.peek) < max(1, decoderPeekBytes()))) {
 			return
 		}
@@ -929,11 +929,11 @@ func (s *tcpStream) feedCustom(fromClient bool, plain []byte) {
 			s.flushCustom()
 		}
 		for len(plain) > 0 {
-			n := min(len(plain), maxDecoderPeek-len(s.customPending.Data))
+			n := min(len(plain), decoders.MaxPeek-len(s.customPending.Data))
 			s.customPending.FromClient, s.customPending.TSUnixMicros = fromClient, turn.TSUnixMicros
 			s.customPending.Data = append(s.customPending.Data, plain[:n]...)
 			plain = plain[n:]
-			if len(s.customPending.Data) == maxDecoderPeek {
+			if len(s.customPending.Data) == decoders.MaxPeek {
 				s.flushCustom()
 			}
 		}

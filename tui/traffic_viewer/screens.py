@@ -3204,8 +3204,7 @@ class ServicesScreen(Screen):
             result = (await self.app.client.reload_decoders(restart=restart) if reload
                       else await self.app.client.list_decoders())
             status = (f"{'running' if result.running else 'stopped'} — {result.status}\n"
-                      f"Runtime: {result.runtime_id or '—'}\n"
-                      f"Generation: {result.generation or '—'}")
+                      f"Version: {result.version or '—'}")
             self.query_one("#decoder-status", Static).update(Text(status))
             table = self.query_one("#decoders", DataTable)
             table.clear()
@@ -3218,7 +3217,7 @@ class ServicesScreen(Screen):
             self.query_one("#decoder-diagnostics", Static).update(Text(
                 ("Discovery diagnostics\n" + diagnostics) if diagnostics else "No discovery diagnostics."))
             if not result.decoders:
-                status += "\nNo custom decoders loaded."
+                status += "\nNo protocol decoders loaded."
                 self.query_one("#decoder-status", Static).update(Text(status))
             self._loaded = True
             error.update("")

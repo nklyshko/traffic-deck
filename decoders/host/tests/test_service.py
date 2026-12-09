@@ -406,9 +406,9 @@ def test_list_preserves_registration_transport_and_rule_combine(tmp_path):
 
 
 def test_match_list_reload_rpc(tmp_path):
-    host = service(tmp_path, runtime_id="runtime", generation="generation")
+    host = service(tmp_path, version="0.4.0+g1234567890ab")
     listed = host.ListDecoders(pb.DecoderEmpty(), None)
-    assert listed.api_version == 1 and listed.runtime_id == "runtime" and listed.running
+    assert listed.api_version == 1 and listed.version == "0.4.0+g1234567890ab" and listed.running
     assert listed.decoders[0].match[0].needs_rpc
     result = host.Match(pb.DecoderMatchRequest(decoder="echo", conn=pb.DecoderConnMeta(first_client_bytes=b"yes")), None)
     assert result.matches and not result.error
