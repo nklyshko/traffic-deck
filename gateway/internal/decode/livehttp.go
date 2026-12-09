@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -338,9 +339,10 @@ func isWSUpgrade(resp *http.Response) bool {
 // emitting a Message per frame and refreshing the flow's frame count. The two
 // goroutines share the flow under wsMu; they exit when close() shuts the byte streams.
 //
-// Descriptor matching waits for a delivered data frame so prefix rules can inspect
-// its payload. The host session only sees its declared frame types; control frames
-// and unclaimed connections pass through raw.
+// Descriptor matching waits for client payload bytes whenever a registered WS
+// decoder depends on FirstClientBytes, buffering earlier server frames so they can
+// also be decoded. The host session only sees its declared frame types; control
+// frames and unclaimed connections pass through raw.
 func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 	state := &WSDecoderState{Meta: wsConnMeta(f, h.owner.conn.SNI())}
 	remaining := 2
@@ -350,33 +352,46 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 			FromClient: fromClient, Opcode: opcode, Payload: payload, Raw: raw, Metadata: fields,
 			DecoderName: decoderName})
 	}
+	emitResults := func(results []WSFrameResult) {
+		for _, res := range results {
+			if res.Handled {
+				// Keep every claimed payload, including partial frames and the failing chunk.
+				if res.Turn.FromClient {
+					f.RequestBody = append(f.RequestBody, res.Turn.Data...)
+				} else {
+					f.ResponseBody = append(f.ResponseBody, res.Turn.Data...)
+				}
+				for _, fr := range res.Messages {
+					emitMsg(res.Frame, fr.FromClient, fr.Payload, res.Turn.Data, fr.Fields, fr.TSUnixMicros, state.Dec.Name())
+				}
+			}
+			if !res.Handled || res.Err != nil {
+				emitMsg(res.Frame, res.Turn.FromClient, res.Turn.Data, nil, nil, res.Turn.TSUnixMicros, "")
+			}
+			if res.Err != nil {
+				DecoderFailure(f, state.Dec.Name(), res.Err)
+			}
+		}
+		if len(results) > 0 {
+			h.onFlow(f, false)
+		}
+	}
 	emit := func(opcode string, fromClient bool, payload []byte) {
 		h.wsMu.Lock()
-		defer h.wsMu.Unlock()
 		stream := h.resp
 		if fromClient {
 			stream = h.req
 		}
 		ts := tsMicros(stream.LastTS())
-		frames, handled, err := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode)
-		if handled {
-			// Keep every claimed payload, including partial frames and the failing chunk.
-			if fromClient {
-				f.RequestBody = append(f.RequestBody, payload...)
-			} else {
-				f.ResponseBody = append(f.ResponseBody, payload...)
-			}
-			for _, fr := range frames {
-				emitMsg(opcode, fr.FromClient, fr.Payload, payload, fr.Fields, fr.TSUnixMicros, state.Dec.Name())
-			}
+		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode, nil)
+		emitResults(results)
+		deferred := len(results) == 0
+		h.wsMu.Unlock()
+		if deferred {
+			// Yield outside wsMu so the client reader goroutine can deliver its
+			// initial frame rather than being starved by buffered server frames.
+			runtime.Gosched()
 		}
-		if !handled || err != nil {
-			emitMsg(opcode, fromClient, payload, nil, nil, ts, "")
-		}
-		if err != nil {
-			DecoderFailure(f, state.Dec.Name(), err)
-		}
-		h.onFlow(f, false)
 	}
 	read := func(br *bufio.Reader, fromClient bool) {
 		defer func() {
@@ -384,7 +399,9 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 			defer h.wsMu.Unlock()
 			remaining--
 			if remaining == 0 {
-				if err := state.Close(); err != nil {
+				results, err := state.Close()
+				emitResults(results)
+				if err != nil {
 					u := DecoderFailure(f, state.Dec.Name(), err)
 					u.SNI = decoderSNI(state.Meta)
 					h.owner.lt.reportUndecoded(u)

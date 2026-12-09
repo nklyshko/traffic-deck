@@ -86,11 +86,14 @@ func TestWSDecoderNilSessionIsFailure(t *testing.T) {
 	opens := 0
 	installPipelineDecoder(t, pipelineDescriptor(trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, 0), func(decoders.ConnMeta) decoders.Session { opens++; return nil })
 	s := &WSDecoderState{Meta: decoders.ConnMeta{Transport: decoders.WS}}
-	if _, handled, err := s.Feed(decoders.Turn{FromClient: true, Data: []byte("MAGIC\x00")}, "binary"); !handled || err == nil {
-		t.Fatalf("nil session handled=%v err=%v", handled, err)
+	res := s.Feed(decoders.Turn{FromClient: true, Data: []byte("MAGIC\x00")}, "binary", nil)
+	if len(res) != 1 || !res[0].Handled || res[0].Err == nil {
+		t.Fatalf("nil session res=%+v", res)
 	}
-	s.Feed(decoders.Turn{Data: []byte("after")}, "binary")
-	if s.Close() == nil || s.Close() == nil || opens != 1 {
+	s.Feed(decoders.Turn{Data: []byte("after")}, "binary", nil)
+	_, err1 := s.Close()
+	_, err2 := s.Close()
+	if err1 == nil || err2 == nil || opens != 1 {
 		t.Fatalf("nil session retried/lost failure: %+v opens=%d", s, opens)
 	}
 }
@@ -274,5 +277,236 @@ func TestStitchWSTextPrefixMetadataAndCloseFailure(t *testing.T) {
 	}
 	if len(ds.Undecoded) != 1 || ds.Undecoded[0].Reason != UndecodedDecoderFailed || string(ds.Flows[0].RequestBody) != "MAGIC\x00text" || sess.closes != 1 {
 		t.Fatalf("closure %+v", ds.Undecoded)
+	}
+}
+
+func maxWSDescriptor() *trafficv1.DecoderDescriptor {
+	return &trafficv1.DecoderDescriptor{
+		Name:      "max",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match: []*trafficv1.DecoderMatchRules{{
+			Combine:    trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+			Host:       []string{"oneme.ru"},
+			PathPrefix: []string{"/websocket"},
+			Prefix:     []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}}},
+		}},
+	}
+}
+
+func TestWSDecoderServerFirstBuffersUntilClientInit(t *testing.T) {
+	sess := &pipelineSession{}
+	var meta decoders.ConnMeta
+	installPipelineDecoder(t, maxWSDescriptor(), func(m decoders.ConnMeta) decoders.Session { meta = m; return sess })
+
+	s := &WSDecoderState{Meta: decoders.ConnMeta{
+		Transport: decoders.WS,
+		Names:     []decoders.Name{{Name: "api.oneme.ru", Source: "sni"}},
+		Path:      "/websocket",
+	}}
+
+	// Control frames pass through immediately without triggering selection.
+	pingRes := s.Feed(decoders.Turn{Data: []byte("ping"), TSUnixMicros: 1}, "ping", "tag-ping")
+	if len(pingRes) != 1 || pingRes[0].Handled || pingRes[0].Tag != "tag-ping" || s.decided {
+		t.Fatalf("control frame %+v decided=%v", pingRes, s.decided)
+	}
+
+	// Server frames and empty client frames wait for client payload bytes.
+	if res := s.Feed(decoders.Turn{Data: []byte("srv-text"), TSUnixMicros: 10}, "text", "tag-s-text"); len(res) != 0 || s.decided {
+		t.Fatalf("server text prematurely decided: %+v", res)
+	}
+	srv1 := []byte("srv-bin-1")
+	if res := s.Feed(decoders.Turn{Data: srv1, TSUnixMicros: 20}, "binary", "tag-s1"); len(res) != 0 || s.decided {
+		t.Fatalf("server binary 1 prematurely decided: %+v", res)
+	}
+	copy(srv1, "MUTATED!!") // buffered payload must be copied
+	if res := s.Feed(decoders.Turn{Data: []byte("srv-bin-2"), TSUnixMicros: 30}, "binary", "tag-s2"); len(res) != 0 || s.decided {
+		t.Fatalf("server binary 2 prematurely decided: %+v", res)
+	}
+	if res := s.Feed(decoders.Turn{FromClient: true, TSUnixMicros: 35}, "binary", "tag-c-empty"); len(res) != 0 || s.decided {
+		t.Fatalf("empty client frame prematurely decided: %+v", res)
+	}
+
+	// First non-empty client payload triggers matching and flushes buffered frames in order.
+	initBytes := []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06, 'i', 'n', 'i', 't'}
+	res := s.Feed(decoders.Turn{FromClient: true, Data: initBytes, TSUnixMicros: 40}, "binary", "tag-c1")
+	if !s.decided || s.Dec == nil || s.Dec.Name() != "max" {
+		t.Fatalf("decoder not selected: decided=%v dec=%v", s.decided, s.Dec)
+	}
+	if !bytes.Equal(meta.FirstClientBytes, initBytes) {
+		t.Fatalf("FirstClientBytes=%x, want %x", meta.FirstClientBytes, initBytes)
+	}
+	if len(res) != 5 {
+		t.Fatalf("got %d flushed results, want 5: %+v", len(res), res)
+	}
+	// 0: server text passes through raw (max accepts binary only).
+	if res[0].Handled || res[0].Frame != "text" || string(res[0].Turn.Data) != "srv-text" || res[0].Tag != "tag-s-text" {
+		t.Fatalf("result[0] = %+v", res[0])
+	}
+	// 1: server binary 1 decoded with unmutated bytes and preserved timestamp.
+	if !res[1].Handled || res[1].Tag != "tag-s1" || len(res[1].Messages) != 1 || string(res[1].Messages[0].Payload) != "D:srv-bin-1" || res[1].Messages[0].TSUnixMicros != 20 {
+		t.Fatalf("result[1] = %+v", res[1])
+	}
+	// 2: server binary 2 decoded.
+	if !res[2].Handled || res[2].Tag != "tag-s2" || len(res[2].Messages) != 1 || string(res[2].Messages[0].Payload) != "D:srv-bin-2" {
+		t.Fatalf("result[2] = %+v", res[2])
+	}
+	// 3: empty client binary decoded.
+	if !res[3].Handled || res[3].Tag != "tag-c-empty" || len(res[3].Messages) != 1 || string(res[3].Messages[0].Payload) != "D:" {
+		t.Fatalf("result[3] = %+v", res[3])
+	}
+	// 4: client INIT decoded.
+	if !res[4].Handled || res[4].Tag != "tag-c1" || len(res[4].Messages) != 1 || !bytes.Equal(res[4].Messages[0].Payload, append([]byte("D:"), initBytes...)) {
+		t.Fatalf("result[4] = %+v", res[4])
+	}
+
+	// Subsequent frames dispatch directly.
+	after := s.Feed(decoders.Turn{Data: []byte("srv-bin-3"), TSUnixMicros: 50}, "binary", "tag-s3")
+	if len(after) != 1 || !after[0].Handled || string(after[0].Messages[0].Payload) != "D:srv-bin-3" {
+		t.Fatalf("after = %+v", after)
+	}
+	flushed, err := s.Close()
+	if len(flushed) != 0 || err != nil || sess.closes != 1 {
+		t.Fatalf("close flushed=%+v err=%v closes=%d", flushed, err, sess.closes)
+	}
+}
+
+func TestWSDecoderServerOnlyFlushesOnClose(t *testing.T) {
+	t.Run("unmatched prefix flushes raw", func(t *testing.T) {
+		opens := 0
+		installPipelineDecoder(t, maxWSDescriptor(), func(decoders.ConnMeta) decoders.Session { opens++; return &pipelineSession{} })
+		s := &WSDecoderState{Meta: decoders.ConnMeta{
+			Transport: decoders.WS,
+			Names:     []decoders.Name{{Name: "api.oneme.ru", Source: "sni"}},
+			Path:      "/websocket",
+		}}
+		if res := s.Feed(decoders.Turn{Data: []byte("srv1"), TSUnixMicros: 10}, "binary", 1); len(res) != 0 {
+			t.Fatalf("expected buffered, got %+v", res)
+		}
+		if res := s.Feed(decoders.Turn{Data: []byte("srv2"), TSUnixMicros: 20}, "binary", 2); len(res) != 0 {
+			t.Fatalf("expected buffered, got %+v", res)
+		}
+		flushed, err := s.Close()
+		if err != nil || opens != 0 || len(flushed) != 2 {
+			t.Fatalf("close flushed=%+v err=%v opens=%d", flushed, err, opens)
+		}
+		if flushed[0].Handled || string(flushed[0].Turn.Data) != "srv1" || flushed[1].Handled || string(flushed[1].Turn.Data) != "srv2" {
+			t.Fatalf("raw flush lost data: %+v", flushed)
+		}
+		if again, err := s.Close(); len(again) != 0 || err != nil {
+			t.Fatalf("second close returned %+v err=%v", again, err)
+		}
+	})
+
+	t.Run("rpc matcher evaluates on close and decodes buffered", func(t *testing.T) {
+		rpcCalls := 0
+		sess := &pipelineSession{}
+		d := &trafficv1.DecoderDescriptor{
+			Name:      "rpc-ws",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+			Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"rpc.test"}, NeedsRpc: true}},
+		}
+		if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+			Descriptor: d,
+			MatchRPC:   func(decoders.ConnMeta) bool { rpcCalls++; return true },
+			NewSession: func(decoders.ConnMeta) decoders.Session { return sess },
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+
+		s := &WSDecoderState{Meta: decoders.ConnMeta{Transport: decoders.WS, Names: []decoders.Name{{Name: "rpc.test", Source: "sni"}}}}
+		if res := s.Feed(decoders.Turn{Data: []byte("srv1"), TSUnixMicros: 10}, "binary", nil); len(res) != 0 || rpcCalls != 0 {
+			t.Fatalf("rpc called prematurely: res=%+v calls=%d", res, rpcCalls)
+		}
+		flushed, err := s.Close()
+		if err != nil || rpcCalls != 1 || sess.closes != 1 || len(flushed) != 1 || !flushed[0].Handled || string(flushed[0].Messages[0].Payload) != "D:srv1" {
+			t.Fatalf("close flush rpc=%d closes=%d err=%v flushed=%+v", rpcCalls, sess.closes, err, flushed)
+		}
+	})
+
+	t.Run("zero frames does not invoke rpc on close", func(t *testing.T) {
+		rpcCalls := 0
+		d := &trafficv1.DecoderDescriptor{
+			Name:      "rpc-ws",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+			Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"rpc.test"}, NeedsRpc: true}},
+		}
+		if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+			Descriptor: d,
+			MatchRPC:   func(decoders.ConnMeta) bool { rpcCalls++; return true },
+			NewSession: func(decoders.ConnMeta) decoders.Session { return &pipelineSession{} },
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+		s := &WSDecoderState{Meta: decoders.ConnMeta{Transport: decoders.WS, Names: []decoders.Name{{Name: "rpc.test", Source: "sni"}}}}
+		if flushed, err := s.Close(); len(flushed) != 0 || err != nil || rpcCalls != 0 {
+			t.Fatalf("empty close flushed=%+v err=%v rpc=%d", flushed, err, rpcCalls)
+		}
+	})
+}
+
+func TestWSDecoderPendingBoundsAndUnrelatedHost(t *testing.T) {
+	installPipelineDecoder(t, maxWSDescriptor(), func(decoders.ConnMeta) decoders.Session { return &pipelineSession{} })
+
+	// Unrelated host decides immediately without buffering.
+	other := &WSDecoderState{Meta: decoders.ConnMeta{
+		Transport: decoders.WS,
+		Names:     []decoders.Name{{Name: "other.example", Source: "sni"}},
+		Path:      "/websocket",
+	}}
+	if res := other.Feed(decoders.Turn{Data: []byte("srv")}, "binary", nil); len(res) != 1 || res[0].Handled || !other.decided {
+		t.Fatalf("unrelated host buffered: res=%+v decided=%v", res, other.decided)
+	}
+
+	// Matching host respects pending byte limit and flushes without losing frames.
+	oldBytes, oldFrames := wsPendingByteLimit, wsPendingFrameLimit
+	wsPendingByteLimit, wsPendingFrameLimit = 10, 4
+	t.Cleanup(func() { wsPendingByteLimit, wsPendingFrameLimit = oldBytes, oldFrames })
+
+	s := &WSDecoderState{Meta: decoders.ConnMeta{
+		Transport: decoders.WS,
+		Names:     []decoders.Name{{Name: "api.oneme.ru", Source: "sni"}},
+		Path:      "/websocket",
+	}}
+	if res := s.Feed(decoders.Turn{Data: []byte("123456")}, "binary", nil); len(res) != 0 || s.decided {
+		t.Fatalf("frame within bound not buffered: %+v", res)
+	}
+	res := s.Feed(decoders.Turn{Data: []byte("78901")}, "binary", nil)
+	if !s.decided || len(res) != 2 || res[0].Handled || res[1].Handled || string(res[0].Turn.Data) != "123456" || string(res[1].Turn.Data) != "78901" || len(s.pending) != 0 {
+		t.Fatalf("bound overflow did not flush raw: decided=%v res=%+v pending=%d", s.decided, res, len(s.pending))
+	}
+}
+
+func TestStitchWSServerFirstAndServerOnly(t *testing.T) {
+	sess := &pipelineSession{}
+	installPipelineDecoder(t, maxWSDescriptor(), func(decoders.ConnMeta) decoders.Session { return sess })
+	initBytes := []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06, 'i', 'n', 'i', 't'}
+
+	ds := &Dataset{}
+	st := newStitcher(ds, nil)
+	// Flow 1: server frame arrives before client INIT -> both decoded with original frame numbers.
+	st.add(layers{fTCPStream: {"1"}, fFrameNum: {"1"}, fFrameTime: {"100"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fIPDst: {"10.0.0.2"}, fTCPDstPort: {"443"}, fH1Method: {"GET"}, fH1Host: {"api.oneme.ru"}, fH1URI: {"/websocket"}})
+	st.add(layers{fTCPStream: {"1"}, fFrameNum: {"2"}, fFrameTime: {"101"}, fIPSrc: {"10.0.0.2"}, fTCPSrcPort: {"443"}, fWSOpcode: {"2"}, fWSPayload: {hexOf("srv-first")}})
+	st.add(layers{fTCPStream: {"1"}, fFrameNum: {"3"}, fFrameTime: {"102"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSOpcode: {"2"}, fWSPayload: {hexOf(string(initBytes))}})
+	// Flow 2: server-only frame -> flushed raw on finish().
+	st.add(layers{fTCPStream: {"2"}, fFrameNum: {"4"}, fFrameTime: {"200"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1235"}, fIPDst: {"10.0.0.2"}, fTCPDstPort: {"443"}, fH1Method: {"GET"}, fH1Host: {"api.oneme.ru"}, fH1URI: {"/websocket"}})
+	st.add(layers{fTCPStream: {"2"}, fFrameNum: {"5"}, fFrameTime: {"201"}, fIPSrc: {"10.0.0.2"}, fTCPSrcPort: {"443"}, fWSOpcode: {"2"}, fWSPayload: {hexOf("srv-only")}})
+	st.finish()
+
+	if len(ds.Messages) != 3 {
+		t.Fatalf("got %d messages, want 3: %+v", len(ds.Messages), ds.Messages)
+	}
+	if ds.Messages[0].DecoderName != "max" || ds.Messages[0].FrameNumber != 2 || ds.Messages[0].FromClient || string(ds.Messages[0].Payload) != "D:srv-first" {
+		t.Fatalf("msg[0] = %+v", ds.Messages[0])
+	}
+	if ds.Messages[1].DecoderName != "max" || ds.Messages[1].FrameNumber != 3 || !ds.Messages[1].FromClient || !bytes.Equal(ds.Messages[1].Payload, append([]byte("D:"), initBytes...)) {
+		t.Fatalf("msg[1] = %+v", ds.Messages[1])
+	}
+	if ds.Messages[2].DecoderName != "" || ds.Messages[2].FrameNumber != 5 || ds.Messages[2].FromClient || string(ds.Messages[2].Payload) != "srv-only" {
+		t.Fatalf("msg[2] = %+v", ds.Messages[2])
+	}
+	if string(ds.Flows[0].ResponseBody) != "srv-first" || !bytes.Equal(ds.Flows[0].RequestBody, initBytes) || sess.closes != 1 {
+		t.Fatalf("flow[0] bodies/close = %+v closes=%d", ds.Flows[0], sess.closes)
 	}
 }

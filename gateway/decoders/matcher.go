@@ -151,16 +151,8 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 	}
 	rpcCalled, rpcMatches := false, false
 	for _, r := range d.Match {
-		if len(r.Port) > 0 {
-			ok := false
-			for _, p := range r.Port {
-				if p == m.ServerPort {
-					ok = true
-				}
-			}
-			if !ok {
-				continue
-			}
+		if !matchesPort(r, m.ServerPort) {
+			continue
 		}
 		if !matchesIdentity(r, m) {
 			continue
@@ -179,67 +171,191 @@ func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(Conn
 	return false
 }
 
+type clientBytesRuleState uint8
+
+const (
+	ruleNoMatch clientBytesRuleState = iota
+	ruleMatched
+	ruleNeedsBytes
+)
+
+// NeedsClientBytes reports whether waiting for FirstClientBytes can change which
+// registered decoder wins Match(m), or whether the winning decoder requests client
+// peek bytes. Callers use this to defer selection when server data arrives first.
+func NeedsClientBytes(m ConnMeta) bool {
+	if len(m.FirstClientBytes) > 0 {
+		return false
+	}
+	for _, d := range All() {
+		if d.Transport() != m.Transport {
+			continue
+		}
+		needsBytes, matched := false, false
+		for _, r := range d.registration.Descriptor.Match {
+			switch ruleClientBytesState(r, m) {
+			case ruleMatched:
+				matched = true
+			case ruleNeedsBytes:
+				needsBytes = true
+			}
+			if matched {
+				break
+			}
+		}
+		if needsBytes {
+			return true
+		}
+		if matched {
+			return false
+		}
+	}
+	return false
+}
+
+func ruleClientBytesState(r *trafficv1.DecoderMatchRules, m ConnMeta) clientBytesRuleState {
+	if !matchesPort(r, m.ServerPort) {
+		return ruleNoMatch
+	}
+	knownPopulated, knownHits := 0, 0
+	if len(r.Host) > 0 {
+		knownPopulated++
+		if matchesHost(r.Host, m.Names) {
+			knownHits++
+		}
+	}
+	if len(r.IpPrefix) > 0 {
+		knownPopulated++
+		if matchesIPPrefix(r.IpPrefix, m.ServerIP) {
+			knownHits++
+		}
+	}
+	if len(r.PathPrefix) > 0 {
+		knownPopulated++
+		if matchesPathPrefix(r.PathPrefix, m) {
+			knownHits++
+		}
+	}
+	hasPrefix := len(r.Prefix) > 0
+	wantsBytes := hasPrefix || r.NeedsRpc || r.PeekBytes > 0
+	switch r.Combine {
+	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:
+		if knownHits < knownPopulated {
+			return ruleNoMatch
+		}
+		if wantsBytes {
+			return ruleNeedsBytes
+		}
+		return ruleMatched
+	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY:
+		if knownHits > 0 {
+			if r.NeedsRpc || r.PeekBytes > 0 {
+				return ruleNeedsBytes
+			}
+			return ruleMatched
+		}
+		if hasPrefix {
+			return ruleNeedsBytes
+		}
+		if knownPopulated > 0 {
+			return ruleNoMatch
+		}
+		if r.NeedsRpc || r.PeekBytes > 0 {
+			return ruleNeedsBytes
+		}
+		return ruleMatched
+	default:
+		return ruleNoMatch
+	}
+}
+
+func matchesPort(r *trafficv1.DecoderMatchRules, port uint32) bool {
+	if len(r.Port) == 0 {
+		return true
+	}
+	for _, p := range r.Port {
+		if p == port {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesHost(hosts []string, names []Name) bool {
+	for _, h := range hosts {
+		suffix := normalizeHost(h)
+		for _, n := range names {
+			host := normalizeHost(n.Name)
+			if host == suffix || strings.HasSuffix(host, "."+suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchesIPPrefix(prefixes []string, serverIP string) bool {
+	ip, err := netip.ParseAddr(serverIP)
+	if err != nil {
+		return false
+	}
+	for _, p := range prefixes {
+		prefix, err := parseIPPrefix(p)
+		if err == nil && prefix.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesPrefix(prefixes []*trafficv1.DecoderPrefix, firstClient []byte) bool {
+	for _, p := range prefixes {
+		end := uint64(p.Offset) + uint64(len(p.Magic))
+		if end > uint64(len(firstClient)) {
+			continue
+		}
+		ok := true
+		for i, b := range p.Magic {
+			mask := byte(255)
+			if len(p.Mask) > 0 {
+				mask = p.Mask[i]
+			}
+			if firstClient[int(p.Offset)+i]&mask != b&mask {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesPathPrefix(prefixes []string, m ConnMeta) bool {
+	if m.Transport != WS {
+		return false
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(m.Path, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesIdentity(r *trafficv1.DecoderMatchRules, m ConnMeta) bool {
 	groups := make([]bool, 0, 4)
 	if len(r.Host) > 0 {
-		hit := false
-		for _, h := range r.Host {
-			suffix := normalizeHost(h)
-			for _, n := range m.Names {
-				host := normalizeHost(n.Name)
-				if host == suffix || strings.HasSuffix(host, "."+suffix) {
-					hit = true
-				}
-			}
-		}
-		groups = append(groups, hit)
+		groups = append(groups, matchesHost(r.Host, m.Names))
 	}
 	if len(r.IpPrefix) > 0 {
-		hit := false
-		if ip, err := netip.ParseAddr(m.ServerIP); err == nil {
-			for _, p := range r.IpPrefix {
-				prefix, err := parseIPPrefix(p)
-				if err == nil && prefix.Contains(ip.Unmap()) {
-					hit = true
-				}
-			}
-		}
-		groups = append(groups, hit)
+		groups = append(groups, matchesIPPrefix(r.IpPrefix, m.ServerIP))
 	}
 	if len(r.Prefix) > 0 {
-		hit := false
-		for _, p := range r.Prefix {
-			end := uint64(p.Offset) + uint64(len(p.Magic))
-			if end > uint64(len(m.FirstClientBytes)) {
-				continue
-			}
-			ok := true
-			for i, b := range p.Magic {
-				mask := byte(255)
-				if len(p.Mask) > 0 {
-					mask = p.Mask[i]
-				}
-				if m.FirstClientBytes[int(p.Offset)+i]&mask != b&mask {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				hit = true
-			}
-		}
-		groups = append(groups, hit)
+		groups = append(groups, matchesPrefix(r.Prefix, m.FirstClientBytes))
 	}
 	if len(r.PathPrefix) > 0 {
-		hit := false
-		if m.Transport == WS {
-			for _, p := range r.PathPrefix {
-				if strings.HasPrefix(m.Path, p) {
-					hit = true
-				}
-			}
-		}
-		groups = append(groups, hit)
+		groups = append(groups, matchesPathPrefix(r.PathPrefix, m))
 	}
 	switch r.Combine {
 	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:

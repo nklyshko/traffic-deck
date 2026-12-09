@@ -471,3 +471,129 @@ func TestSessionMetadataAndFrames(t *testing.T) {
 		t.Fatal("frame selection or immutable snapshot broken")
 	}
 }
+
+func TestNeedsClientBytes(t *testing.T) {
+	wsDesc := func(name string, rules ...*trafficv1.DecoderMatchRules) RemoteRegistration {
+		d := descriptor(name, rules...)
+		d.Transport = ws
+		return registration(d)
+	}
+	all := trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL
+	any := trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY
+	magic := []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}}}
+
+	cases := []struct {
+		name string
+		regs []RemoteRegistration
+		meta ConnMeta
+		want bool
+	}{
+		{
+			name: "no decoders",
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}},
+			want: false,
+		},
+		{
+			name: "tcp decoder ignored for ws",
+			regs: []RemoteRegistration{registration(descriptor("tcp-only", &trafficv1.DecoderMatchRules{Prefix: magic}))},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}},
+			want: false,
+		},
+		{
+			name: "already has client bytes",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: all, Host: []string{"oneme.ru"}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}, FirstClientBytes: []byte{1}},
+			want: false,
+		},
+		{
+			name: "ALL host+prefix matching host needs bytes",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: all, Host: []string{"oneme.ru"}, PathPrefix: []string{"/websocket"}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}, Path: "/websocket"},
+			want: true,
+		},
+		{
+			name: "ALL host+prefix non-matching host skips waiting",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: all, Host: []string{"oneme.ru"}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"other.example", "sni"}}},
+			want: false,
+		},
+		{
+			name: "ALL host+path+prefix non-matching path skips waiting",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: all, Host: []string{"oneme.ru"}, PathPrefix: []string{"/websocket"}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}, Path: "/other"},
+			want: false,
+		},
+		{
+			name: "ALL port mismatch skips waiting",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: all, Host: []string{"oneme.ru"}, Port: []uint32{443}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}, ServerPort: 8443},
+			want: false,
+		},
+		{
+			name: "ANY host+prefix matching host already decides without bytes",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: any, Host: []string{"oneme.ru"}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"api.oneme.ru", "sni"}}},
+			want: false,
+		},
+		{
+			name: "ANY host+prefix non-matching host still needs bytes for prefix",
+			regs: []RemoteRegistration{wsDesc("max", &trafficv1.DecoderMatchRules{Combine: any, Host: []string{"oneme.ru"}, Prefix: magic})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"other.example", "sni"}}},
+			want: true,
+		},
+		{
+			name: "host-only decoder never needs bytes",
+			regs: []RemoteRegistration{wsDesc("hostonly", &trafficv1.DecoderMatchRules{Host: []string{"ws.test"}})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: false,
+		},
+		{
+			name: "needs_rpc on matching host needs bytes",
+			regs: []RemoteRegistration{wsDesc("rpc", &trafficv1.DecoderMatchRules{Host: []string{"rpc.test"}, NeedsRpc: true})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"rpc.test", "sni"}}},
+			want: true,
+		},
+		{
+			name: "needs_rpc on non-matching host skips waiting",
+			regs: []RemoteRegistration{wsDesc("rpc", &trafficv1.DecoderMatchRules{Host: []string{"rpc.test"}, NeedsRpc: true})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"other.test", "sni"}}},
+			want: false,
+		},
+		{
+			name: "peek_bytes on matching host needs bytes",
+			regs: []RemoteRegistration{wsDesc("peek", &trafficv1.DecoderMatchRules{Host: []string{"peek.test"}, PeekBytes: 16})},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"peek.test", "sni"}}},
+			want: true,
+		},
+		{
+			name: "higher-priority prefix decoder delays lower-priority host match",
+			regs: []RemoteRegistration{
+				wsDesc("alpha", &trafficv1.DecoderMatchRules{Prefix: magic}),
+				wsDesc("beta", &trafficv1.DecoderMatchRules{Host: []string{"ws.test"}}),
+			},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: true,
+		},
+		{
+			name: "higher-priority unconditional host match short-circuits lower-priority prefix",
+			regs: []RemoteRegistration{
+				wsDesc("alpha", &trafficv1.DecoderMatchRules{Host: []string{"ws.test"}}),
+				wsDesc("beta", &trafficv1.DecoderMatchRules{Prefix: magic}),
+			},
+			meta: ConnMeta{Transport: WS, Names: []Name{{"ws.test", "sni"}}},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateRegistry(t)
+			if err := ReplaceRemote(tc.regs); err != nil {
+				t.Fatal(err)
+			}
+			if got := NeedsClientBytes(tc.meta); got != tc.want {
+				t.Fatalf("NeedsClientBytes=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}

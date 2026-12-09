@@ -65,58 +65,131 @@ func DecoderFailure(f *Flow, name string, err error) *UndecodedConn {
 		FirstTSMicros: f.TSUnixMicros, BytesUp: uint64(len(f.RequestBody)), BytesDown: uint64(len(f.ResponseBody))}
 }
 
-// WSDecoderState selects once, on the first delivered data message rather than the
-// Upgrade: prefix rules must see payload bytes, and control frames cannot select it.
-// Its caller serializes Feed and Close for the lifetime of the upgraded connection.
-type WSDecoderState struct {
-	Meta    decoders.ConnMeta
-	Dec     *decoders.Decoder
-	Sess    decoders.Session
-	decided bool
-	Err     error
-	closed  bool
+var (
+	// wsPendingByteLimit and wsPendingFrameLimit bound WebSocket frames held while
+	// waiting for client payload bytes so a server-only stream cannot grow memory
+	// without limit.
+	wsPendingByteLimit  = 16 << 20
+	wsPendingFrameLimit = 4096
+)
+
+type wsPendingFrame struct {
+	turn  decoders.Turn
+	frame string
+	tag   any
 }
 
-func (s *WSDecoderState) Feed(turn decoders.Turn, frame string) ([]decoders.Message, bool, error) {
+// WSFrameResult is the decoded (or raw pass-through) outcome for one WebSocket
+// frame once decoder selection has completed. Handled is true when a selected
+// decoder accepted the frame, even if feeding it failed or emitted zero messages.
+type WSFrameResult struct {
+	Turn     decoders.Turn
+	Frame    string
+	Tag      any
+	Messages []decoders.Message
+	Handled  bool
+	Err      error
+}
+
+// WSDecoderState selects once, waiting for client payload bytes whenever a
+// registered WebSocket decoder depends on FirstClientBytes (prefix, RPC, or
+// peek_bytes). Earlier server frames are buffered and replayed once client
+// bytes arrive, the pending bound is reached, or Close runs. Control frames
+// never trigger selection and pass through raw immediately.
+// Its caller serializes Feed and Close for the lifetime of the upgraded connection.
+type WSDecoderState struct {
+	Meta         decoders.ConnMeta
+	Dec          *decoders.Decoder
+	Sess         decoders.Session
+	decided      bool
+	Err          error
+	closed       bool
+	pending      []wsPendingFrame
+	pendingBytes int
+}
+
+func (s *WSDecoderState) Feed(turn decoders.Turn, frame string, tag any) []WSFrameResult {
 	if frame != "text" && frame != "binary" {
-		return nil, false, nil
+		return []WSFrameResult{{Turn: turn, Frame: frame, Tag: tag}}
 	}
 	if !s.decided {
-		if turn.FromClient {
+		if turn.FromClient && len(turn.Data) > 0 {
 			s.Meta.FirstClientBytes = append([]byte(nil), turn.Data[:min(len(turn.Data), maxDecoderPeek)]...)
+			return s.decideAndFlush(wsPendingFrame{turn: turn, frame: frame, tag: tag})
 		}
-		if matched := decoders.Match(s.Meta); len(matched) > 0 {
-			s.Dec = matched[0]
+		if decoders.NeedsClientBytes(s.Meta) &&
+			len(s.pending) < wsPendingFrameLimit &&
+			s.pendingBytes+len(turn.Data) <= wsPendingByteLimit {
+			cp := turn
+			cp.Data = append([]byte(nil), turn.Data...)
+			s.pending = append(s.pending, wsPendingFrame{turn: cp, frame: frame, tag: tag})
+			s.pendingBytes += len(cp.Data)
+			return nil
 		}
-		s.decided = true
+		return s.decideAndFlush(wsPendingFrame{turn: turn, frame: frame, tag: tag})
 	}
-	if s.Dec == nil || !s.Dec.AcceptsFrame(frame) || s.Err != nil {
-		return nil, false, nil
+	return []WSFrameResult{s.processFrame(wsPendingFrame{turn: turn, frame: frame, tag: tag})}
+}
+
+func (s *WSDecoderState) decideAndFlush(extra ...wsPendingFrame) []WSFrameResult {
+	if matched := decoders.Match(s.Meta); len(matched) > 0 {
+		s.Dec = matched[0]
 	}
+	s.decided = true
+	pending := s.pending
+	s.pending, s.pendingBytes = nil, 0
+	out := make([]WSFrameResult, 0, len(pending)+len(extra))
+	for _, f := range pending {
+		out = append(out, s.processFrame(f))
+	}
+	for _, f := range extra {
+		out = append(out, s.processFrame(f))
+	}
+	return out
+}
+
+func (s *WSDecoderState) processFrame(f wsPendingFrame) WSFrameResult {
+	res := WSFrameResult{Turn: f.turn, Frame: f.frame, Tag: f.tag}
+	if s.Dec == nil || !s.Dec.AcceptsFrame(f.frame) || s.Err != nil {
+		return res
+	}
+	res.Handled = true
 	if s.Sess == nil {
 		s.Sess = s.Dec.NewSession(s.Meta)
 		if s.Sess == nil {
 			s.Err = errors.New("decoder returned nil session")
-			return nil, true, s.Err
+			res.Err = s.Err
+			return res
 		}
 	}
-	msgs, err := s.Sess.Feed(turn, frame)
+	msgs, err := s.Sess.Feed(f.turn, f.frame)
+	res.Messages = msgs
 	if err != nil {
 		s.Err = err
+		res.Err = err
 	}
-	return msgs, true, err
+	return res
 }
 
-func (s *WSDecoderState) Close() error {
-	if !s.closed {
-		s.closed = true
-		if s.Sess != nil {
-			if err := s.Sess.Close(); err != nil && s.Err == nil {
-				s.Err = err
-			}
+func (s *WSDecoderState) Close() ([]WSFrameResult, error) {
+	if s.closed {
+		return nil, s.Err
+	}
+	s.closed = true
+	var flushed []WSFrameResult
+	if !s.decided {
+		if len(s.pending) > 0 {
+			flushed = s.decideAndFlush()
+		} else {
+			s.decided = true
 		}
 	}
-	return s.Err
+	if s.Sess != nil {
+		if err := s.Sess.Close(); err != nil && s.Err == nil {
+			s.Err = err
+		}
+	}
+	return flushed, s.Err
 }
 
 // CoalesceTurns reduces RPC overhead without moving bytes across a direction change.

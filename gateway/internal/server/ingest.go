@@ -353,6 +353,24 @@ func (st *tcpPushState) release() []*decode.Message {
 	return out
 }
 
+func (st *wsPushState) emitResults(results []decode.WSFrameResult) []*decode.Message {
+	var out []*decode.Message
+	for _, res := range results {
+		pm := res.Tag.(*decode.Message)
+		if !res.Handled {
+			out = append(out, pm)
+			continue
+		}
+		st.dirty = true
+		appendPushedRaw(st.flow, pm)
+		out = append(out, pushedDecoded(pm, res.Messages, pm.Opcode)...)
+		if res.Err != nil {
+			out = append(out, pm)
+		}
+	}
+	return out
+}
+
 func (i *Ingest) decodePushedMessage(pm *decode.Message) []*decode.Message {
 	i.tcpDecMu.Lock()
 	if st := i.tcpStates[pm.FlowID]; st != nil {
@@ -377,17 +395,8 @@ func (i *Ingest) decodePushedMessage(pm *decode.Message) []*decode.Message {
 	if st == nil {
 		return []*decode.Message{pm}
 	}
-	frames, ok, err := st.state.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, pm.Opcode)
-	if !ok {
-		return []*decode.Message{pm}
-	}
-	st.dirty = true
-	appendPushedRaw(st.flow, pm)
-	out := pushedDecoded(pm, frames, pm.Opcode)
-	if err != nil {
-		out = append(out, pm)
-	}
-	return out
+	results := st.state.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, pm.Opcode, pm)
+	return st.emitResults(results)
 }
 
 // A push RPC is often only one frame long. Decoder sessions belong to the capture,
@@ -430,7 +439,8 @@ func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls 
 			continue
 		}
 		if closeSessions {
-			st.state.Close()
+			results, _ := st.state.Close()
+			msgs = append(msgs, st.emitResults(results)...)
 		}
 		if st.state.Err != nil {
 			u := decode.DecoderFailure(st.flow, st.state.Dec.Name(), st.state.Err)

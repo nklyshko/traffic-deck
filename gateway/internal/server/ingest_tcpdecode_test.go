@@ -282,6 +282,98 @@ func TestPushedWSTextPrefixCloseFailurePreservesBufferedRaw(t *testing.T) {
 	}
 }
 
+func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	sess := &pushedPipelineSession{}
+	var meta decoders.ConnMeta
+	initBytes := []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06, 'i', 'n', 'i', 't'}
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
+		Name:      "max",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match: []*trafficv1.DecoderMatchRules{{
+			Combine:    trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+			Host:       []string{"oneme.ru"},
+			PathPrefix: []string{"/websocket"},
+			Prefix:     []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}}},
+		}},
+	}, func(m decoders.ConnMeta) decoders.Session { meta = m; return sess })
+
+	pf := &trafficv1.Flow{Id: "ws-max", ConnectionId: "ws-conn", Protocol: "HTTP/1.1", Authority: "api.oneme.ru", Path: "/websocket", Websocket: true, SrcAddr: "192.0.2.1:1234", DstAddr: "192.0.2.44:443"}
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "srv-first", 10, false)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 0 {
+		t.Fatalf("server-first message should wait for client bytes: msgs=%+v err=%v", msgs, err)
+	}
+
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", string(initBytes), 20, true)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err = st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("got %d messages, want 2: %+v err=%v", len(msgs), msgs, err)
+	}
+	if string(msgs[0].Payload.GetInline()) != "D:srv-first" || msgs[0].FromClient || string(msgs[0].Raw.GetInline()) != "srv-first" {
+		t.Fatalf("decoded server-first msg = %+v", msgs[0])
+	}
+	if !bytes.Equal(msgs[1].Payload.GetInline(), append([]byte("D:"), initBytes...)) || !msgs[1].FromClient || !bytes.Equal(msgs[1].Raw.GetInline(), initBytes) {
+		t.Fatalf("decoded client init msg = %+v", msgs[1])
+	}
+	if !bytes.Equal(meta.FirstClientBytes, initBytes) {
+		t.Fatalf("FirstClientBytes=%x, want %x", meta.FirstClientBytes, initBytes)
+	}
+	up, _, err := st.GetBodyBytes(ctx, sid, pf.Id, false)
+	if err != nil || !bytes.Equal(up, initBytes) {
+		t.Fatalf("up=%x err=%v", up, err)
+	}
+	down, _, err := st.GetBodyBytes(ctx, sid, pf.Id, true)
+	if err != nil || string(down) != "srv-first" {
+		t.Fatalf("down=%q err=%v", down, err)
+	}
+}
+
+func TestPushedWSServerOnlyFlushesRawOnClose(t *testing.T) {
+	ctx := context.Background()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+	ing := &Ingest{st: st, hub: newLiveHub()}
+	opens := 0
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
+		Name:      "max",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match: []*trafficv1.DecoderMatchRules{{
+			Combine:    trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+			Host:       []string{"oneme.ru"},
+			PathPrefix: []string{"/websocket"},
+			Prefix:     []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}}},
+		}},
+	}, func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} })
+
+	pf := &trafficv1.Flow{Id: "ws-srv-only", ConnectionId: "ws-conn", Protocol: "HTTP/1.1", Authority: "api.oneme.ru", Path: "/websocket", Websocket: true, SrcAddr: "192.0.2.1:1234", DstAddr: "192.0.2.44:443"}
+	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
+		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "srv-only", 10, false)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ing.persistPushedDecoders(ctx, sid, ing.pushAnalyses[sid], nil, true); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := st.ListMessages(ctx, sid, pf.Id)
+	if err != nil || len(msgs) != 1 || string(msgs[0].Payload.GetInline()) != "srv-only" || len(msgs[0].Raw.GetInline()) != 0 || opens != 0 {
+		t.Fatalf("server-only close flush: msgs=%+v opens=%d err=%v", msgs, opens, err)
+	}
+}
+
 func pushedTCP(id, authority, dst string, meta map[string]string) *trafficv1.Flow {
 	return &trafficv1.Flow{Id: id, Protocol: "TCP", Websocket: true, Authority: authority,
 		DstAddr: dst, Metadata: meta}
