@@ -12,11 +12,20 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlsdecrypt"
 )
 
-type fakeWSSession struct{}
+type fakeWSSession struct {
+	emitRaw bool
+}
 
-func (fakeWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
-	return []decoders.Message{{FromClient: turn.FromClient, Payload: append([]byte("D:"), turn.Data...),
-		Fields: map[string]string{"fake.op": "custom"}}}, nil
+func (s fakeWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	msg := decoders.Message{
+		FromClient: turn.FromClient,
+		Payload:    append([]byte("D:"), turn.Data...),
+		Fields:     map[string]string{"fake.op": "custom"},
+	}
+	if s.emitRaw {
+		msg.Raw = append([]byte("R:"), turn.Data...)
+	}
+	return []decoders.Message{msg}, nil
 }
 func (fakeWSSession) Close() error { return nil }
 
@@ -24,7 +33,7 @@ func TestLiveWebSocketCustomDecoder(t *testing.T) {
 	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "fakews-test",
 		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
 		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"wsdec.test"}}}},
-		func(decoders.ConnMeta) decoders.Session { return fakeWSSession{} })
+		func(decoders.ConnMeta) decoders.Session { return fakeWSSession{emitRaw: true} })
 
 	var mu sync.Mutex
 	var msgs []*Message
@@ -78,8 +87,8 @@ func TestLiveWebSocketCustomDecoder(t *testing.T) {
 	if decoded != nil && decoded.Metadata["fake.op"] != "custom" {
 		t.Errorf("decoder fields missing from the reframed message: %+v", decoded)
 	}
-	if decoded == nil || string(decoded.Raw) != "hello" {
-		t.Errorf("decoded message should carry the original bytes in Raw: %+v", decoded)
+	if decoded == nil || string(decoded.Raw) != "R:hello" {
+		t.Errorf("decoded message should carry decoder-provided Raw: %+v", decoded)
 	}
 	if text == nil || text.Opcode != "text" || string(text.Payload) != "world" {
 		t.Errorf("text frame should pass through raw: %+v", text)
@@ -160,7 +169,10 @@ func TestLiveWebSocketServerFirstPrefixDecoder(t *testing.T) {
 						if m.DecoderName != "max" {
 							t.Fatalf("iter %d: binary message not decoded by max: %+v", iter, m)
 						}
-						if bytes.Equal(m.Raw, initPayload) && m.FromClient {
+						if len(m.Raw) != 0 {
+							t.Fatalf("iter %d: unexpected Raw when decoder omitted it: %+v", iter, m)
+						}
+						if bytes.Equal(m.Payload, append([]byte("D:"), initPayload...)) && m.FromClient {
 							sawInit = true
 						}
 						gotBinary++

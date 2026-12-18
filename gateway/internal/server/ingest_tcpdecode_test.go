@@ -339,10 +339,10 @@ func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 	if err != nil || len(msgs) != 2 {
 		t.Fatalf("got %d messages, want 2: %+v err=%v", len(msgs), msgs, err)
 	}
-	if string(msgs[0].Payload.GetInline()) != "D:srv-first" || msgs[0].FromClient || string(msgs[0].Raw.GetInline()) != "srv-first" {
+	if string(msgs[0].Payload.GetInline()) != "D:srv-first" || msgs[0].FromClient || msgs[0].GetRaw() != nil {
 		t.Fatalf("decoded server-first msg = %+v", msgs[0])
 	}
-	if !bytes.Equal(msgs[1].Payload.GetInline(), append([]byte("D:"), initBytes...)) || !msgs[1].FromClient || !bytes.Equal(msgs[1].Raw.GetInline(), initBytes) {
+	if !bytes.Equal(msgs[1].Payload.GetInline(), append([]byte("D:"), initBytes...)) || !msgs[1].FromClient || msgs[1].GetRaw() != nil {
 		t.Fatalf("decoded client init msg = %+v", msgs[1])
 	}
 	if !bytes.Equal(meta.FirstClientBytes, initBytes) {
@@ -1435,5 +1435,33 @@ func TestPushedWSBodiesPersistOnlyOnClose(t *testing.T) {
 				t.Fatalf("response body = %q, want %q", respBody, "s1s2s3")
 			}
 		})
+	}
+}
+
+func TestWSMsgToProtoPreservesTypedEmptyPayload(t *testing.T) {
+	typed := wsMsgToProto(&decode.Message{
+		ID:          "m-typed",
+		FlowID:      "f1",
+		FromClient:  true,
+		Opcode:      "frame",
+		ContentType: "application/json",
+		Payload:     []byte{},
+	})
+	if typed.GetPayload() == nil {
+		t.Fatal("typed empty message got nil Payload")
+	}
+	if typed.GetPayload().GetContentType() != "application/json" || typed.GetPayload().GetSize() != 0 || len(typed.GetPayload().GetInline()) != 0 {
+		t.Fatalf("typed empty Payload = %+v, want size=0 content_type=application/json", typed.GetPayload())
+	}
+
+	untyped := wsMsgToProto(&decode.Message{
+		ID:         "m-untyped",
+		FlowID:     "f1",
+		FromClient: true,
+		Opcode:     "binary",
+		Payload:    nil,
+	})
+	if untyped.GetPayload() != nil {
+		t.Fatalf("untyped empty Payload = %+v, want nil", untyped.GetPayload())
 	}
 }

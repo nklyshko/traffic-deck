@@ -226,14 +226,17 @@ func TestLiveWebSocketFragmentedPrefixMatchesAndDecodesContinuation(t *testing.T
 	if len(msgs) != 2 {
 		t.Fatalf("got %d decoded messages, want 2: %+v", len(msgs), msgs)
 	}
-	gotPayloads := map[string]string{}
+	gotPayloads := map[string]bool{}
 	for _, m := range msgs {
 		if m.DecoderName != "frag-ws" || m.Opcode != "binary" {
 			t.Fatalf("unexpected message metadata: %+v", m)
 		}
-		gotPayloads[string(m.Payload)] = string(m.Raw)
+		if len(m.Raw) != 0 {
+			t.Fatalf("unexpected Raw when decoder omitted it: %+v", m)
+		}
+		gotPayloads[string(m.Payload)] = true
 	}
-	if gotPayloads["D:MAGIC!1"] != "MAGIC!1" || gotPayloads["D:part-a+part-b"] != "part-a+part-b" {
+	if !gotPayloads["D:MAGIC!1"] || !gotPayloads["D:part-a+part-b"] {
 		t.Fatalf("decoded payloads = %+v", gotPayloads)
 	}
 }

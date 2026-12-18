@@ -20,7 +20,7 @@ type migration func(ctx context.Context, tx *sql.Tx) error
 
 var (
 	catalogMigrations = []migration{catalogBaseline}
-	sessionMigrations = []migration{sessionBaseline}
+	sessionMigrations = []migration{sessionBaseline, sessionContentTypeOffBlobs}
 )
 
 // ErrSchemaNewer is returned for a database written by a gateway newer than this one.
@@ -203,4 +203,39 @@ func sessionBaseline(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// sessionContentTypeOffBlobs moves message content types onto messages so content-addressed
+// blobs store bytes alone without colliding when identical payloads carry different types.
+func sessionContentTypeOffBlobs(ctx context.Context, tx *sql.Tx) error {
+	tables, err := tableNames(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := addColumn(ctx, tx, tables, "messages", "content_type", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if !tables["blobs"] {
+		return nil
+	}
+	hasBlobCT, err := hasColumn(ctx, tx, "blobs", "content_type")
+	if err != nil || !hasBlobCT {
+		return err
+	}
+	if tables["messages"] {
+		hasPayloadRef, err := hasColumn(ctx, tx, "messages", "payload_ref")
+		if err != nil {
+			return err
+		}
+		if hasPayloadRef {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages
+				SET content_type = COALESCE((SELECT content_type FROM blobs WHERE blobs.sha256 = messages.payload_ref), '')
+				WHERE payload_ref IS NOT NULL AND content_type = ''`); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = tx.ExecContext(ctx, `ALTER TABLE blobs DROP COLUMN content_type`)
+	return err
 }

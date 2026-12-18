@@ -185,7 +185,7 @@ def test_stream_teardown_releases_all_sessions_despite_close_error_over_grpc(grp
         requests.put(None)
 
 
-@pytest.mark.parametrize("output", ["payload", "batch", "fields", "envelope"])
+@pytest.mark.parametrize("output", ["payload", "raw", "batch", "fields", "envelope"])
 def test_oversized_output_is_connection_scoped_over_grpc(grpc_host, output):
     host, stub = grpc_host
     decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
@@ -199,6 +199,8 @@ def test_oversized_output_is_connection_scoped_over_grpc(grpc_host, output):
                     return [Message(True, b"x" * (1 << 20)) for _ in range(17)]
                 if output == "fields":
                     return [Message(True, b"", fields={"field": "x" * (17 << 20)})]
+                if output == "raw":
+                    return [Message(True, b"ok", raw=b"x" * (17 << 20))]
                 if output == "envelope":
                     return [Message(True, b"x" * ((16 << 20) - 512))]
                 return [Message(True, b"x" * (17 << 20))]
@@ -228,6 +230,24 @@ def test_multiplex_ack_and_conversion(tmp_path):
     msg = responses[3].messages[0]
     assert msg.payload == b"hello" and msg.from_client and msg.ts_unix_micros == 42
     assert dict(msg.fields) == {"test": "value"}
+    assert msg.raw == b""
+
+
+def test_optional_raw_bytes_round_trip(tmp_path):
+    host = service(tmp_path)
+    decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
+    def new_session(conn):
+        session = EchoSession(conn)
+        session.feed = lambda c: [
+            Message(c.from_client, b'{"ok":true}', "application/json", c.ts_unix_micros, raw=b"\x01\x02raw"),
+            Message(c.from_client, b"plain", "text/plain", c.ts_unix_micros),
+        ]
+        return session
+    decoder.new_session = new_session
+
+    responses = list(host.Decode(iter([opened("a"), chunk("a", 1, b"wire"), close("a", 2)]), None))
+    assert not responses[1].error
+    assert [m.raw for m in responses[1].messages] == [b"\x01\x02raw", b""]
     assert host._active_sessions == 0
     meta = conn_from_proto(pb.DecoderConnMeta(transport=1, names=[pb.DecoderName(name="example.com", source="sni")],
         server_ip="127.0.0.1", server_port=443, client_addr="client", path="/ws", first_client_bytes=b"yes"))
@@ -341,7 +361,9 @@ def test_match_and_open_select_exact_transport_and_keep_sessions_independent(tmp
             return TaggedSession(conn, self.transport)
 
     host = DecoderService(Registry(tmp_path, builtins=[WS, TCP], entry_points=lambda: []))
-    for transport, yes, no in [(0, b"tcp", b"ws"), (1, b"ws", b"tcp")]:
+    for transport, yes, no in [(pb.DECODER_TRANSPORT_UNSPECIFIED, b"tcp", b"ws"),
+                               (pb.DECODER_TRANSPORT_TCP, b"tcp", b"ws"),
+                               (pb.DECODER_TRANSPORT_WS, b"ws", b"tcp")]:
         result = host.Match(pb.DecoderMatchRequest(decoder="echo", conn=pb.DecoderConnMeta(
             transport=transport, first_client_bytes=yes)), None)
         assert result.matches and not result.error
@@ -448,7 +470,8 @@ def test_list_preserves_registration_transport_and_rule_combine(tmp_path):
     assert [(d.name, d.transport) for d in listed.decoders] == [("echo", 0), ("echo", 1)]
     tcp, ws = listed.decoders
     assert list(tcp.ws_frames) == []
-    assert tcp.match[0].combine == pb.DECODER_MATCH_MODE_ANY
+    # Default ANY stays omitted for v1 gateways.
+    assert tcp.match[0].combine == pb.DECODER_MATCH_MODE_UNSPECIFIED
     assert list(ws.ws_frames) == ["binary", "text"]
     rule = ws.match[0]
     assert rule.combine == pb.DECODER_MATCH_MODE_ALL

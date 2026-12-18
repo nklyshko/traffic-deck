@@ -63,7 +63,7 @@ export function DecoderStatus({ data, error, busy, onRefresh, onReload, onRestar
         </dl>
         {(data.decoders ?? []).length === 0 ? <p className="text-12 text-muted">No protocol decoders loaded.</p> : <ul className="space-y-3">
           {data.decoders!.map((d) => <li key={`${d.name}-${d.transport ?? 'DECODER_TRANSPORT_TCP'}`} className="space-y-0.5 text-12">
-            <div className="flex gap-2 items-baseline flex-wrap"><span className="font-semibold text-ink">{d.name || 'Unnamed decoder'}</span><span className="text-muted">{(d.transport ?? 'DECODER_TRANSPORT_TCP').replace('DECODER_TRANSPORT_', '')}</span></div>
+            <div className="flex gap-2 items-baseline flex-wrap"><span className="font-semibold text-ink">{d.name || 'Unnamed decoder'}</span><span className="text-muted">{d.transport === 'DECODER_TRANSPORT_WS' ? 'WS' : 'TCP'}</span></div>
             <p className="text-muted break-all">Source: {d.source || '—'}</p>
             {!!d.wsFrames?.length && <p className="text-muted">WS frames: {d.wsFrames.join(', ')}</p>}
             {!!d.match?.length && <details><summary className="text-muted cursor-pointer">Match rules</summary><pre className="mt-1 whitespace-pre-wrap break-all text-11 text-body">{JSON.stringify(d.match, null, 2)}</pre></details>}

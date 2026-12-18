@@ -8,7 +8,12 @@ service DecoderService {
   rpc Reload(DecoderEmpty) returns (DecoderReloadResponse);
 }
 message DecoderEmpty {}
-enum DecoderTransport { DECODER_TRANSPORT_TCP = 0; DECODER_TRANSPORT_WS = 1; }
+enum DecoderTransport {
+  // Omitted transport means TCP for v1 hosts and SDKs.
+  DECODER_TRANSPORT_UNSPECIFIED = 0;
+  DECODER_TRANSPORT_WS = 1;
+  DECODER_TRANSPORT_TCP = 2;
+}
 message DecoderName { string name = 1; string source = 2; }
 message DecoderConnMeta {
   DecoderTransport transport = 1;
@@ -20,7 +25,12 @@ message DecoderConnMeta {
   bytes first_client_bytes = 7;
 }
 message DecoderPrefix { uint32 offset = 1; bytes magic = 2; bytes mask = 3; }
-enum DecoderMatchMode { DECODER_MATCH_MODE_ANY = 0; DECODER_MATCH_MODE_ALL = 1; }
+enum DecoderMatchMode {
+  // Omitted combine means ANY for v1 hosts and SDKs.
+  DECODER_MATCH_MODE_UNSPECIFIED = 0;
+  DECODER_MATCH_MODE_ALL = 1;
+  DECODER_MATCH_MODE_ANY = 2;
+}
 message DecoderRegistration { string name = 1; DecoderTransport transport = 2; }
 message DecoderMatchRules {
   DecoderMatchMode combine = 1;
@@ -69,6 +79,9 @@ message DecoderMessage {
   string content_type = 3;
   int64 ts_unix_micros = 4;
   map<string, string> fields = 5;
+  // Optional exact wire frame bytes for per-message raw inspection; counts toward
+  // the 16 MiB DecodeResponse size limit.
+  bytes raw = 6;
 }
 message DecodeResponse {
   string conn_id = 1;

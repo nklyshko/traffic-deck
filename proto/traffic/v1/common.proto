@@ -234,8 +234,8 @@ message Message {
   bool from_client = 6;          // direction: true = client→server
   string opcode = 7;             // text|binary|close|ping|pong|continuation
   Body payload = 8;              // inline (small) or object_ref (large)
-  Body raw = 9;                  // original undecoded frame bytes, set when a custom decoder
-                                 // produced this message; fetch full bytes via GetMessageBody raw=true
+  Body raw = 9;                  // optional original undecoded frame bytes, set when the custom
+                                 // decoder supplied per-message raw bytes; fetch full bytes via GetMessageBody raw=true
 
   // Annotations, mirroring Flow — a WebSocket/TCP-parsed message is an annotatable record
   // too (the annotation store is keyed on record_id, which is this message's id).

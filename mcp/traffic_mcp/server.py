@@ -739,8 +739,16 @@ async def gateway_status() -> dict:
 
 
 def _decoder_list_dict(result) -> dict:
-    return MessageToDict(result, preserving_proto_field_name=True,
+    data = MessageToDict(result, preserving_proto_field_name=True,
                          always_print_fields_with_no_presence=True)
+    # MCP exposes effective v1 defaults, not the wire placeholders.
+    for entry in data["decoders"] + data["diagnostics"]:
+        if entry.get("transport") == "DECODER_TRANSPORT_UNSPECIFIED":
+            entry["transport"] = "DECODER_TRANSPORT_TCP"
+        for rule in entry.get("match", []):
+            if rule["combine"] == "DECODER_MATCH_MODE_UNSPECIFIED":
+                rule["combine"] = "DECODER_MATCH_MODE_ANY"
+    return data
 
 
 @mcp.tool()
@@ -1718,10 +1726,10 @@ async def list_messages(session_id: str, flow_id: str, limit: int = 100,
     messages are annotatable records just like flows.
 
     When a custom decoder handled the connection, a message's payload is the decoded form
-    and `has_raw` is true — fetch the original undecoded bytes with
-    get_message_body(message_id, raw=True). Such a message also carries `fields`: what the
-    decoder read out of its header (e.g. MAX's `max.cmd`, `max.seq`, `max.opcode`), which
-    ~meta filters on."""
+    and `has_raw` is true when the decoder supplied per-message raw bytes — fetch those
+    original undecoded bytes with get_message_body(message_id, raw=True). Such a message
+    also carries `fields`: what the decoder read out of its header (e.g. MAX's `max.cmd`,
+    `max.seq`, `max.opcode`), which ~meta filters on."""
     sid = await _resolve_session(session_id)
     tagnames, groupnames = await _name_maps()
     try:
@@ -1782,8 +1790,8 @@ async def get_message_body(session_id: str, message_id: str,
     (byte inspection). Page large payloads with `byte_offset`.
 
     Pass `raw=True` to fetch the original *undecoded* bytes instead of the decoded
-    payload — available for messages a custom decoder produced (those have `has_raw` in
-    list_messages)."""
+    payload — available when a custom decoder supplied per-message raw bytes (those
+    messages have `has_raw` in list_messages)."""
     try:
         data = await client().get_message_body(await _resolve_session(session_id), message_id, raw=raw)
     except grpc.aio.AioRpcError as e:

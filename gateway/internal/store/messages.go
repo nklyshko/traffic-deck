@@ -17,20 +17,20 @@ import (
 
 func (s *Store) insertMessagesTx(stmts *txStmts, sessionID string, msgs []*decode.Message) error {
 	for _, m := range msgs {
-		ref, err := s.storeBlob(stmts, sessionID, m.Payload, m.ContentType)
+		ref, err := s.storeBlob(stmts, sessionID, m.Payload)
 		if err != nil {
 			return err
 		}
-		rawRef, err := s.storeBlob(stmts, sessionID, m.Raw, "")
+		rawRef, err := s.storeBlob(stmts, sessionID, m.Raw)
 		if err != nil {
 			return err
 		}
 		if err := stmts.exec(`
 			INSERT INTO messages (id, flow_id, frame_number, ts_micros,
-			    from_client, opcode, payload_len, payload_ref, raw_ref)
-			VALUES (?,?,?,?,?,?,?,?,?)`,
+			    from_client, opcode, content_type, payload_len, payload_ref, raw_ref)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`,
 			m.ID, m.FlowID, int64(m.FrameNumber), m.TSUnixMicros,
-			boolToInt(m.FromClient), m.Opcode, int64(len(m.Payload)),
+			boolToInt(m.FromClient), m.Opcode, m.ContentType, int64(len(m.Payload)),
 			nullIfEmpty(ref), nullIfEmpty(rawRef)); err != nil {
 			return err
 		}
@@ -67,6 +67,22 @@ func (s *Store) InsertMessages(ctx context.Context, sessionID string, msgs []*de
 	return len(msgs), nil
 }
 
+// loadMessagePayload preserves content_type on zero-length decoded payloads, which have
+// no blob row in the store, while keeping untyped empty messages nil.
+func (s *Store) loadMessagePayload(ctx context.Context, db *sql.DB, sha, ct string) *trafficv1.Body {
+	if sha != "" {
+		return s.loadBody(ctx, db, sha, ct, "")
+	}
+	if ct != "" {
+		return &trafficv1.Body{
+			Size:        0,
+			ContentType: ct,
+			Content:     &trafficv1.Body_Inline{},
+		}
+	}
+	return nil
+}
+
 // ListMessages returns the WebSocket frames of an Upgrade flow in timeline order,
 // with small payloads inline and large payloads as object_refs (fetch via GetMessageBody).
 func (s *Store) ListMessages(ctx context.Context, sessionID, flowID string) ([]*trafficv1.Message, error) {
@@ -75,7 +91,7 @@ func (s *Store) ListMessages(ctx context.Context, sessionID, flowID string) ([]*
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, flow_id, frame_number, ts_micros, from_client, opcode, payload_ref, raw_ref
+		SELECT id, flow_id, frame_number, ts_micros, from_client, opcode, content_type, payload_ref, raw_ref
 		FROM messages WHERE flow_id=? ORDER BY ts_micros, frame_number`, flowID)
 	if err != nil {
 		return nil, err
@@ -89,9 +105,10 @@ func (s *Store) ListMessages(ctx context.Context, sessionID, flowID string) ([]*
 			frameNumber, ts    int64
 			fromClient         int64
 			opcode             sql.NullString
+			contentType        sql.NullString
 			payloadRef, rawRef sql.NullString
 		)
-		if err := rows.Scan(&id, &flow, &frameNumber, &ts, &fromClient, &opcode, &payloadRef, &rawRef); err != nil {
+		if err := rows.Scan(&id, &flow, &frameNumber, &ts, &fromClient, &opcode, &contentType, &payloadRef, &rawRef); err != nil {
 			return nil, err
 		}
 		m := &trafficv1.Message{
@@ -102,10 +119,10 @@ func (s *Store) ListMessages(ctx context.Context, sessionID, flowID string) ([]*
 			TsUnixMicros: ts,
 			FromClient:   fromClient != 0,
 			Opcode:       opcode.String,
-			Payload:      s.loadBody(ctx, db, payloadRef.String, ""),
+			Payload:      s.loadMessagePayload(ctx, db, payloadRef.String, contentType.String),
 		}
 		if rawRef.Valid && rawRef.String != "" {
-			m.Raw = s.loadBody(ctx, db, rawRef.String, "")
+			m.Raw = s.loadBody(ctx, db, rawRef.String, "", "")
 		}
 		out = append(out, m)
 	}
@@ -166,12 +183,13 @@ func (s *Store) GetMessage(ctx context.Context, sessionID, messageID string) (*t
 		frameNumber, ts    int64
 		fromClient         int64
 		opcode             sql.NullString
+		contentType        sql.NullString
 		payloadRef, rawRef sql.NullString
 	)
 	err = db.QueryRowContext(ctx, `
-		SELECT id, flow_id, frame_number, ts_micros, from_client, opcode, payload_ref, raw_ref
+		SELECT id, flow_id, frame_number, ts_micros, from_client, opcode, content_type, payload_ref, raw_ref
 		FROM messages WHERE id=?`, messageID).
-		Scan(&id, &flow, &frameNumber, &ts, &fromClient, &opcode, &payloadRef, &rawRef)
+		Scan(&id, &flow, &frameNumber, &ts, &fromClient, &opcode, &contentType, &payloadRef, &rawRef)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -186,10 +204,10 @@ func (s *Store) GetMessage(ctx context.Context, sessionID, messageID string) (*t
 		TsUnixMicros: ts,
 		FromClient:   fromClient != 0,
 		Opcode:       opcode.String,
-		Payload:      s.loadBody(ctx, db, payloadRef.String, ""),
+		Payload:      s.loadMessagePayload(ctx, db, payloadRef.String, contentType.String),
 	}
 	if rawRef.Valid && rawRef.String != "" {
-		m.Raw = s.loadBody(ctx, db, rawRef.String, "")
+		m.Raw = s.loadBody(ctx, db, rawRef.String, "", "")
 	}
 	if err := s.attachAnnotations(ctx, db, msgRecords(map[string]*trafficv1.Message{m.Id: m})); err != nil {
 		return nil, err
@@ -212,23 +230,27 @@ func (s *Store) GetMessageBody(ctx context.Context, sessionID, messageID string,
 	if raw {
 		col = "raw_ref"
 	}
-	var ref sql.NullString
+	var ref, contentType sql.NullString
 	switch err := db.QueryRowContext(ctx,
-		`SELECT `+col+` FROM messages WHERE id=?`, messageID).Scan(&ref); {
+		`SELECT `+col+`, content_type FROM messages WHERE id=?`, messageID).Scan(&ref, &contentType); {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, ErrNotFound
 	case err != nil:
 		return nil, err
 	}
 	if !ref.Valid || ref.String == "" {
+		// Zero-length decoded payloads have no blob row; content_type distinguishes a
+		// present empty decoded payload from an absent raw frame or untyped message.
+		if !raw && contentType.Valid && contentType.String != "" {
+			return []byte{}, nil
+		}
 		return nil, ErrNotFound
 	}
 	var b []byte
-	var ct string
 	var ext sql.NullString
 	if err := db.QueryRowContext(ctx,
-		`SELECT bytes, content_type, external_path FROM blobs WHERE sha256=?`, ref.String).
-		Scan(&b, &ct, &ext); err != nil {
+		`SELECT bytes, external_path FROM blobs WHERE sha256=?`, ref.String).
+		Scan(&b, &ext); err != nil {
 		return nil, err
 	}
 	if ext.Valid && ext.String != "" {

@@ -9,17 +9,21 @@ DESCRIPTOR: _descriptor.FileDescriptor
 
 class DecoderTransport(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
-    DECODER_TRANSPORT_TCP: _ClassVar[DecoderTransport]
+    DECODER_TRANSPORT_UNSPECIFIED: _ClassVar[DecoderTransport]
     DECODER_TRANSPORT_WS: _ClassVar[DecoderTransport]
+    DECODER_TRANSPORT_TCP: _ClassVar[DecoderTransport]
 
 class DecoderMatchMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
-    DECODER_MATCH_MODE_ANY: _ClassVar[DecoderMatchMode]
+    DECODER_MATCH_MODE_UNSPECIFIED: _ClassVar[DecoderMatchMode]
     DECODER_MATCH_MODE_ALL: _ClassVar[DecoderMatchMode]
-DECODER_TRANSPORT_TCP: DecoderTransport
+    DECODER_MATCH_MODE_ANY: _ClassVar[DecoderMatchMode]
+DECODER_TRANSPORT_UNSPECIFIED: DecoderTransport
 DECODER_TRANSPORT_WS: DecoderTransport
-DECODER_MATCH_MODE_ANY: DecoderMatchMode
+DECODER_TRANSPORT_TCP: DecoderTransport
+DECODER_MATCH_MODE_UNSPECIFIED: DecoderMatchMode
 DECODER_MATCH_MODE_ALL: DecoderMatchMode
+DECODER_MATCH_MODE_ANY: DecoderMatchMode
 
 class DecoderEmpty(_message.Message):
     __slots__ = ()
@@ -192,7 +196,7 @@ class DecodeRequest(_message.Message):
     def __init__(self, open: _Optional[_Union[DecoderOpen, _Mapping]] = ..., chunk: _Optional[_Union[DecoderChunk, _Mapping]] = ..., close: _Optional[_Union[DecoderClose, _Mapping]] = ...) -> None: ...
 
 class DecoderMessage(_message.Message):
-    __slots__ = ("from_client", "payload", "content_type", "ts_unix_micros", "fields")
+    __slots__ = ("from_client", "payload", "content_type", "ts_unix_micros", "fields", "raw")
     class FieldsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -205,12 +209,14 @@ class DecoderMessage(_message.Message):
     CONTENT_TYPE_FIELD_NUMBER: _ClassVar[int]
     TS_UNIX_MICROS_FIELD_NUMBER: _ClassVar[int]
     FIELDS_FIELD_NUMBER: _ClassVar[int]
+    RAW_FIELD_NUMBER: _ClassVar[int]
     from_client: bool
     payload: bytes
     content_type: str
     ts_unix_micros: int
     fields: _containers.ScalarMap[str, str]
-    def __init__(self, from_client: bool = ..., payload: _Optional[bytes] = ..., content_type: _Optional[str] = ..., ts_unix_micros: _Optional[int] = ..., fields: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    raw: bytes
+    def __init__(self, from_client: bool = ..., payload: _Optional[bytes] = ..., content_type: _Optional[str] = ..., ts_unix_micros: _Optional[int] = ..., fields: _Optional[_Mapping[str, str]] = ..., raw: _Optional[bytes] = ...) -> None: ...
 
 class DecodeResponse(_message.Message):
     __slots__ = ("conn_id", "seq", "messages", "error")

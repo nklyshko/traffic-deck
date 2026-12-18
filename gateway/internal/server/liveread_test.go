@@ -179,3 +179,58 @@ func TestGetMessageBodyLive(t *testing.T) {
 		t.Fatalf("GetMessageBody (unknown id) = %v, want NotFound", err)
 	}
 }
+
+func TestGetMessageBodyTypedEmptyPayloadAfterClose(t *testing.T) {
+	ctx := context.Background()
+	st, hub, ls, sid := liveFixture(t)
+	aid := uuid.NewString()
+	if err := st.CreateAnalysis(ctx, store.NewAnalysis{ID: aid, SessionID: sid, Engine: "live"}); err != nil {
+		t.Fatal(err)
+	}
+	fid := uuid.NewString()
+	if _, err := st.InsertFlows(ctx, sid, aid, []*decode.Flow{
+		{ID: fid, Protocol: "TEST", HasMessages: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	typedID, untypedID := uuid.NewString(), uuid.NewString()
+	msgs := []*decode.Message{
+		{ID: typedID, FlowID: fid, TSUnixMicros: 100, FromClient: true, Opcode: "frame", ContentType: "application/json", Payload: []byte{}},
+		{ID: untypedID, FlowID: fid, TSUnixMicros: 200, FromClient: true, Opcode: "binary"},
+	}
+	for _, m := range msgs {
+		ls.publishMessage(wsMsgToProto(m))
+	}
+	if _, err := st.InsertMessages(ctx, sid, msgs); err != nil {
+		t.Fatal(err)
+	}
+
+	v := NewViewer(st, hub)
+	check := func(phase string) {
+		t.Helper()
+		srv := &fakeBodyStream{ctx: ctx}
+		if err := v.GetMessageBody(&trafficv1.GetMessageBodyRequest{
+			SessionId: sid, MessageId: typedID,
+		}, srv); err != nil {
+			t.Fatalf("%s: GetMessageBody(typed) = %v, want nil", phase, err)
+		}
+		if len(srv.data) != 0 {
+			t.Fatalf("%s: GetMessageBody(typed) len = %d, want 0", phase, len(srv.data))
+		}
+		if err := v.GetMessageBody(&trafficv1.GetMessageBodyRequest{
+			SessionId: sid, MessageId: typedID, Raw: true,
+		}, &fakeBodyStream{ctx: ctx}); status.Code(err) != codes.NotFound {
+			t.Fatalf("%s: GetMessageBody(typed, raw) = %v, want NotFound", phase, err)
+		}
+		if err := v.GetMessageBody(&trafficv1.GetMessageBodyRequest{
+			SessionId: sid, MessageId: untypedID,
+		}, &fakeBodyStream{ctx: ctx}); status.Code(err) != codes.NotFound {
+			t.Fatalf("%s: GetMessageBody(untyped) = %v, want NotFound", phase, err)
+		}
+	}
+
+	check("live")
+	hub.stop(sid)
+	check("closed")
+}

@@ -39,6 +39,7 @@ describe('decoder service settings', () => {
     expect(html.match(/>TCP</g)).toHaveLength(1)
     expect(html.match(/>WS</g)).toHaveLength(1)
     expect(render({ decoders: [{ name: 'tcp-only', transport: 'DECODER_TRANSPORT_TCP' }] })).toContain('>TCP<')
+    expect(render({ decoders: [{ name: 'tcp-only', transport: 'DECODER_TRANSPORT_UNSPECIFIED' }] })).toContain('>TCP<')
   })
 
   it('distinguishes loading, failed inspection, stopped/empty and stale state', () => {

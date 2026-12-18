@@ -61,8 +61,9 @@ type Store struct {
 	dataRoot string
 	catalog  *sql.DB
 
-	mu       sync.Mutex
-	sessions map[string]*sql.DB // open per-session DBs, keyed by session id
+	mu            sync.Mutex
+	sessions      map[string]*sql.DB // open per-session DBs, keyed by session id
+	writeBlobFile func(abs string, body []byte) error
 }
 
 // Open creates/opens the catalog under dataRoot and prepares the store.
@@ -116,7 +117,7 @@ func (s *Store) sessionDB(ctx context.Context, sessionID string) (*sql.DB, error
 // predating raw_ref trip ErrSchemaOutdated (re-import to get the raw-bytes column).
 var requiredMessageColumns = []string{
 	"id", "flow_id", "frame_number", "ts_micros", "from_client", "opcode",
-	"payload_ref", "raw_ref",
+	"content_type", "payload_ref", "raw_ref",
 }
 
 func validateSessionSchema(ctx context.Context, db *sql.DB) error {
@@ -363,10 +364,10 @@ func (s *Store) InsertFlowWrites(ctx context.Context, sessionID, analysisID stri
 		case BodiesStored:
 			reqRef, respRef = w.ReqRef, w.RespRef
 		default:
-			if reqRef, err = s.storeBlob(stmts, sessionID, f.RequestBody, ctFromHeaders(f.RequestHeaders)); err != nil {
+			if reqRef, err = s.storeBlob(stmts, sessionID, f.RequestBody); err != nil {
 				return 0, err
 			}
-			if respRef, err = s.storeBlob(stmts, sessionID, f.ResponseBody, ctFromHeaders(f.ResponseHeaders)); err != nil {
+			if respRef, err = s.storeBlob(stmts, sessionID, f.ResponseBody); err != nil {
 				return 0, err
 			}
 		}
@@ -471,9 +472,9 @@ func insertHeaders(stmts *txStmts, flowID string, dir int, hs []decode.Header) e
 // inline in SQLite; larger bodies spill to a file under the session bundle.
 const InlineBlobMax = 1 << 20 // 1 MiB
 
-// storeBlob content-addresses a body and returns its sha256 ("" if empty). Small
+// storeBlob content-addresses raw bytes and returns their sha256 ("" if empty). Small
 // bodies go inline; large bodies spill to sessions/<id>/blobs/<sha256>.
-func (s *Store) storeBlob(stmts *txStmts, sessionID string, body []byte, contentType string) (string, error) {
+func (s *Store) storeBlob(stmts *txStmts, sessionID string, body []byte) (string, error) {
 	if len(body) == 0 {
 		return "", nil
 	}
@@ -482,26 +483,64 @@ func (s *Store) storeBlob(stmts *txStmts, sessionID string, body []byte, content
 
 	if len(body) <= InlineBlobMax {
 		err := stmts.exec(
-			`INSERT OR IGNORE INTO blobs (sha256, size, content_type, bytes) VALUES (?,?,?,?)`,
-			sha, len(body), contentType, body)
+			`INSERT OR IGNORE INTO blobs (sha256, size, bytes) VALUES (?,?,?)`,
+			sha, len(body), body)
 		return sha, err
 	}
 
 	rel := filepath.Join("sessions", sessionID, "blobs", sha)
 	abs := filepath.Join(s.dataRoot, rel)
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(abs, body, 0o644); err != nil {
-		return "", err
+	if info, err := os.Stat(abs); err != nil || info.Size() != int64(len(body)) {
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return "", err
+		}
+		writeFn := s.writeBlobFile
+		if writeFn == nil {
+			writeFn = writeSpilledBlobAtomic
+		}
+		if err := writeFn(abs, body); err != nil {
+			return "", err
+		}
 	}
 	err := stmts.exec(
-		`INSERT OR IGNORE INTO blobs (sha256, size, content_type, external_path) VALUES (?,?,?,?)`,
-		sha, len(body), contentType, rel)
+		`INSERT OR IGNORE INTO blobs (sha256, size, external_path) VALUES (?,?,?)`,
+		sha, len(body), rel)
 	return sha, err
 }
 
-func ctFromHeaders(hs []decode.Header) string {
+// writeSpilledBlobAtomic writes through a sibling temp file and renames so a
+// partial write never leaves a file at the content-addressed path.
+func writeSpilledBlobAtomic(abs string, body []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(abs), ".blob-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, abs); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func ctFromProtoHeaders(hs []*trafficv1.Header) string {
 	for _, h := range hs {
 		if strings.EqualFold(h.Name, "content-type") {
 			return h.Value
@@ -906,8 +945,8 @@ func (s *Store) GetFlow(ctx context.Context, sessionID, flowID string) (*traffic
 		`SELECT req_body_ref, resp_body_ref, req_content_encoding, resp_content_encoding
 		 FROM flows WHERE id=?`, flowID).
 		Scan(&reqRef, &respRef, &reqEnc, &respEnc); err == nil {
-		f.RequestBody = s.loadBody(ctx, db, reqRef.String, reqEnc)
-		f.ResponseBody = s.loadBody(ctx, db, respRef.String, respEnc)
+		f.RequestBody = s.loadBody(ctx, db, reqRef.String, ctFromProtoHeaders(f.RequestHeaders), reqEnc)
+		f.ResponseBody = s.loadBody(ctx, db, respRef.String, ctFromProtoHeaders(f.ResponseHeaders), respEnc)
 	}
 	single := map[string]*trafficv1.Flow{f.Id: f}
 	if err := s.attachAnnotations(ctx, db, flowRecords(single)); err != nil {
@@ -967,21 +1006,19 @@ func cookieToProto(c *http.Cookie) *trafficv1.Cookie {
 	}
 }
 
-// loadBody returns body metadata for GetFlow: small bodies inline, large bodies
-// as an object_ref (sha256) to be fetched in full via GetBody. enc is the transport
-// encoding the bytes had on the wire, which the stored bytes are decoded from where the
-// decoder supports it — reported so a consumer knows what it is holding.
-func (s *Store) loadBody(ctx context.Context, db *sql.DB, sha, enc string) *trafficv1.Body {
+// loadBody returns body metadata for GetFlow/ListMessages: small bodies inline, large
+// bodies as an object_ref (sha256). ContentType and ContentEncoding come from the owning
+// flow headers or message row because blobs are deduplicated by bytes alone.
+func (s *Store) loadBody(ctx context.Context, db *sql.DB, sha, ct, enc string) *trafficv1.Body {
 	if sha == "" {
 		return nil
 	}
 	var size int64
-	var ct string
 	var b []byte
 	var ext sql.NullString
 	if err := db.QueryRowContext(ctx,
-		`SELECT size, content_type, bytes, external_path FROM blobs WHERE sha256=?`, sha).
-		Scan(&size, &ct, &b, &ext); err != nil {
+		`SELECT size, bytes, external_path FROM blobs WHERE sha256=?`, sha).
+		Scan(&size, &b, &ext); err != nil {
 		return nil
 	}
 	body := &trafficv1.Body{Size: uint64(size), ContentType: ct, ContentEncoding: enc}
@@ -1013,12 +1050,18 @@ func (s *Store) GetBodyBytes(ctx context.Context, sessionID, flowID string, resp
 	if !ref.Valid || ref.String == "" {
 		return nil, "", ErrNotFound
 	}
-	var b []byte
 	var ct string
+	if err := db.QueryRowContext(ctx,
+		`SELECT value FROM flow_headers
+		 WHERE flow_id=? AND response=? AND LOWER(name)='content-type'
+		 ORDER BY ord LIMIT 1`, flowID, boolToInt(response)).Scan(&ct); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, "", err
+	}
+	var b []byte
 	var ext sql.NullString
 	if err := db.QueryRowContext(ctx,
-		`SELECT bytes, content_type, external_path FROM blobs WHERE sha256=?`, ref.String).
-		Scan(&b, &ct, &ext); err != nil {
+		`SELECT bytes, external_path FROM blobs WHERE sha256=?`, ref.String).
+		Scan(&b, &ext); err != nil {
 		return nil, "", err
 	}
 	if ext.Valid && ext.String != "" {

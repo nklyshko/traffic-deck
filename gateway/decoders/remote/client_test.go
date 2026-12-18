@@ -76,7 +76,7 @@ func echo(req *trafficv1.DecodeRequest) *trafficv1.DecodeResponse {
 		return &trafficv1.DecodeResponse{ConnId: op.Close.ConnId, Seq: op.Close.Seq}
 	case *trafficv1.DecodeRequest_Chunk:
 		c := op.Chunk
-		return &trafficv1.DecodeResponse{ConnId: c.ConnId, Seq: c.Seq, Messages: []*trafficv1.DecoderMessage{{FromClient: c.FromClient, Payload: c.Data, ContentType: "application/test", TsUnixMicros: c.TsUnixMicros, Fields: map[string]string{"id": c.ConnId, "frame": c.WsFrame}}}}
+		return &trafficv1.DecodeResponse{ConnId: c.ConnId, Seq: c.Seq, Messages: []*trafficv1.DecoderMessage{{FromClient: c.FromClient, Payload: c.Data, Raw: append([]byte("raw:"), c.Data...), ContentType: "application/test", TsUnixMicros: c.TsUnixMicros, Fields: map[string]string{"id": c.ConnId, "frame": c.WsFrame}}}}
 	}
 	panic("bad request")
 }
@@ -137,7 +137,7 @@ func TestPublicAdapterMetadataAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 || string(msgs[0].Payload) != "payload" || msgs[0].TSUnixMicros != 123456 || !msgs[0].FromClient || msgs[0].ContentType != "application/test" || msgs[0].Fields["frame"] != "text" {
+	if len(msgs) != 1 || string(msgs[0].Payload) != "payload" || string(msgs[0].Raw) != "raw:payload" || msgs[0].TSUnixMicros != 123456 || !msgs[0].FromClient || msgs[0].ContentType != "application/test" || msgs[0].Fields["frame"] != "text" {
 		t.Fatalf("messages=%+v", msgs)
 	}
 	chunk := nextRequest(t, h).GetChunk()
@@ -596,6 +596,9 @@ func TestRemoteSnapshotValidatesRegistrationPairs(t *testing.T) {
 	}{
 		{"same name different carriers", func(*trafficv1.DecoderList) {}, false},
 		{"duplicate TCP", func(list *trafficv1.DecoderList) { list.Decoders = append(list.Decoders, list.Decoders[0]) }, true},
+		{"implicit and explicit TCP", func(list *trafficv1.DecoderList) {
+			list.Decoders = append(list.Decoders, &trafficv1.DecoderDescriptor{Name: list.Decoders[0].Name})
+		}, true},
 		{"duplicate WS", func(list *trafficv1.DecoderList) { list.Decoders = append(list.Decoders, list.Decoders[1]) }, true},
 		{"unknown transport", func(list *trafficv1.DecoderList) { list.Decoders[0].Transport = 99 }, true},
 		{"TCP path", func(list *trafficv1.DecoderList) { list.Decoders[0].Match[0].PathPrefix = []string{"/socket"} }, true},

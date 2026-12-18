@@ -4,7 +4,14 @@ from {{.Module}} import (
 {{range .Registrations}}    {{.Class}},
 {{end}})
 from {{.Module}}.decoder import HEADER_SIZE, MAGIC, MAX_PAYLOAD
-from trafficdeck_decoder_sdk import Chunk, ConnMeta, Transport, validate_decoder
+from trafficdeck_decoder_sdk import (
+    MAX_CHUNK_BYTES,
+    MAX_RESPONSE_BYTES,
+    Chunk,
+    ConnMeta,
+    Transport,
+    validate_decoder,
+)
 from trafficdeck_decoder_sdk.testing import decode_chunks, split_chunk
 
 REGISTRATIONS = (
@@ -38,8 +45,31 @@ class DecoderTests(unittest.TestCase):
             with self.subTest(transport=transport):
                 messages = decode_chunks(cls(), [chunk(transport, frame(b"hello") + frame(b"") + frame(b"world"))], ConnMeta(transport=transport))
                 self.assertEqual([m.payload for m in messages], [b"hello", b"", b"world"])
+                self.assertEqual(messages[0].raw, b"")
                 self.assertEqual(messages[0].fields, {"example.length": "5"})
                 self.assertTrue(all(m.from_client for m in messages))
+
+    def test_large_batch_stays_within_response_limit(self):
+        frame_bytes = frame(b"x" * MAX_PAYLOAD)
+        count = MAX_CHUNK_BYTES // len(frame_bytes)
+        self.assertGreaterEqual(count, 8)
+        batch = frame_bytes * count
+        self.assertLessEqual(len(batch), MAX_CHUNK_BYTES)
+        for cls, transport in REGISTRATIONS:
+            with self.subTest(transport=transport):
+                messages = decode_chunks(cls(), [chunk(transport, batch)], ConnMeta(transport=transport))
+                self.assertEqual(len(messages), count)
+                self.assertTrue(all(len(m.payload) == MAX_PAYLOAD and m.raw == b"" for m in messages))
+                # Approximate serialized message bytes stay well below the host's 16 MiB cap.
+                approx_bytes = sum(
+                    len(m.payload)
+                    + len(m.raw)
+                    + len(m.content_type.encode())
+                    + sum(len(k.encode()) + len(v.encode()) for k, v in m.fields.items())
+                    + 64
+                    for m in messages
+                )
+                self.assertLess(approx_bytes, MAX_RESPONSE_BYTES)
 
     def test_every_fragmentation_boundary(self):
         wire = frame(b"hello")

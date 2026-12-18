@@ -82,7 +82,6 @@ CREATE TABLE IF NOT EXISTS flow_metadata (
 CREATE TABLE IF NOT EXISTS blobs (
     sha256        TEXT PRIMARY KEY,
     size          INTEGER NOT NULL,
-    content_type  TEXT,
     bytes         BLOB,           -- NULL when spilled to a file
     external_path TEXT            -- set when spilled; relative to the data root
 );
@@ -96,6 +95,7 @@ CREATE TABLE IF NOT EXISTS messages (
     ts_micros    INTEGER,
     from_client  INTEGER NOT NULL DEFAULT 0,
     opcode       TEXT,
+    content_type TEXT NOT NULL DEFAULT '',
     payload_len  INTEGER NOT NULL DEFAULT 0,
     payload_ref  TEXT,                 -- -> blobs.sha256 (NULL when empty)
     raw_ref      TEXT                  -- original undecoded bytes -> blobs.sha256 (NULL unless a decoder produced this)

@@ -24,8 +24,23 @@ type RemoteRegistration struct {
 	MatchRPC   func(ConnMeta) bool
 }
 
-func validTransport(t trafficv1.DecoderTransport) bool {
-	return t == trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP || t == trafficv1.DecoderTransport_DECODER_TRANSPORT_WS
+// TransportFromProto keeps the v1 zero-value TCP registration identical to explicit TCP.
+func TransportFromProto(t trafficv1.DecoderTransport) (Transport, bool) {
+	switch t {
+	case trafficv1.DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED, trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP:
+		return TCP, true
+	case trafficv1.DecoderTransport_DECODER_TRANSPORT_WS:
+		return WS, true
+	default:
+		return 0, false
+	}
+}
+
+func matchMode(r *trafficv1.DecoderMatchRules) trafficv1.DecoderMatchMode {
+	if r.Combine == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_UNSPECIFIED {
+		return trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY
+	}
+	return r.Combine
 }
 
 // ValidateDescriptor bounds every peek before a pipeline allocates its buffer.
@@ -36,10 +51,11 @@ func ValidateDescriptor(d *trafficv1.DecoderDescriptor) error {
 	if proto.Size(d) > MaxDescriptorBytes {
 		return fmt.Errorf("decoder %s: descriptor exceeds %d bytes", d.Name, MaxDescriptorBytes)
 	}
-	if !validTransport(d.Transport) {
+	transport, ok := TransportFromProto(d.Transport)
+	if !ok {
 		return fmt.Errorf("decoder %s: invalid transport", d.Name)
 	}
-	if d.Transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP && len(d.WsFrames) > 0 {
+	if transport == TCP && len(d.WsFrames) > 0 {
 		return fmt.Errorf("decoder %s: ws_frames requires WS transport", d.Name)
 	}
 	for _, f := range d.WsFrames {
@@ -54,10 +70,10 @@ func ValidateDescriptor(d *trafficv1.DecoderDescriptor) error {
 		if r.PeekBytes > MaxPeek {
 			return fmt.Errorf("decoder %s: peek exceeds %d", d.Name, MaxPeek)
 		}
-		if r.Combine != trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY && r.Combine != trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL {
+		if mode := matchMode(r); mode != trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY && mode != trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL {
 			return fmt.Errorf("decoder %s: invalid match combine mode", d.Name)
 		}
-		if d.Transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP && len(r.PathPrefix) > 0 {
+		if transport == TCP && len(r.PathPrefix) > 0 {
 			return fmt.Errorf("decoder %s: path_prefix requires WS transport", d.Name)
 		}
 		for _, p := range r.Port {
@@ -101,7 +117,8 @@ func ReplaceRemote(entries []RemoteRegistration) error {
 			return fmt.Errorf("decoder %s: session factory required", e.Descriptor.Name)
 		}
 		e.Descriptor = proto.Clone(e.Descriptor).(*trafficv1.DecoderDescriptor)
-		key := registrationKey{name: e.Descriptor.Name, transport: Transport(e.Descriptor.Transport)}
+		transport, _ := TransportFromProto(e.Descriptor.Transport)
+		key := registrationKey{name: e.Descriptor.Name, transport: transport}
 		if _, exists := next[key]; exists {
 			return fmt.Errorf("duplicate decoder %s/%s", e.Descriptor.Name, e.Descriptor.Transport)
 		}
@@ -152,7 +169,8 @@ func MaxPeekBytes() int {
 // inspect every ConnMeta field, not merely server identity. Descriptors passed
 // directly here must have passed ValidateDescriptor.
 func MatchesDescriptor(d *trafficv1.DecoderDescriptor, m ConnMeta, rpc func(ConnMeta) bool) bool {
-	if d == nil || !validTransport(d.Transport) || d.Transport != trafficv1.DecoderTransport(m.Transport) {
+	transport, ok := TransportFromProto(d.GetTransport())
+	if d == nil || !ok || transport != m.Transport {
 		return false
 	}
 	rpcCalled, rpcMatches := false, false
@@ -257,14 +275,15 @@ func evaluateIdentity(r *trafficv1.DecoderMatchRules, m ConnMeta, prefixKnown bo
 			n++
 		}
 	}
+	mode := matchMode(r)
 	if n == 0 {
-		if r.Combine == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL ||
-			r.Combine == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY {
+		if mode == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL ||
+			mode == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY {
 			return triTrue
 		}
 		return triFalse
 	}
-	switch r.Combine {
+	switch mode {
 	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:
 		hasUnknown := false
 		for _, v := range results[:n] {

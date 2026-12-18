@@ -24,19 +24,23 @@ const (
 type DecoderTransport int32
 
 const (
-	DecoderTransport_DECODER_TRANSPORT_TCP DecoderTransport = 0
-	DecoderTransport_DECODER_TRANSPORT_WS  DecoderTransport = 1
+	// Omitted transport means TCP for v1 hosts and SDKs.
+	DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED DecoderTransport = 0
+	DecoderTransport_DECODER_TRANSPORT_WS          DecoderTransport = 1
+	DecoderTransport_DECODER_TRANSPORT_TCP         DecoderTransport = 2
 )
 
 // Enum value maps for DecoderTransport.
 var (
 	DecoderTransport_name = map[int32]string{
-		0: "DECODER_TRANSPORT_TCP",
+		0: "DECODER_TRANSPORT_UNSPECIFIED",
 		1: "DECODER_TRANSPORT_WS",
+		2: "DECODER_TRANSPORT_TCP",
 	}
 	DecoderTransport_value = map[string]int32{
-		"DECODER_TRANSPORT_TCP": 0,
-		"DECODER_TRANSPORT_WS":  1,
+		"DECODER_TRANSPORT_UNSPECIFIED": 0,
+		"DECODER_TRANSPORT_WS":          1,
+		"DECODER_TRANSPORT_TCP":         2,
 	}
 )
 
@@ -70,19 +74,23 @@ func (DecoderTransport) EnumDescriptor() ([]byte, []int) {
 type DecoderMatchMode int32
 
 const (
-	DecoderMatchMode_DECODER_MATCH_MODE_ANY DecoderMatchMode = 0
-	DecoderMatchMode_DECODER_MATCH_MODE_ALL DecoderMatchMode = 1
+	// Omitted combine means ANY for v1 hosts and SDKs.
+	DecoderMatchMode_DECODER_MATCH_MODE_UNSPECIFIED DecoderMatchMode = 0
+	DecoderMatchMode_DECODER_MATCH_MODE_ALL         DecoderMatchMode = 1
+	DecoderMatchMode_DECODER_MATCH_MODE_ANY         DecoderMatchMode = 2
 )
 
 // Enum value maps for DecoderMatchMode.
 var (
 	DecoderMatchMode_name = map[int32]string{
-		0: "DECODER_MATCH_MODE_ANY",
+		0: "DECODER_MATCH_MODE_UNSPECIFIED",
 		1: "DECODER_MATCH_MODE_ALL",
+		2: "DECODER_MATCH_MODE_ANY",
 	}
 	DecoderMatchMode_value = map[string]int32{
-		"DECODER_MATCH_MODE_ANY": 0,
-		"DECODER_MATCH_MODE_ALL": 1,
+		"DECODER_MATCH_MODE_UNSPECIFIED": 0,
+		"DECODER_MATCH_MODE_ALL":         1,
+		"DECODER_MATCH_MODE_ANY":         2,
 	}
 )
 
@@ -248,7 +256,7 @@ func (x *DecoderConnMeta) GetTransport() DecoderTransport {
 	if x != nil {
 		return x.Transport
 	}
-	return DecoderTransport_DECODER_TRANSPORT_TCP
+	return DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED
 }
 
 func (x *DecoderConnMeta) GetNames() []*DecoderName {
@@ -402,7 +410,7 @@ func (x *DecoderRegistration) GetTransport() DecoderTransport {
 	if x != nil {
 		return x.Transport
 	}
-	return DecoderTransport_DECODER_TRANSPORT_TCP
+	return DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED
 }
 
 type DecoderMatchRules struct {
@@ -453,7 +461,7 @@ func (x *DecoderMatchRules) GetCombine() DecoderMatchMode {
 	if x != nil {
 		return x.Combine
 	}
-	return DecoderMatchMode_DECODER_MATCH_MODE_ANY
+	return DecoderMatchMode_DECODER_MATCH_MODE_UNSPECIFIED
 }
 
 func (x *DecoderMatchRules) GetHost() []string {
@@ -557,7 +565,7 @@ func (x *DecoderDescriptor) GetTransport() DecoderTransport {
 	if x != nil {
 		return x.Transport
 	}
-	return DecoderTransport_DECODER_TRANSPORT_TCP
+	return DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED
 }
 
 func (x *DecoderDescriptor) GetMatch() []*DecoderMatchRules {
@@ -646,7 +654,7 @@ func (x *DecoderDiagnostic) GetTransport() DecoderTransport {
 	if x != nil && x.Transport != nil {
 		return *x.Transport
 	}
-	return DecoderTransport_DECODER_TRANSPORT_TCP
+	return DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED
 }
 
 type DecoderList struct {
@@ -1132,12 +1140,15 @@ func (*DecodeRequest_Chunk) isDecodeRequest_Op() {}
 func (*DecodeRequest_Close) isDecodeRequest_Op() {}
 
 type DecoderMessage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FromClient    bool                   `protobuf:"varint,1,opt,name=from_client,json=fromClient,proto3" json:"from_client,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	ContentType   string                 `protobuf:"bytes,3,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"`
-	TsUnixMicros  int64                  `protobuf:"varint,4,opt,name=ts_unix_micros,json=tsUnixMicros,proto3" json:"ts_unix_micros,omitempty"`
-	Fields        map[string]string      `protobuf:"bytes,5,rep,name=fields,proto3" json:"fields,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	FromClient   bool                   `protobuf:"varint,1,opt,name=from_client,json=fromClient,proto3" json:"from_client,omitempty"`
+	Payload      []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	ContentType  string                 `protobuf:"bytes,3,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"`
+	TsUnixMicros int64                  `protobuf:"varint,4,opt,name=ts_unix_micros,json=tsUnixMicros,proto3" json:"ts_unix_micros,omitempty"`
+	Fields       map[string]string      `protobuf:"bytes,5,rep,name=fields,proto3" json:"fields,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Optional exact wire frame bytes for per-message raw inspection; counts toward
+	// the 16 MiB DecodeResponse size limit.
+	Raw           []byte `protobuf:"bytes,6,opt,name=raw,proto3" json:"raw,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1203,6 +1214,13 @@ func (x *DecoderMessage) GetTsUnixMicros() int64 {
 func (x *DecoderMessage) GetFields() map[string]string {
 	if x != nil {
 		return x.Fields
+	}
+	return nil
+}
+
+func (x *DecoderMessage) GetRaw() []byte {
+	if x != nil {
+		return x.Raw
 	}
 	return nil
 }
@@ -1471,14 +1489,15 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\x04open\x18\x01 \x01(\v2\x17.traffic.v1.DecoderOpenH\x00R\x04open\x120\n" +
 	"\x05chunk\x18\x02 \x01(\v2\x18.traffic.v1.DecoderChunkH\x00R\x05chunk\x120\n" +
 	"\x05close\x18\x03 \x01(\v2\x18.traffic.v1.DecoderCloseH\x00R\x05closeB\x04\n" +
-	"\x02op\"\x8f\x02\n" +
+	"\x02op\"\xa1\x02\n" +
 	"\x0eDecoderMessage\x12\x1f\n" +
 	"\vfrom_client\x18\x01 \x01(\bR\n" +
 	"fromClient\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12!\n" +
 	"\fcontent_type\x18\x03 \x01(\tR\vcontentType\x12$\n" +
 	"\x0ets_unix_micros\x18\x04 \x01(\x03R\ftsUnixMicros\x12>\n" +
-	"\x06fields\x18\x05 \x03(\v2&.traffic.v1.DecoderMessage.FieldsEntryR\x06fields\x1a9\n" +
+	"\x06fields\x18\x05 \x03(\v2&.traffic.v1.DecoderMessage.FieldsEntryR\x06fields\x12\x10\n" +
+	"\x03raw\x18\x06 \x01(\fR\x03raw\x1a9\n" +
 	"\vFieldsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x89\x01\n" +
@@ -1493,13 +1512,15 @@ const file_traffic_v1_decoder_proto_rawDesc = "" +
 	"\x15ReloadDecodersRequest\x12\x18\n" +
 	"\arestart\x18\x01 \x01(\bR\arestart\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
-	"\bactivate\x18\x03 \x01(\bR\bactivate*G\n" +
-	"\x10DecoderTransport\x12\x19\n" +
-	"\x15DECODER_TRANSPORT_TCP\x10\x00\x12\x18\n" +
-	"\x14DECODER_TRANSPORT_WS\x10\x01*J\n" +
-	"\x10DecoderMatchMode\x12\x1a\n" +
-	"\x16DECODER_MATCH_MODE_ANY\x10\x00\x12\x1a\n" +
-	"\x16DECODER_MATCH_MODE_ALL\x10\x012\xab\x02\n" +
+	"\bactivate\x18\x03 \x01(\bR\bactivate*j\n" +
+	"\x10DecoderTransport\x12!\n" +
+	"\x1dDECODER_TRANSPORT_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14DECODER_TRANSPORT_WS\x10\x01\x12\x19\n" +
+	"\x15DECODER_TRANSPORT_TCP\x10\x02*n\n" +
+	"\x10DecoderMatchMode\x12\"\n" +
+	"\x1eDECODER_MATCH_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16DECODER_MATCH_MODE_ALL\x10\x01\x12\x1a\n" +
+	"\x16DECODER_MATCH_MODE_ANY\x10\x022\xab\x02\n" +
 	"\x0eDecoderService\x12A\n" +
 	"\fListDecoders\x12\x18.traffic.v1.DecoderEmpty\x1a\x17.traffic.v1.DecoderList\x12J\n" +
 	"\x05Match\x12\x1f.traffic.v1.DecoderMatchRequest\x1a .traffic.v1.DecoderMatchResponse\x12C\n" +

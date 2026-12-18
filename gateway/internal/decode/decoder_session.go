@@ -113,6 +113,7 @@ func DecodedTCPMessage(flowID, decoderName string, m decoders.Message) *Message 
 		ContentType:  m.ContentType,
 		DecoderName:  decoderName,
 		Payload:      m.Payload,
+		Raw:          m.Raw,
 		Metadata:     m.Fields,
 	}
 }
@@ -285,7 +286,7 @@ func (s *WSDecoderState) EmitResults(f *Flow, results []WSFrameResult, emit func
 					Opcode:      res.Frame,
 					ContentType: fr.ContentType,
 					Payload:     fr.Payload,
-					Raw:         res.Turn.Data,
+					Raw:         fr.Raw,
 					Metadata:    fr.Fields,
 					DecoderName: s.Dec.Name(),
 				})

@@ -120,6 +120,7 @@ def test_peek_bytes_is_bounded_by_match_peek_limit():
     lambda: ConnMeta(names=["example.com"]), lambda: Name(""),
     lambda: Message(True, "text"), lambda: Message(True, b"a", fields={1: "x"}),
     lambda: Message(True, b"a", fields={"x": 1}), lambda: Message(True, b"a", content_type="\ud800"),
+    lambda: Message(True, b"a", raw="text"),
 ])
 def test_invalid_value_objects(factory):
     with pytest.raises((ValueError, TypeError)):

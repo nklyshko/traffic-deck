@@ -101,10 +101,12 @@ def test_decoder_tools_preserve_descriptors_diagnostics_and_version(monkeypatch)
     assert out["version"] == "0.4.0+gaaa" and out["running"] is True
     assert "sync required" in out["status"]
     assert [d["name"] for d in out["decoders"]] == ["xmpp", "xmpp"]
-    assert out["decoders"][0].get("transport", "DECODER_TRANSPORT_TCP") == "DECODER_TRANSPORT_TCP"
+    assert out["decoders"][0]["transport"] == "DECODER_TRANSPORT_TCP"
     assert out["decoders"][1]["transport"] == "DECODER_TRANSPORT_WS"
     assert "transports" not in out["decoders"][0]
     assert out["decoders"][0]["match"][0]["needs_rpc"] is True
+    assert out["decoders"][0]["match"][0]["combine"] == "DECODER_MATCH_MODE_ANY"
+    assert "transport" not in out["diagnostics"][0]
     assert out["decoders"][1]["match"][0]["combine"] == "DECODER_MATCH_MODE_ALL"
     assert out["diagnostics"][0]["error"] == "import failed"
     assert asyncio.run(S.reload_decoders(True, "0.4.0+gaaa", True)) == out

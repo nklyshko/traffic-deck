@@ -55,6 +55,7 @@ type Turn struct {
 type Message struct {
 	FromClient   bool
 	Payload      []byte
+	Raw          []byte
 	ContentType  string
 	TSUnixMicros int64
 	// Protocol header fields stay separate from the carrier's opcode.
@@ -70,8 +71,11 @@ type Session interface {
 // not change routing or factories already selected for a connection.
 type Decoder struct{ registration RemoteRegistration }
 
-func (d *Decoder) Name() string         { return d.registration.Descriptor.Name }
-func (d *Decoder) Transport() Transport { return Transport(d.registration.Descriptor.Transport) }
+func (d *Decoder) Name() string { return d.registration.Descriptor.Name }
+func (d *Decoder) Transport() Transport {
+	t, _ := TransportFromProto(d.registration.Descriptor.Transport)
+	return t
+}
 func (d *Decoder) NewSession(meta ConnMeta) Session {
 	return d.registration.NewSession(meta)
 }

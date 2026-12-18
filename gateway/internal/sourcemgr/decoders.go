@@ -30,23 +30,23 @@ import (
 // DecoderHost owns a host generation and its RPC connection. The last remote registry
 // remains installed while the process is down so claims have an honest failure outcome.
 type DecoderHost struct {
-	op        sync.Mutex
-	mu        sync.Mutex
-	workspace *decoderworkspace.Workspace
-	enabled   bool
-	timeout   time.Duration
-	client    *remote.Client
-	conn      *grpc.ClientConn
-	cmd       *exec.Cmd
-	wait      chan error
-	output    io.WriteCloser
-	socket    string
+	op          sync.Mutex
+	mu          sync.Mutex
+	workspace   *decoderworkspace.Workspace
+	enabled     bool
+	timeout     time.Duration
+	client      *remote.Client
+	conn        *grpc.ClientConn
+	cmd         *exec.Cmd
+	wait        chan error
+	output      io.WriteCloser
+	socket      string
 	launch      decoderworkspace.Launch
 	last        *trafficv1.DecoderList
 	staleNotice string
 	closed      bool
-	exits     []time.Time
-	cancel    context.CancelFunc
+	exits       []time.Time
+	cancel      context.CancelFunc
 }
 
 func NewDecoderHost() *DecoderHost {
@@ -554,7 +554,11 @@ func (h *DecoderHost) Reload(ctx context.Context, req *trafficv1.ReloadDecodersR
 		if len(result.GetStale()) > 0 {
 			var changed []string
 			for _, registration := range result.GetStale() {
-				changed = append(changed, registration.GetName()+"/"+strings.TrimPrefix(registration.GetTransport().String(), "DECODER_TRANSPORT_"))
+				transport := registration.GetTransport()
+				if transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED {
+					transport = trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP
+				}
+				changed = append(changed, registration.GetName()+"/"+strings.TrimPrefix(transport.String(), "DECODER_TRANSPORT_"))
 			}
 			staleNotice = "restart required for changed decoders: " + strings.Join(changed, ", ")
 		}

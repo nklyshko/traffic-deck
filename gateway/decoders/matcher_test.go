@@ -197,7 +197,7 @@ func TestDescriptorValidation(t *testing.T) {
 		{Name: "negative transport", Transport: -1},
 		{Name: "TCP frames", Transport: tcp, WsFrames: []string{"binary"}},
 		descriptor("TCP path", &trafficv1.DecoderMatchRules{PathPrefix: []string{"/socket"}}),
-		descriptor("bad combine", &trafficv1.DecoderMatchRules{Combine: 2}),
+		descriptor("bad combine", &trafficv1.DecoderMatchRules{Combine: 99}),
 		descriptor("negative combine", &trafficv1.DecoderMatchRules{Combine: -1}),
 		descriptor("nil", nil), descriptor("peek", &trafficv1.DecoderMatchRules{PeekBytes: MaxPeek + 1}),
 		descriptor("port low", &trafficv1.DecoderMatchRules{Port: []uint32{0}}), descriptor("port high", &trafficv1.DecoderMatchRules{Port: []uint32{65536}}),
@@ -681,5 +681,28 @@ func TestMatchFirstStopsAfterFirstMatch(t *testing.T) {
 				t.Fatalf("second matcher RPC called %d times after first matched, want 0", secondCalls)
 			}
 		})
+	}
+}
+
+func TestImplicitDecoderDefaultsMatchExplicitTCPAndAny(t *testing.T) {
+	isolateRegistry(t)
+	implicit := &trafficv1.DecoderDescriptor{Name: "same", Match: []*trafficv1.DecoderMatchRules{{Host: []string{"example.test"}, IpPrefix: []string{"192.0.2"}}}}
+	explicit := descriptor("same", &trafficv1.DecoderMatchRules{Combine: trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY, Host: []string{"example.test"}, IpPrefix: []string{"192.0.2"}})
+	for _, d := range []*trafficv1.DecoderDescriptor{implicit, explicit} {
+		if err := ValidateDescriptor(d); err != nil {
+			t.Fatal(err)
+		}
+		meta := ConnMeta{Names: []Name{{Value: "example.test"}}, ServerIP: "203.0.113.1"}
+		if !MatchesDescriptor(d, meta, nil) {
+			t.Fatalf("TCP did not match: %v", d)
+		}
+		meta.Transport = WS
+		if MatchesDescriptor(d, meta, nil) {
+			t.Fatalf("WS matched: %v", d)
+		}
+	}
+	factory := func(ConnMeta) Session { return nil }
+	if err := ReplaceRemote([]RemoteRegistration{{Descriptor: implicit, NewSession: factory}, {Descriptor: explicit, NewSession: factory}}); err == nil {
+		t.Fatal("duplicate TCP registrations accepted")
 	}
 }

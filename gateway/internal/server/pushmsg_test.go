@@ -17,8 +17,12 @@ import (
 type pushWSSession struct{}
 
 func (pushWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
-	return []decoders.Message{{FromClient: turn.FromClient, Payload: append([]byte("D:"), turn.Data...),
-		Fields: map[string]string{"pushws.op": "decoded"}}}, nil
+	return []decoders.Message{{
+		FromClient: turn.FromClient,
+		Payload:    append([]byte("D:"), turn.Data...),
+		Raw:        append([]byte("raw:"), turn.Data...),
+		Fields:     map[string]string{"pushws.op": "decoded"},
+	}}, nil
 }
 func (pushWSSession) Close() error { return nil }
 
@@ -154,8 +158,8 @@ func TestPushFlowsCustomWSDecode(t *testing.T) {
 	if got := msgs[0].GetMetadata()["pushws.op"]; got != "decoded" {
 		t.Errorf("decoder field on a pushed frame = %q, want %q", got, "decoded")
 	}
-	if string(msgs[0].GetRaw().GetInline()) != "hello" {
-		t.Errorf("raw original bytes = %q, want hello", msgs[0].GetRaw().GetInline())
+	if string(msgs[0].GetRaw().GetInline()) != "raw:hello" {
+		t.Errorf("raw original bytes = %q, want raw:hello", msgs[0].GetRaw().GetInline())
 	}
 }
 

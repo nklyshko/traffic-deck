@@ -580,8 +580,8 @@ func TestStitchWSReassemblesFragmentedMessagesBeforeDecoder(t *testing.T) {
 		if ds.Messages[0].Opcode != "ping" || string(ds.Messages[0].Payload) != "hi" || ds.Messages[0].DecoderName != "" {
 			t.Fatalf("msg[0] = %+v, want raw ping", ds.Messages[0])
 		}
-		if ds.Messages[1].Opcode != "binary" || ds.Messages[1].DecoderName != "frag" || string(ds.Messages[1].Payload) != "D:MAGIC!body" || string(ds.Messages[1].Raw) != "MAGIC!body" {
-			t.Fatalf("msg[1] = %+v, want decoded MAGIC!body", ds.Messages[1])
+		if ds.Messages[1].Opcode != "binary" || ds.Messages[1].DecoderName != "frag" || string(ds.Messages[1].Payload) != "D:MAGIC!body" || len(ds.Messages[1].Raw) != 0 {
+			t.Fatalf("msg[1] = %+v, want decoded MAGIC!body with no unconditional raw", ds.Messages[1])
 		}
 		if ds.Messages[2].Opcode != "continuation" || ds.Messages[2].DecoderName != "" || string(ds.Messages[2].Payload) != "half" {
 			t.Fatalf("msg[2] = %+v, want raw trailing continuation", ds.Messages[2])
@@ -712,3 +712,53 @@ func TestSessionOpeningStopsAfterFirstMatch(t *testing.T) {
 		}
 	})
 }
+
+func TestDecoderOptionalRawBytes(t *testing.T) {
+	tcpWithRaw := DecodedTCPMessage("f1", "bin", decoders.Message{
+		FromClient: true, Payload: []byte(`{"a":1}`), Raw: []byte{0xde, 0xad}, ContentType: "application/json",
+	})
+	if !bytes.Equal(tcpWithRaw.Raw, []byte{0xde, 0xad}) {
+		t.Fatalf("TCP decoder-provided Raw = %x, want dead", tcpWithRaw.Raw)
+	}
+	tcpNoRaw := DecodedTCPMessage("f1", "bin", decoders.Message{
+		FromClient: true, Payload: []byte(`{"a":1}`), ContentType: "application/json",
+	})
+	if len(tcpNoRaw.Raw) != 0 {
+		t.Fatalf("TCP omitted Raw = %x, want empty", tcpNoRaw.Raw)
+	}
+
+	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{
+		Name:      "raw-opt",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"raw.test"}}},
+	}, func(decoders.ConnMeta) decoders.Session {
+		return rawOptSession{}
+	})
+	st := &WSDecoderState{Meta: decoders.ConnMeta{
+		Transport: decoders.WS,
+		Names:     []decoders.Name{{Value: "raw.test", Source: decoders.NameSourceSNI}},
+	}}
+	res := st.Feed(decoders.Turn{FromClient: true, Data: []byte("wire")}, decoders.WSFrameBinary, WSFrameTag{})
+	var emitted []*Message
+	f := &Flow{ID: "ws-1"}
+	st.EmitResults(f, res, func(m *Message) { emitted = append(emitted, m) })
+	if len(emitted) != 2 {
+		t.Fatalf("emitted %d messages, want 2", len(emitted))
+	}
+	if string(emitted[0].Raw) != "slice-0" {
+		t.Errorf("emitted[0].Raw = %q, want slice-0", emitted[0].Raw)
+	}
+	if len(emitted[1].Raw) != 0 {
+		t.Errorf("emitted[1].Raw = %q, want empty", emitted[1].Raw)
+	}
+}
+
+type rawOptSession struct{}
+
+func (rawOptSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	return []decoders.Message{
+		{FromClient: turn.FromClient, Payload: []byte("m0"), Raw: []byte("slice-0")},
+		{FromClient: turn.FromClient, Payload: []byte("m1")},
+	}, nil
+}
+func (rawOptSession) Close() error { return nil }

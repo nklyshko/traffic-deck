@@ -711,7 +711,7 @@ func wsMsgToProto(m *decode.Message) *trafficv1.Message {
 		Opcode:       m.Opcode,
 		Metadata:     m.Metadata,
 	}
-	if len(m.Payload) > 0 {
+	if len(m.Payload) > 0 || m.ContentType != "" {
 		pm.Payload = &trafficv1.Body{
 			Size:        uint64(len(m.Payload)),
 			ContentType: m.ContentType,

@@ -31,7 +31,8 @@ def _message_limit_label() -> str:
 
 
 def conn_from_proto(conn: pb.DecoderConnMeta) -> ConnMeta:
-    return ConnMeta(Transport(conn.transport), tuple(Name(n.name, n.source) for n in conn.names),
+    transport = Transport.TCP if conn.transport == pb.DECODER_TRANSPORT_TCP else Transport(conn.transport)
+    return ConnMeta(transport, tuple(Name(n.name, n.source) for n in conn.names),
                     conn.server_ip, conn.server_port, conn.client_addr, conn.path, conn.first_client_bytes)
 
 
@@ -188,6 +189,7 @@ class DecoderService(rpc.DecoderServiceServicer):
                                 for message in messages:
                                     lower_bound = (
                                         len(message.payload)
+                                        + len(message.raw)
                                         + len(message.content_type.encode())
                                         + sum(len(k.encode()) + len(v.encode()) for k, v in message.fields.items())
                                         + 2
@@ -197,7 +199,7 @@ class DecoderService(rpc.DecoderServiceServicer):
                                     entry = response.messages.add(
                                         from_client=message.from_client, payload=message.payload,
                                         content_type=message.content_type, ts_unix_micros=message.ts_unix_micros,
-                                        fields=message.fields,
+                                        fields=message.fields, raw=message.raw,
                                     )
                                     size += _delimited_size(entry.ByteSize())
                                     if size > MAX_MESSAGE_BYTES:

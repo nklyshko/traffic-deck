@@ -164,7 +164,6 @@ func pushedDecoded(pm *decode.Message, frames []decoders.Message, decoderName st
 	for _, fr := range frames {
 		m := decode.DecodedTCPMessage(pm.FlowID, decoderName, fr)
 		m.FrameNumber = pm.FrameNumber
-		m.Raw = pm.Payload
 		out = append(out, m)
 	}
 	return out

@@ -80,14 +80,15 @@ func validateList(list *trafficv1.DecoderList) error {
 	}
 	type registrationKey struct {
 		name      string
-		transport trafficv1.DecoderTransport
+		transport decoders.Transport
 	}
 	registrations := map[registrationKey]bool{}
 	for _, d := range list.Decoders {
 		if err := decoders.ValidateDescriptor(d); err != nil {
 			return err
 		}
-		identity := registrationKey{name: d.Name, transport: d.Transport}
+		transport, _ := decoders.TransportFromProto(d.Transport)
+		identity := registrationKey{name: d.Name, transport: transport}
 		if registrations[identity] {
 			return fmt.Errorf("duplicate decoder %s/%s", d.Name, d.Transport)
 		}
@@ -123,7 +124,8 @@ func (c *Client) Reload(ctx context.Context) (*trafficv1.DecoderReloadResponse, 
 func (c *Client) Register() error {
 	var entries []decoders.RemoteRegistration
 	for _, desc := range c.Descriptors() {
-		name, transport := desc.Name, decoders.Transport(desc.Transport)
+		name := desc.Name
+		transport, _ := decoders.TransportFromProto(desc.Transport)
 		entries = append(entries, decoders.RemoteRegistration{
 			Descriptor: desc,
 			NewSession: func(m decoders.ConnMeta) decoders.Session {
@@ -370,7 +372,7 @@ func (s *session) Feed(t decoders.Turn, wsFrame string) ([]decoders.Message, err
 			if ts == 0 {
 				ts = t.TSUnixMicros
 			}
-			messages = append(messages, decoders.Message{FromClient: m.FromClient, Payload: m.Payload, ContentType: m.ContentType, TSUnixMicros: ts, Fields: m.Fields})
+			messages = append(messages, decoders.Message{FromClient: m.FromClient, Payload: m.Payload, Raw: m.Raw, ContentType: m.ContentType, TSUnixMicros: ts, Fields: m.Fields})
 		}
 	}
 	return messages, err

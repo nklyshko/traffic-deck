@@ -22,7 +22,7 @@ from textual.widgets import (
     Static, TabbedContent, TabPane,
 )
 
-from traffic_viewer.client import control_pb2 as cpb, viewer_pb2
+from traffic_viewer.client import control_pb2 as cpb, decoder_pb2 as dp, viewer_pb2
 from textual.widgets.option_list import Option
 from rich.text import Text
 
@@ -3222,8 +3222,10 @@ class ServicesScreen(Screen):
             self.query_one("#decoder-status", Static).update(Text(status))
             table = self.query_one("#decoders", DataTable)
             table.clear()
+            transports = {dp.DECODER_TRANSPORT_UNSPECIFIED: "TCP",
+                          dp.DECODER_TRANSPORT_TCP: "TCP", dp.DECODER_TRANSPORT_WS: "WS"}
             for d in result.decoders:
-                transport = {0: "TCP", 1: "WS"}.get(d.transport, str(d.transport))
+                transport = transports.get(d.transport, str(d.transport))
                 table.add_row(Text(d.name), transport, Text(d.source), ", ".join(d.ws_frames),
                               key=f"{d.name}:{d.transport}")
             diagnostics = "\n".join(

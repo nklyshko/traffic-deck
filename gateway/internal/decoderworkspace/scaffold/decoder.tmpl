@@ -30,6 +30,9 @@ class ExampleSession(Session):
                 payload=bytes(buf[offset + HEADER_SIZE:end]),
                 ts_unix_micros=chunk.ts_unix_micros,
                 fields={"example.length": str(length)},
+                # Optional: attach the exact wire frame for per-message raw inspection
+                # (duplicates payload bytes and counts toward MAX_RESPONSE_BYTES):
+                # raw=bytes(buf[offset:end]),
             ))
             offset = end
         # Delete once per chunk, not once per frame, to avoid quadratic copying.

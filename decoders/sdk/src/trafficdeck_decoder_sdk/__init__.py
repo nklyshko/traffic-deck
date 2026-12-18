@@ -201,16 +201,27 @@ class Chunk:
 
 @dataclass(frozen=True)
 class Message:
+    """Decoded protocol message emitted by ``Session.feed``.
+
+    ``raw`` is optional (defaults to ``b""``). Set it to the exact original
+    protocol frame bytes to enable per-message raw inspection (``has_raw`` /
+    ``get_message_body(raw=True)``); it counts toward ``MAX_RESPONSE_BYTES``
+    (16 MiB) per ``feed()`` call. Omitting ``raw`` keeps the connection's
+    combined raw bytes on the parent flow.
+    """
+
     from_client: bool
     payload: bytes
     content_type: str = "application/octet-stream"
     ts_unix_micros: int = 0
     fields: dict[str, str] = field(default_factory=dict)
+    raw: bytes = b""
 
     def __post_init__(self) -> None:
         if type(self.from_client) is not bool:
             raise ValueError("from_client must be bool")
         _bytes(self.payload, "payload")
+        _bytes(self.raw, "raw")
         _str(self.content_type, "content_type", nonempty=True)
         _int(self.ts_unix_micros, "ts_unix_micros", -(1 << 63), (1 << 63) - 1)
         if not isinstance(self.fields, dict):

@@ -91,6 +91,7 @@ func (s *fakeSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, er
 	return []decoders.Message{{
 		FromClient:   turn.FromClient,
 		Payload:      append([]byte("D:"), turn.Data...),
+		Raw:          append([]byte(nil), turn.Data...),
 		ContentType:  "application/octet-stream",
 		TSUnixMicros: turn.TSUnixMicros,
 		Fields:       map[string]string{"proto.len": string(rune('0' + len(turn.Data)))},
