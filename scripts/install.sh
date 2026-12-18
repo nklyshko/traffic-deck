@@ -32,6 +32,7 @@ esac
 DEFAULT_COMPONENTS="capture_chrome capture_firefox capture_mitmproxy capture_android tui mcp"
 [[ "$(uname -s)" = Darwin ]] && DEFAULT_COMPONENTS+=" capture_pktap"
 COMPONENTS="${COMPONENTS:-$DEFAULT_COMPONENTS}"
+[[ " $COMPONENTS " = *" decoder_host "* ]] || COMPONENTS+=" decoder_host"
 # Not PYTHON_VERSION: that name is commonly set already (Python's Docker images, CI), and
 # would silently pick the interpreter. An exact release, so two installs of one commit get
 # the same interpreter rather than whichever 3.12 the local uv knows of. That needs a uv
@@ -63,8 +64,10 @@ if [[ -e "$PREFIX" && ! -e "$PREFIX/install.toml" && ! -e "$PREFIX/.incomplete" 
   die "$PREFIX exists and is not an install; refusing to replace it"
 fi
 
+base_version="0.4.0"
+[[ -f "$ROOT/VERSION" ]] && base_version="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 commit="$(git rev-parse HEAD)"
-version="0.0.0+g${commit:0:12}"
+version="${base_version}+g${commit:0:12}"
 $dirty && version+=".dirty"
 branch="$(git rev-parse --abbrev-ref HEAD)"
 remote_name="$(git config "branch.$branch.remote" || true)"
@@ -78,6 +81,8 @@ project_dir() {
   case "$1" in
     capture_*) echo "capture/$1" ;;
     proto) echo "proto/python" ;;
+    decoder_sdk) echo "decoders/sdk" ;;
+    decoder_host) echo "decoders/host" ;;
     *) echo "$1" ;;
   esac
 }
@@ -116,16 +121,36 @@ git ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; do
   cp -p "$f" "$stage/src/$f"
 done
 
+# Distinguish dirty reinstalls at the same commit by staged tree content so decoder
+# environments cannot silently reuse obsolete first-party wheels (ADR-0016 §6).
+if $dirty; then
+  hash_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum
+    else
+      shasum -a 256
+    fi
+  }
+  dirty_hash="$(
+    cd "$stage/src"
+    find . -type f | LC_ALL=C sort | while IFS= read -r f; do
+      printf '%s\0' "$f"
+      cat "$f"
+      printf '\0'
+    done | hash_stdin | cut -c1-12
+  )"
+  version+=".${dirty_hash}"
+fi
+
 mkdir -p "$stage/out/wheels" "$stage/out/requirements" "$stage/out/bin"
 # Every component needs the stubs and every capture app the SDK, so a filter can't leave
 # them out. pktap is built on capture_chrome's pickers, so it brings that wheel along.
-builds="proto capture_sdk $COMPONENTS"
+builds="proto capture_sdk decoder_sdk $COMPONENTS"
 [[ " $COMPONENTS " = *" capture_pktap "* && " $COMPONENTS " != *" capture_chrome "* ]] && builds+=" capture_chrome"
 for c in $builds; do
   dir="$stage/src/$(project_dir "$c")"
   [[ -d "$dir" ]] || die "unknown component: $c"
-  sed -i.orig "s/^version = \"0\.0\.0\"$/version = \"$version\"/" "$dir/pyproject.toml"
-  rm "$dir/pyproject.toml.orig"
+  uv run --no-project --python 3.12 python "$ROOT/scripts/stamp_version.py" "$dir/pyproject.toml" "$version" "$dirty"
 done
 for c in $builds; do
   dir="$stage/src/$(project_dir "$c")"
@@ -136,7 +161,7 @@ for c in $builds; do
   uv export --quiet --frozen --no-dev --no-emit-project --no-emit-local --no-header \
     --project "$dir" -o "$stage/out/requirements/$c.txt" >/dev/null
 done
-(cd gateway && go build -o "$stage/out/bin/trafficdeck" ./cmd/gateway)
+(cd gateway && go build -ldflags "-X github.com/nklyshko/traffic-deck/gateway/internal/install.BuildVersion=$version" -o "$stage/out/bin/trafficdeck" ./cmd/gateway)
 echo "building web"
 mkdir -p "$stage/out/libexec"
 (cd "$stage/src/web/ui" && npm ci --silent && npm run --silent build)
@@ -235,6 +260,7 @@ fill_venv() {
   local pkgs=("trafficdeck-${c//_/-}" trafficdeck-proto)
   [[ "$c" = capture_* ]] && pkgs+=(trafficdeck-capture-sdk)
   [[ "$c" = capture_pktap ]] && pkgs+=(trafficdeck-capture-chrome)
+  [[ "$c" = decoder_host ]] && pkgs+=(trafficdeck-decoder-sdk)
   # --no-index, or a same-named package on PyPI could stand in for a first-party wheel.
   uv pip install --quiet --compile-bytecode --python "$env/bin/python" --no-deps --no-index \
     --find-links "$PREFIX/wheels" "${pkgs[@]}"
@@ -274,6 +300,7 @@ branch_toml="$(toml_str "${merge#refs/heads/}")"
 
 # Written last: its presence is what makes this directory an install.
 cat > "$PREFIX/install.toml" <<EOF
+version = "$version"
 commit = "$commit"
 dirty = $dirty
 source_dir = $source_toml
@@ -287,3 +314,12 @@ rm "$PREFIX/.incomplete"
 mkdir -p "$BINDIR"
 ln -sf "$PREFIX/bin/trafficdeck" "$BINDIR/trafficdeck"
 echo "installed ${commit:0:12} into $PREFIX"
+
+# Use the completed install's runtime, never PATH's older binary. Do not interrupt captures.
+echo "preparing protocol decoders for the installed runtime (may download dependencies)"
+if "$PREFIX/bin/trafficdeck" decoders sync --no-activate; then
+  echo "protocol decoder environment prepared; running gateways were not restarted"
+else
+  echo "install: application installed, but protocol decoder sync failed; protocol decoders may be unavailable" >&2
+  printf 'install: retry: %q decoders sync --no-activate\n' "$PREFIX/bin/trafficdeck" >&2
+fi

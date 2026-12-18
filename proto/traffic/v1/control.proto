@@ -3,9 +3,12 @@ syntax = "proto3";
 package traffic.v1;
 
 import "traffic/v1/common.proto";
+import "traffic/v1/decoder.proto";
 
 // viewer -> gateway -> tools. Capture control, re-decode, annotations.
 service ControlService {
+  rpc ListDecoders(Empty) returns (DecoderList);
+  rpc ReloadDecoders(ReloadDecodersRequest) returns (DecoderList);
   // Capture control. The viewer lists the sources the gateway can drive, describes a
   // chosen source's options (re-called as fields fill, for cascading), then starts a
   // capture; the gateway dispatches each to the source's CaptureSourceService. See ADR-0010.

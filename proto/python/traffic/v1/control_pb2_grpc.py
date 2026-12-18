@@ -5,6 +5,7 @@ import warnings
 
 from traffic.v1 import common_pb2 as traffic_dot_v1_dot_common__pb2
 from traffic.v1 import control_pb2 as traffic_dot_v1_dot_control__pb2
+from traffic.v1 import decoder_pb2 as traffic_dot_v1_dot_decoder__pb2
 
 GRPC_GENERATED_VERSION = '1.76.0'
 GRPC_VERSION = grpc.__version__
@@ -36,6 +37,16 @@ class ControlServiceStub(object):
         Args:
             channel: A grpc.Channel.
         """
+        self.ListDecoders = channel.unary_unary(
+                '/traffic.v1.ControlService/ListDecoders',
+                request_serializer=traffic_dot_v1_dot_control__pb2.Empty.SerializeToString,
+                response_deserializer=traffic_dot_v1_dot_decoder__pb2.DecoderList.FromString,
+                _registered_method=True)
+        self.ReloadDecoders = channel.unary_unary(
+                '/traffic.v1.ControlService/ReloadDecoders',
+                request_serializer=traffic_dot_v1_dot_decoder__pb2.ReloadDecodersRequest.SerializeToString,
+                response_deserializer=traffic_dot_v1_dot_decoder__pb2.DecoderList.FromString,
+                _registered_method=True)
         self.ListCaptureSources = channel.unary_unary(
                 '/traffic.v1.ControlService/ListCaptureSources',
                 request_serializer=traffic_dot_v1_dot_control__pb2.Empty.SerializeToString,
@@ -206,6 +217,18 @@ class ControlServiceStub(object):
 class ControlServiceServicer(object):
     """viewer -> gateway -> tools. Capture control, re-decode, annotations.
     """
+
+    def ListDecoders(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReloadDecoders(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def ListCaptureSources(self, request, context):
         """Capture control. The viewer lists the sources the gateway can drive, describes a
@@ -446,6 +469,16 @@ class ControlServiceServicer(object):
 
 def add_ControlServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'ListDecoders': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListDecoders,
+                    request_deserializer=traffic_dot_v1_dot_control__pb2.Empty.FromString,
+                    response_serializer=traffic_dot_v1_dot_decoder__pb2.DecoderList.SerializeToString,
+            ),
+            'ReloadDecoders': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReloadDecoders,
+                    request_deserializer=traffic_dot_v1_dot_decoder__pb2.ReloadDecodersRequest.FromString,
+                    response_serializer=traffic_dot_v1_dot_decoder__pb2.DecoderList.SerializeToString,
+            ),
             'ListCaptureSources': grpc.unary_unary_rpc_method_handler(
                     servicer.ListCaptureSources,
                     request_deserializer=traffic_dot_v1_dot_control__pb2.Empty.FromString,
@@ -622,6 +655,60 @@ def add_ControlServiceServicer_to_server(servicer, server):
 class ControlService(object):
     """viewer -> gateway -> tools. Capture control, re-decode, annotations.
     """
+
+    @staticmethod
+    def ListDecoders(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/traffic.v1.ControlService/ListDecoders',
+            traffic_dot_v1_dot_control__pb2.Empty.SerializeToString,
+            traffic_dot_v1_dot_decoder__pb2.DecoderList.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReloadDecoders(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/traffic.v1.ControlService/ReloadDecoders',
+            traffic_dot_v1_dot_decoder__pb2.ReloadDecodersRequest.SerializeToString,
+            traffic_dot_v1_dot_decoder__pb2.DecoderList.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def ListCaptureSources(request,

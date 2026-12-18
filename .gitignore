@@ -3,13 +3,15 @@
 
 # Generated gRPC stubs are committed (regenerate with `make gen` after editing proto/).
 
-# Local object-store data (plan §6.2)
+# Local object-store data and dev home
 /data/
+/.traffic-deck/
 
 # Go build artifacts
 /gateway/gateway
 /trafficdeck
 /trafficdeck-web
+/.decoder-build/
 
 # Web UI build output; .gitkeep is what lets the bridge compile without a bundle
 /web/dist/*

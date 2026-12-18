@@ -1,0 +1,30 @@
+[project]
+name = "trafficdeck-decoder-host"
+version = "1.0.0"
+description = "TrafficDeck's managed Python decoder service"
+requires-python = ">=3.12"
+dependencies = [
+    "trafficdeck-decoder-sdk>=1.0,<2",
+    "trafficdeck-proto",
+    "grpcio>=1.76",
+]
+
+[project.scripts]
+trafficdeck-decoder-host = "trafficdeck_decoders.host:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.uv.sources]
+trafficdeck-decoder-sdk = { path = "../sdk", editable = true }
+trafficdeck-proto = { path = "../../proto/python", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trafficdeck_decoders"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

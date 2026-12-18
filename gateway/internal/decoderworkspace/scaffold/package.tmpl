@@ -1,0 +1,5 @@
+from .decoder import (
+{{range .Registrations}}    {{.Class}},
+{{end}})
+
+__all__ = [{{range .Registrations}}"{{.Class}}", {{end}}]

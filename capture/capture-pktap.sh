@@ -29,15 +29,16 @@ fi
 # lives in exactly one place and the command the user types stays short. Resolved here,
 # before the sudo re-exec, so $HOME is still theirs and not root's.
 if [[ "${args[0]}" == "serve" && " ${args[*]} " != *" --control "* ]]; then
-  manifest="${TRAFFIC_DECK_HOME:-$HOME/.traffic-deck}/plugins/pktap.toml"
+  repo_root="$(cd "$HERE/.." && pwd)"
+  manifest="${TRAFFIC_DECK_HOME:-$repo_root/.traffic-deck}/plugins/pktap.toml"
   if [[ ! -f "$manifest" ]]; then
     echo "capture-pktap: no module manifest at $manifest" >&2
-    echo "  run 'make install-pktap' first, or pass --control host:port explicitly" >&2
+    echo "  run 'make install-pktap-dev' first, or pass --control host:port explicitly" >&2
     exit 1
   fi
   addr="$(sed -n 's/^[[:space:]]*addr[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -1)"
   if [[ -z "$addr" ]]; then
-    echo "capture-pktap: no [control] addr in $manifest — re-run 'make install-pktap'" >&2
+    echo "capture-pktap: no [control] addr in $manifest — re-run 'make install-pktap-dev'" >&2
     exit 1
   fi
   echo "serving on $addr (from $manifest)" >&2

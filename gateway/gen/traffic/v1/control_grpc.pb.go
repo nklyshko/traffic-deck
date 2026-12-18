@@ -19,6 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	ControlService_ListDecoders_FullMethodName          = "/traffic.v1.ControlService/ListDecoders"
+	ControlService_ReloadDecoders_FullMethodName        = "/traffic.v1.ControlService/ReloadDecoders"
 	ControlService_ListCaptureSources_FullMethodName    = "/traffic.v1.ControlService/ListCaptureSources"
 	ControlService_DescribeCaptureSource_FullMethodName = "/traffic.v1.ControlService/DescribeCaptureSource"
 	ControlService_StartCapture_FullMethodName          = "/traffic.v1.ControlService/StartCapture"
@@ -60,6 +62,8 @@ const (
 //
 // viewer -> gateway -> tools. Capture control, re-decode, annotations.
 type ControlServiceClient interface {
+	ListDecoders(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*DecoderList, error)
+	ReloadDecoders(ctx context.Context, in *ReloadDecodersRequest, opts ...grpc.CallOption) (*DecoderList, error)
 	// Capture control. The viewer lists the sources the gateway can drive, describes a
 	// chosen source's options (re-called as fields fill, for cascading), then starts a
 	// capture; the gateway dispatches each to the source's CaptureSourceService. See ADR-0010.
@@ -137,6 +141,26 @@ type controlServiceClient struct {
 
 func NewControlServiceClient(cc grpc.ClientConnInterface) ControlServiceClient {
 	return &controlServiceClient{cc}
+}
+
+func (c *controlServiceClient) ListDecoders(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*DecoderList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DecoderList)
+	err := c.cc.Invoke(ctx, ControlService_ListDecoders_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlServiceClient) ReloadDecoders(ctx context.Context, in *ReloadDecodersRequest, opts ...grpc.CallOption) (*DecoderList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DecoderList)
+	err := c.cc.Invoke(ctx, ControlService_ReloadDecoders_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *controlServiceClient) ListCaptureSources(ctx context.Context, in *Empty, opts ...grpc.CallOption) (*CaptureSourceList, error) {
@@ -505,6 +529,8 @@ func (c *controlServiceClient) SetGroups(ctx context.Context, in *SetGroupsReque
 //
 // viewer -> gateway -> tools. Capture control, re-decode, annotations.
 type ControlServiceServer interface {
+	ListDecoders(context.Context, *Empty) (*DecoderList, error)
+	ReloadDecoders(context.Context, *ReloadDecodersRequest) (*DecoderList, error)
 	// Capture control. The viewer lists the sources the gateway can drive, describes a
 	// chosen source's options (re-called as fields fill, for cascading), then starts a
 	// capture; the gateway dispatches each to the source's CaptureSourceService. See ADR-0010.
@@ -584,6 +610,12 @@ type ControlServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedControlServiceServer struct{}
 
+func (UnimplementedControlServiceServer) ListDecoders(context.Context, *Empty) (*DecoderList, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListDecoders not implemented")
+}
+func (UnimplementedControlServiceServer) ReloadDecoders(context.Context, *ReloadDecodersRequest) (*DecoderList, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReloadDecoders not implemented")
+}
 func (UnimplementedControlServiceServer) ListCaptureSources(context.Context, *Empty) (*CaptureSourceList, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListCaptureSources not implemented")
 }
@@ -702,6 +734,42 @@ func RegisterControlServiceServer(s grpc.ServiceRegistrar, srv ControlServiceSer
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&ControlService_ServiceDesc, srv)
+}
+
+func _ControlService_ListDecoders_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServiceServer).ListDecoders(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlService_ListDecoders_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServiceServer).ListDecoders(ctx, req.(*Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ControlService_ReloadDecoders_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReloadDecodersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServiceServer).ReloadDecoders(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlService_ReloadDecoders_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServiceServer).ReloadDecoders(ctx, req.(*ReloadDecodersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _ControlService_ListCaptureSources_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -1273,6 +1341,14 @@ var ControlService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "traffic.v1.ControlService",
 	HandlerType: (*ControlServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ListDecoders",
+			Handler:    _ControlService_ListDecoders_Handler,
+		},
+		{
+			MethodName: "ReloadDecoders",
+			Handler:    _ControlService_ReloadDecoders_Handler,
+		},
 		{
 			MethodName: "ListCaptureSources",
 			Handler:    _ControlService_ListCaptureSources_Handler,

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"testing"
 )
@@ -158,5 +159,50 @@ func TestViewerIsTheInstallsChoice(t *testing.T) {
 	runningFrom(t, filepath.Join(prefix, "bin", "trafficdeck"))
 	if got := Viewer(); got != "" {
 		t.Errorf("Viewer() = %q, want none", got)
+	}
+}
+
+func TestVersionFormattingAndPrecedence(t *testing.T) {
+	oldBuild := BuildVersion
+	oldRead := readBuildInfo
+	t.Cleanup(func() {
+		BuildVersion = oldBuild
+		readBuildInfo = oldRead
+	})
+
+	BuildVersion = "0.4.0+g1234567890ab"
+	if got := Version(); got != "0.4.0+g1234567890ab" {
+		t.Fatalf("explicit BuildVersion = %q", got)
+	}
+
+	BuildVersion = ""
+	prefix := t.TempDir()
+	touch(t, filepath.Join(prefix, "bin", "trafficdeck"))
+	manifest := filepath.Join(prefix, manifestName)
+	if err := os.WriteFile(manifest, []byte("version = \"0.4.0+gabcdef123456\"\ncommit = \"abcdef1234567890\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runningFrom(t, filepath.Join(prefix, "bin", "trafficdeck"))
+	if got := Version(); got != "0.4.0+gabcdef123456" {
+		t.Fatalf("installed version = %q", got)
+	}
+
+	if err := os.WriteFile(manifest, []byte("commit = \"abcdef1234567890\"\ndirty = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runningFrom(t, filepath.Join(prefix, "bin", "trafficdeck"))
+	if got := Version(); got != "0.4.0+gabcdef123456.dirty" {
+		t.Fatalf("legacy install.toml version = %q", got)
+	}
+
+	runningFrom(t, filepath.Join(t.TempDir(), "trafficdeck"))
+	readBuildInfo = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "11223344556677889900"},
+			{Key: "vcs.modified", Value: "true"},
+		}}, true
+	}
+	if got := Version(); got != "0.4.0-dev+g112233445566.dirty" {
+		t.Fatalf("dev version = %q", got)
 	}
 }

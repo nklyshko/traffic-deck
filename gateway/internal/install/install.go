@@ -8,11 +8,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 
 	"github.com/BurntSushi/toml"
 )
+
+// BaseVersion is the release version from the repo root VERSION file.
+// BuildVersion is injected by Makefile and scripts/install.sh via -ldflags;
+// when unset (bare `go build` / `go test`), Version() derives a dev version
+// from BaseVersion and Go's embedded VCS build info.
+var (
+	BaseVersion  = "0.4.0"
+	BuildVersion = ""
+)
+
+// readBuildInfo is a seam for tests.
+var readBuildInfo = debug.ReadBuildInfo
 
 // manifestName marks an install prefix. `make install` writes it last, so a half-finished
 // install is not mistaken for a working one.
@@ -28,6 +41,7 @@ var executable = os.Executable
 // Info is install.toml. Remote and Branch are what update checks compare against; they are
 // recorded because the checkout may since have moved on, switched branch or gone (ADR-0017 §4).
 type Info struct {
+	Version   string `toml:"version"`
 	Commit    string `toml:"commit"`
 	Dirty     bool   `toml:"dirty"`
 	SourceDir string `toml:"source_dir"`
@@ -81,6 +95,63 @@ var current = sync.OnceValue(load)
 
 // Prefix is the install prefix this binary runs from, or "" for a dev build.
 func Prefix() string { return current().prefix }
+
+// Version returns the TrafficDeck build version: `<base>+g<commit12>[.dirty]` for an
+// installed build, or `<base>-dev+g<commit12>[.dirty]` for a dev build.
+func Version() string {
+	if BuildVersion != "" {
+		return BuildVersion
+	}
+	if Prefix() != "" {
+		if info, err := Read(); err == nil {
+			if info.Version != "" {
+				return info.Version
+			}
+			if info.Commit != "" {
+				return formatVersion(BaseVersion, false, info.Commit, info.Dirty)
+			}
+		}
+		return BaseVersion
+	}
+	rev, dirty := vcsBuildInfo()
+	return formatVersion(BaseVersion, true, rev, dirty)
+}
+
+func formatVersion(base string, dev bool, commit string, dirty bool) string {
+	if base == "" {
+		base = "0.0.0"
+	}
+	if commit == "" {
+		commit = "unknown"
+	} else if len(commit) > 12 {
+		commit = commit[:12]
+	}
+	v := base
+	if dev {
+		v += "-dev"
+	}
+	v += "+g" + commit
+	if dirty {
+		v += ".dirty"
+	}
+	return v
+}
+
+func vcsBuildInfo() (rev string, dirty bool) {
+	bi, ok := readBuildInfo()
+	if !ok || bi == nil {
+		return "unknown", false
+	}
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	return rev, dirty
+}
 
 // Read is install.toml from this binary's prefix, as it was when the process started.
 func Read() (Info, error) {

@@ -1,7 +1,7 @@
 # Build/run helpers for the TrafficDeck gateway. The toolchain is mise-managed (`go`,
 # `buf`, …); run `mise install` once if it's missing. The generated gRPC stubs are
-# committed, so `make build` needs only the Go toolchain — regenerate with `make gen`
-# after editing proto/.
+# committed; regenerate with `make gen` after editing proto/. Building also prepares the
+# Python decoder host through uv; an installed host needs no uv at runtime.
 #
 #   make            build the gateway and web viewer -> ./trafficdeck ./trafficdeck-web
 #   make run        build + run the gateway server
@@ -9,32 +9,42 @@
 #   make gen        regenerate all stubs (Go + Python) via mise
 #   make clean      remove the built binary
 #
-#   make install         freeze this tree into a self-contained prefix (ADR-0017)
-#   make install-pktap   enrol the macOS per-process capture module (writes a manifest)
+#   make install           freeze this tree into a self-contained prefix (ADR-0017)
+#   make install-pktap     enrol the macOS PKTAP module for the frozen install (~/.traffic-deck)
+#   make install-pktap-dev enrol the macOS PKTAP module for this dev checkout (.traffic-deck)
 
 GO          ?= go
 GATEWAY_DIR := gateway
 GATEWAY_BIN := trafficdeck
 WEB_DIR     := web
 WEB_BIN     := trafficdeck-web
+TD_VERSION  := $(strip $(shell cat VERSION 2>/dev/null || echo 0.4.0))
+TD_COMMIT   := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+TD_DIRTY    := $(if $(shell git status --porcelain 2>/dev/null),.dirty,)
+TD_DEV_VER  := $(TD_VERSION)-dev+g$(TD_COMMIT)$(TD_DIRTY)
+GO_LDFLAGS  := -X github.com/nklyshko/traffic-deck/gateway/internal/install.BuildVersion=$(TD_DEV_VER)
 
-# Where the gateway looks for plugin manifests — mirrors config.Home().
-TD_HOME     ?= $(if $(TRAFFIC_DECK_HOME),$(TRAFFIC_DECK_HOME),$(HOME)/.traffic-deck)
+# Where the gateway looks for plugin manifests — mirrors config.Home() for installed vs dev.
+TD_HOME       ?= $(if $(TRAFFIC_DECK_HOME),$(TRAFFIC_DECK_HOME),$(HOME)/.traffic-deck)
+TD_DEV_HOME   ?= $(if $(TRAFFIC_DECK_HOME),$(TRAFFIC_DECK_HOME),$(CURDIR)/.traffic-deck)
 # Address the pktap source serves on, and the gateway dials. Override to move it:
 #   make install-pktap PKTAP_ADDR=127.0.0.1:7099
-PKTAP_ADDR  ?= 127.0.0.1:7071
-# How to start that source: the installed copy when there is one, so enrolling doesn't tie an
-# installed gateway to this checkout.
-PKTAP_INSTALLED := $(or $(PREFIX),$(HOME)/.local/share/trafficdeck)/libexec/trafficdeck-capture-pktap
-PKTAP_CMD   ?= $(if $(wildcard $(PKTAP_INSTALLED)),trafficdeck pktap,$(CURDIR)/capture/capture-pktap.sh)
+PKTAP_ADDR    ?= 127.0.0.1:7071
+PKTAP_CMD     ?= trafficdeck pktap
+PKTAP_DEV_CMD ?= $(CURDIR)/capture/capture-pktap.sh
 
-.PHONY: build web-ui run test vet gen clean help install install-pktap
+.PHONY: build web-ui run test vet gen clean help install install-pktap install-pktap-dev
 
-build: web-ui ## build the gateway and web viewer binaries
+build: web-ui ## build the gateway, decoder host and web viewer binaries
 	@echo "==> building $(GATEWAY_BIN) (a first build can take minutes)"
-	@cd $(GATEWAY_DIR) && $(GO) build -o ../$(GATEWAY_BIN) ./cmd/gateway
+	@cd $(GATEWAY_DIR) && $(GO) build -ldflags "$(GO_LDFLAGS)" -o ../$(GATEWAY_BIN) ./cmd/gateway
 	@echo "==> building $(WEB_BIN)"
 	@cd $(WEB_DIR) && $(GO) build -o ../$(WEB_BIN) .
+	@echo "==> preparing the default development decoder host"
+	@UV_PROJECT_ENVIRONMENT="$(CURDIR)/decoders/host/.venv" uv sync --directory decoders/host --locked --no-dev
+	@if [ "$$(uname -s)" = "Darwin" ] && [ ! -f "$(TD_DEV_HOME)/plugins/pktap.toml" ]; then \
+		$(MAKE) --no-print-directory install-pktap-dev; \
+	fi
 	@echo "==> done: ./$(GATEWAY_BIN) ./$(WEB_BIN)"
 
 # Node is needed only to change the UI: without it the binary embeds a page saying so, and
@@ -51,7 +61,10 @@ web-ui: ## build the SPA bundle embedded in the web viewer
 run: build ## build, then run the gateway server
 	./$(GATEWAY_BIN) serve
 
-test: ## run the gateway and web viewer test suites
+# Prepare Python first so Go/Python compatibility tests also run on a fresh checkout.
+test: ## run the gateway, decoder SDK/host and web viewer test suites
+	uv run --directory decoders/sdk --locked --group dev python -m pytest
+	uv run --directory decoders/host --locked --group dev python -m pytest
 	cd $(GATEWAY_DIR) && $(GO) test ./...
 	cd $(WEB_DIR) && $(GO) test ./...
 
@@ -76,34 +89,41 @@ install: ## freeze this tree into ~/.local/share/trafficdeck
 # dial-only module instead — a manifest with a [control] block and no [[process]] entries,
 # so the gateway dials an address you serve yourself under sudo. Hence a manifest, not an
 # entry in the gateway's built-in source list.
-install-pktap: ## enrol the macOS per-process (PKTAP) capture module
+define write_pktap_manifest
 	@[ "$$(uname -s)" = "Darwin" ] || { \
-		echo "install-pktap: PKTAP is macOS-only — nothing to install here" >&2; exit 1; }
-	@mkdir -p "$(TD_HOME)/plugins"
+		echo "$1: PKTAP is macOS-only — nothing to install here" >&2; exit 1; }
+	@mkdir -p "$2/plugins"
 	@printf '%s\n' \
-		'# Per-process Chrome capture on macOS (PKTAP). Written by `make install-pktap`;' \
+		'# Per-process Chrome capture on macOS (PKTAP). Written by `make $1`;' \
 		'# paths are absolute and machine-specific, so re-run that after moving the repo.' \
 		'#' \
 		'# No [[process]] block on purpose: PKTAP needs root, and the gateway spawns sources' \
 		'# with no controlling terminal, so it could never answer a sudo prompt. Start the' \
 		'# source yourself and leave it up; the gateway only dials it:' \
 		'#' \
-		'#   $(PKTAP_CMD)' \
+		'#   $3' \
 		'name = "pktap"' \
 		'' \
 		'[control]' \
 		'addr   = "$(PKTAP_ADDR)"' \
 		'source = "chrome-pktap"' \
 		'label  = "Chrome (per-process)"' \
-		> "$(TD_HOME)/plugins/pktap.toml"
-	@echo "wrote $(TD_HOME)/plugins/pktap.toml"
+		> "$2/plugins/pktap.toml"
+	@echo "wrote $2/plugins/pktap.toml"
 	@echo
 	@echo "next:"
-	@echo "  1. $(PKTAP_CMD)            # prompts for sudo"
+	@echo "  1. $3            # prompts for sudo"
 	@echo "  2. restart the gateway (manifests are read at startup)"
 	@echo "  3. pick 'Chrome (per-process)' in the source list"
 	@echo
-	@echo "uninstall: rm $(TD_HOME)/plugins/pktap.toml"
+	@echo "uninstall: rm $2/plugins/pktap.toml"
+endef
+
+install-pktap: ## enrol the macOS PKTAP module for the frozen install (~/.traffic-deck)
+	$(call write_pktap_manifest,install-pktap,$(TD_HOME),$(PKTAP_CMD))
+
+install-pktap-dev: ## enrol the macOS PKTAP module for this dev checkout (.traffic-deck)
+	$(call write_pktap_manifest,install-pktap-dev,$(TD_DEV_HOME),$(PKTAP_DEV_CMD))
 
 help: ## list targets
 	@grep -hE '^[a-z][a-z-]*:.*?## ' $(MAKEFILE_LIST) | sort | \
