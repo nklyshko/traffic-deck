@@ -124,3 +124,40 @@ def test_a_booted_emulator_still_serves_its_running_emulator_choice(monkeypatch)
     assert b.serves("pixel")
     assert b.serves(f"attach:{NEW_EMU}")
     assert not b.serves(f"attach:{PHONE.serial}")
+
+
+def test_relay_session_forwards_remaining_lines_to_stderr(capsys):
+    import io
+    import time
+    from types import SimpleNamespace
+
+    proc = SimpleNamespace(
+        stdout=io.StringIO("SESSION abc-123\n[frida] hooked SSL_new\n"),
+        kill=lambda: None,
+    )
+    seen = []
+    RealAndroidBackend._relay_session(proc, seen.append)
+    err = ""
+    for _ in range(50):
+        err += capsys.readouterr().err
+        if "[frida] hooked SSL_new" in err:
+            break
+        time.sleep(0.01)
+    assert seen == ["abc-123"]
+    assert "[frida] hooked SSL_new" in err
+
+
+def test_package_pids_matches_main_and_child_processes_only():
+    from capture_android.adb import package_pids
+
+    class FakePsAdb:
+        def sh_root(self, _cmd, check=False):
+            return (
+                "  PID NAME\n"
+                " 7816 ru.oneme.app\n"
+                " 7900 ru.oneme.app:push\n"
+                " 7901 ru.oneme.app.other\n"
+                " 8000 com.android.systemui\n"
+            )
+
+    assert package_pids(FakePsAdb(), "ru.oneme.app") == [7816, 7900]

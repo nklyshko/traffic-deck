@@ -99,7 +99,7 @@ func (s *fakeSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, er
 
 func (s *fakeSession) Close() error { return nil }
 
-func TestRedecodeCustomReframesWSAndPersistsFailures(t *testing.T) {
+func TestImportReframesWSAndPersistsDecoderOutcomes(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	st, err := store.Open(ctx, root)
@@ -136,27 +136,42 @@ func TestRedecodeCustomReframesWSAndPersistsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Initial native import with no decoders registered: WS frames are raw, TCP is undecoded.
+	undecodedByReason := func(t *testing.T, sid string) map[string][]*decode.UndecodedConn {
+		t.Helper()
+		rows, err := st.ListUndecoded(ctx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]*decode.UndecodedConn{}
+		for _, u := range rows {
+			out[u.Reason] = append(out[u.Reason], u)
+		}
+		return out
+	}
+
+	// 1. Native import with no decoders registered: WS frames are raw, TCP is unparsed.
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 	_ = decoders.ReplaceRemote(nil)
-	res, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "ws+tcp", Engine: decode.EngineNative})
+	res, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "no-decoders", Engine: decode.EngineNative})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid := res.SessionID
-	flows, err := st.ListFlows(ctx, sid)
+	if byReason := undecodedByReason(t, res.SessionID); len(byReason[decode.UndecodedUnparsed]) != 1 || len(byReason[decode.UndecodedDecoderFailed]) != 0 {
+		t.Fatalf("expected 1 unparsed connection, got %+v", byReason)
+	}
+	flows, err := st.ListFlows(ctx, res.SessionID)
 	if err != nil || len(flows) != 1 || flows[0].Protocol != "HTTP/1.1" {
 		t.Fatalf("initial flows=%+v err=%v", flows, err)
 	}
-	wsFlowID := flows[0].Id
-	rawMsgs, err := st.ListMessages(ctx, sid, wsFlowID)
+	rawMsgs, err := st.ListMessages(ctx, res.SessionID, flows[0].Id)
 	if err != nil || len(rawMsgs) != 2 || len(rawMsgs[0].Raw.GetInline()) != 0 {
-		t.Fatalf("initial WS messages should be raw: %+v err=%v", rawMsgs, err)
+		t.Fatalf("initial Messages on the WebSocket Flow should be raw: %+v err=%v", rawMsgs, err)
 	}
 
-	// 2. Register same-name TCP + WS decoders and run RedecodeCustom:
-	//    - TCP custom flow is added
-	//    - WS messages on existing wsFlowID are reframed in place (no duplicate HTTP flow)
+	// 2. Register same-name TCP + WS decoders and import into a new session:
+	//    - TCP connection produces a decoded Flow
+	//    - WS Upgrade Flow has reframed Messages with raw bytes preserved
+	//    - undecoded index is empty
 	prefix := []*trafficv1.DecoderPrefix{{
 		Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06},
 		Mask:  []byte{0xff, 0xff, 0x00, 0x00, 0xff, 0xff},
@@ -192,61 +207,89 @@ func TestRedecodeCustomReframesWSAndPersistsFailures(t *testing.T) {
 	}
 	register(false)
 
-	n, err := RedecodeCustom(ctx, st, decode.EngineNative, "", sid, pcapPath, "")
-	if err != nil || n != 2 {
-		t.Fatalf("RedecodeCustom=%d err=%v, want 2 (1 TCP + 1 WS)", n, err)
+	resDecoded, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "with-decoders", Engine: decode.EngineNative})
+	if err != nil {
+		t.Fatal(err)
 	}
-	flows, err = st.ListFlows(ctx, sid)
+	if byReason := undecodedByReason(t, resDecoded.SessionID); len(byReason) != 0 {
+		t.Fatalf("expected no undecoded rows when decoded, got %+v", byReason)
+	}
+	flows, err = st.ListFlows(ctx, resDecoded.SessionID)
 	if err != nil || len(flows) != 2 {
-		t.Fatalf("flows after redecode=%d (%+v) err=%v", len(flows), flows, err)
+		t.Fatalf("flows with decoders=%d (%+v) err=%v", len(flows), flows, err)
 	}
-	decodedMsgs, err := st.ListMessages(ctx, sid, wsFlowID)
+	var wsFlowID string
+	for _, f := range flows {
+		if f.Protocol == "HTTP/1.1" {
+			wsFlowID = f.Id
+		}
+	}
+	if wsFlowID == "" {
+		t.Fatalf("missing HTTP/1.1 WS flow in %+v", flows)
+	}
+	decodedMsgs, err := st.ListMessages(ctx, resDecoded.SessionID, wsFlowID)
 	if err != nil || len(decodedMsgs) != 2 {
 		t.Fatalf("reframed WS msgs=%+v err=%v", decodedMsgs, err)
 	}
 	if !bytes.Equal(decodedMsgs[0].Payload.GetInline(), append([]byte("D:"), initPayload...)) ||
-		!bytes.Equal(decodedMsgs[0].Raw.GetInline(), initPayload) {
+		!bytes.Equal(decodedMsgs[0].Raw.GetInline(), initPayload) ||
+		decodedMsgs[0].Payload.GetContentType() != "application/octet-stream" {
 		t.Fatalf("WS msg 0 not reframed: %+v", decodedMsgs[0])
 	}
 
-	// Re-running RedecodeCustom stays idempotent (still 2 flows, no duplicate TCP flows).
-	if n, err = RedecodeCustom(ctx, st, decode.EngineNative, "", sid, pcapPath, ""); err != nil || n != 2 {
-		t.Fatalf("second RedecodeCustom=%d err=%v", n, err)
-	}
-	flows, err = st.ListFlows(ctx, sid)
-	if err != nil || len(flows) != 2 {
-		t.Fatalf("duplicate flows after second redecode: %d", len(flows))
-	}
-
-	// 3. Failing decoder persists decoder_failed to undecoded_connections.
+	// 3. Failing decoders: TCP connection records decoder_failed alongside the errored Flow,
+	//    and WS records the error on its Upgrade Flow.
 	register(true)
-	if _, err := RedecodeCustom(ctx, st, decode.EngineNative, "", sid, pcapPath, ""); err != nil {
-		t.Fatal(err)
-	}
-	undecoded, err := st.ListUndecoded(ctx, sid)
+	resFailed, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "failing-decoders", Engine: decode.EngineNative})
 	if err != nil {
 		t.Fatal(err)
 	}
-	failedCount := 0
-	for _, u := range undecoded {
-		if u.Reason == decode.UndecodedDecoderFailed {
-			failedCount++
+	if byReason := undecodedByReason(t, resFailed.SessionID); len(byReason[decode.UndecodedDecoderFailed]) != 1 || len(byReason[decode.UndecodedUnparsed]) != 0 {
+		t.Fatalf("expected 1 decoder_failed and 0 unparsed, got %+v", byReason)
+	}
+	flows, err = st.ListFlows(ctx, resFailed.SessionID)
+	if err != nil || len(flows) != 2 {
+		t.Fatalf("expected HTTP/1.1 WS flow + errored MAX flow, got flows=%+v err=%v", flows, err)
+	}
+	for _, f := range flows {
+		if f.Error != "max: boom" {
+			t.Fatalf("flow %s (%s) error = %q, want %q", f.Id, f.Protocol, f.Error, "max: boom")
 		}
 	}
-	if failedCount == 0 {
-		t.Fatalf("expected decoder_failed persisted in undecoded_connections, got %+v", undecoded)
-	}
+}
 
-	// 4. Removing decoders and running RedecodeCustom restores raw WS frames in place.
-	_ = decoders.ReplaceRemote(nil)
-	if _, err := RedecodeCustom(ctx, st, decode.EngineNative, "", sid, pcapPath, ""); err != nil {
+func TestImportDefaultsToNativeEngine(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	restoredMsgs, err := st.ListMessages(ctx, sid, wsFlowID)
-	if err != nil || len(restoredMsgs) != 2 {
-		t.Fatalf("restored WS msgs=%+v err=%v", restoredMsgs, err)
+	defer st.Close()
+	obj, err := objstore.NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !bytes.Equal(restoredMsgs[0].Payload.GetInline(), initPayload) || len(restoredMsgs[0].Raw.GetInline()) != 0 {
-		t.Fatalf("WS msg 0 not restored to raw: %+v", restoredMsgs[0])
+
+	p := newTestPcap(t)
+	cli, srv := net.IPv4(10, 0, 0, 1), net.IPv4(10, 0, 0, 2)
+	p.tcp(t, cli, srv, 41000, 9000, 100, []byte("UNRECOGNIZED_PROTO\x00\x01"))
+	pcapPath := filepath.Join(t.TempDir(), "default-native.pcap")
+	if err := os.WriteFile(pcapPath, p.buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+	_ = decoders.ReplaceRemote(nil)
+	// Empty Engine + invalid TsharkPath proves default import runs native in-process.
+	res, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "default-native", TsharkPath: "/nonexistent/tshark"})
+	if err != nil {
+		t.Fatalf("default Import failed: %v", err)
+	}
+	undecoded, err := st.ListUndecoded(ctx, res.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(undecoded) != 1 || undecoded[0].Reason != decode.UndecodedUnparsed {
+		t.Fatalf("undecoded = %+v, want 1 unparsed record from native default", undecoded)
 	}
 }

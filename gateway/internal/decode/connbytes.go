@@ -63,7 +63,7 @@ func ReadConnection(pcapPath string, u *UndecodedConn, maxBytes int) (*ConnBytes
 // readConn collects u's packets from r into out. With mustStartHere, the first record
 // must be u's first packet — else ok=false and the caller rescans from the top.
 func readConn(r io.Reader, u *UndecodedConn, maxBytes int, out *ConnBytes, mustStartHere bool) (ok bool, err error) {
-	reader, rawLinkType, _, err := newPacketReader(r)
+	reader, rawLinkType, _, err := newPacketReader(r, nil)
 	if err != nil {
 		return false, err
 	}

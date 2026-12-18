@@ -69,7 +69,7 @@ func TestListMessagesLive(t *testing.T) {
 
 	fid, other := uuid.NewString(), uuid.NewString()
 	mid := uuid.NewString()
-	ls.publish(&trafficv1.Flow{Id: fid, Authority: "ws.example.com", Websocket: true}, true)
+	ls.publish(&trafficv1.Flow{Id: fid, Authority: "ws.example.com", HasMessages: true}, true)
 	ls.publishMessage(&trafficv1.Message{
 		Id: mid, FlowId: fid, Opcode: "text",
 		Payload: &trafficv1.Body{Size: 2, Content: &trafficv1.Body_Inline{Inline: []byte("hi")}},

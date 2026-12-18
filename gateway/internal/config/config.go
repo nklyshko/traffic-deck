@@ -20,15 +20,16 @@ import (
 type Config struct {
 	GatewayAddr string // GATEWAY_ADDR: the gRPC listen address, and what viewers and tools dial
 	DataRoot    string // root for session bundles + catalog.sqlite
-	// TsharkPath is the tshark binary, used only for the batch decode: pcap import
-	// (--decoder tshark), redecode --engine tshark (custom-protocol flows), a capture with
-	// live decode off, and tshark-verify on close. The live decode needs no tshark.
+	// TsharkPath is the optional tshark binary, used only for the deprecated
+	// `--engine tshark` import fallback and `GATEWAY_TSHARK_VERIFY` on close.
+	// Neither live decode, default import, nor `GATEWAY_LIVE_DECODE=false` batch
+	// finalization uses tshark.
 	TsharkPath string
 	// LiveDecode toggles the live pipeline. When true (default) a streaming session
 	// decodes flows live, fully in-process in Go (no tshark): TCP/QUIC reassembly, TLS
 	// decryption from the key-log, and HTTP/1.1, HTTP/2, HTTP/3, WebSocket and custom
-	// raw-TCP framing — plaintext or TLS. When false, no live decode runs and the capture
-	// is decoded only by the batch tshark pass on session close (the pre-live behavior).
+	// raw-TCP framing — plaintext or TLS. When false, no live decode runs and the
+	// archived capture is decoded by the native Go batch pass on session close.
 	LiveDecode bool
 	// TsharkVerify, on session close, compares the live-decoded flows against a tshark
 	// batch decode and logs any differences. Requires LiveDecode on. The tshark decode is
@@ -218,7 +219,7 @@ func Load() Config {
 		// re-decode every capture on close, and that no longer happens (ADR-0009).
 		log.Printf("config: GATEWAY_RECORD_LIVE=off is no longer supported and is ignored — " +
 			"the live decode is authoritative; to decode a capture with tshark, import its " +
-			"capture.pcap and key.log as a new session with `trafficdeck import --decoder tshark`")
+			"capture.pcap and key.log as a new session with `trafficdeck import --engine tshark`")
 	}
 	viewer := install.Viewer()
 	if viewer == "" {

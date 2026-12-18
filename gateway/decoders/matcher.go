@@ -43,7 +43,7 @@ func ValidateDescriptor(d *trafficv1.DecoderDescriptor) error {
 		return fmt.Errorf("decoder %s: ws_frames requires WS transport", d.Name)
 	}
 	for _, f := range d.WsFrames {
-		if f != "text" && f != "binary" {
+		if f != WSFrameText && f != WSFrameBinary {
 			return fmt.Errorf("decoder %s: invalid ws frame %q", d.Name, f)
 		}
 	}
@@ -186,7 +186,7 @@ const (
 )
 
 // NeedsClientBytes reports whether waiting for FirstClientBytes can change which
-// registered decoder wins Match(m), or whether the winning decoder requests client
+// registered decoder wins MatchFirst(m), or whether the winning decoder requests client
 // peek bytes. Callers use this to defer selection when server data arrives first.
 func NeedsClientBytes(m ConnMeta) bool {
 	if len(m.FirstClientBytes) > 0 {
@@ -218,53 +218,96 @@ func NeedsClientBytes(m ConnMeta) bool {
 	return false
 }
 
+type triState uint8
+
+const (
+	triFalse triState = iota
+	triUnknown
+	triTrue
+)
+
+// evaluateIdentity evaluates the populated identity predicate groups (host, ip_prefix,
+// path_prefix, and — when prefixKnown is true — prefix) under r.Combine (ALL/ANY).
+// When prefixKnown is false, a populated prefix group evaluates to triUnknown.
+func evaluateIdentity(r *trafficv1.DecoderMatchRules, m ConnMeta, prefixKnown bool) triState {
+	var results [4]triState
+	n := 0
+	addBool := func(ok bool) {
+		if ok {
+			results[n] = triTrue
+		} else {
+			results[n] = triFalse
+		}
+		n++
+	}
+	if len(r.Host) > 0 {
+		addBool(matchesHost(r.Host, m.Names))
+	}
+	if len(r.IpPrefix) > 0 {
+		addBool(matchesIPPrefix(r.IpPrefix, m.ServerIP))
+	}
+	if len(r.PathPrefix) > 0 {
+		addBool(matchesPathPrefix(r.PathPrefix, m))
+	}
+	if len(r.Prefix) > 0 {
+		if prefixKnown {
+			addBool(matchesPrefix(r.Prefix, m.FirstClientBytes))
+		} else {
+			results[n] = triUnknown
+			n++
+		}
+	}
+	if n == 0 {
+		if r.Combine == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL ||
+			r.Combine == trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY {
+			return triTrue
+		}
+		return triFalse
+	}
+	switch r.Combine {
+	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:
+		hasUnknown := false
+		for _, v := range results[:n] {
+			if v == triFalse {
+				return triFalse
+			}
+			if v == triUnknown {
+				hasUnknown = true
+			}
+		}
+		if hasUnknown {
+			return triUnknown
+		}
+		return triTrue
+	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY:
+		hasUnknown := false
+		for _, v := range results[:n] {
+			if v == triTrue {
+				return triTrue
+			}
+			if v == triUnknown {
+				hasUnknown = true
+			}
+		}
+		if hasUnknown {
+			return triUnknown
+		}
+		return triFalse
+	default:
+		return triFalse
+	}
+}
+
 func ruleClientBytesState(r *trafficv1.DecoderMatchRules, m ConnMeta) clientBytesRuleState {
 	if !matchesPort(r, m.ServerPort) {
 		return ruleNoMatch
 	}
-	knownPopulated, knownHits := 0, 0
-	if len(r.Host) > 0 {
-		knownPopulated++
-		if matchesHost(r.Host, m.Names) {
-			knownHits++
-		}
-	}
-	if len(r.IpPrefix) > 0 {
-		knownPopulated++
-		if matchesIPPrefix(r.IpPrefix, m.ServerIP) {
-			knownHits++
-		}
-	}
-	if len(r.PathPrefix) > 0 {
-		knownPopulated++
-		if matchesPathPrefix(r.PathPrefix, m) {
-			knownHits++
-		}
-	}
-	hasPrefix := len(r.Prefix) > 0
-	wantsBytes := hasPrefix || r.NeedsRpc || r.PeekBytes > 0
-	switch r.Combine {
-	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:
-		if knownHits < knownPopulated {
-			return ruleNoMatch
-		}
-		if wantsBytes {
-			return ruleNeedsBytes
-		}
-		return ruleMatched
-	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY:
-		if knownHits > 0 {
-			if r.NeedsRpc || r.PeekBytes > 0 {
-				return ruleNeedsBytes
-			}
-			return ruleMatched
-		}
-		if hasPrefix {
-			return ruleNeedsBytes
-		}
-		if knownPopulated > 0 {
-			return ruleNoMatch
-		}
+	switch evaluateIdentity(r, m, false) {
+	case triFalse:
+		return ruleNoMatch
+	case triUnknown:
+		return ruleNeedsBytes
+	case triTrue:
 		if r.NeedsRpc || r.PeekBytes > 0 {
 			return ruleNeedsBytes
 		}
@@ -290,7 +333,7 @@ func matchesHost(hosts []string, names []Name) bool {
 	for _, h := range hosts {
 		suffix := normalizeHost(h)
 		for _, n := range names {
-			host := normalizeHost(n.Name)
+			host := normalizeHost(n.Value)
 			if host == suffix || strings.HasSuffix(host, "."+suffix) {
 				return true
 			}
@@ -350,37 +393,7 @@ func matchesPathPrefix(prefixes []string, m ConnMeta) bool {
 }
 
 func matchesIdentity(r *trafficv1.DecoderMatchRules, m ConnMeta) bool {
-	groups := make([]bool, 0, 4)
-	if len(r.Host) > 0 {
-		groups = append(groups, matchesHost(r.Host, m.Names))
-	}
-	if len(r.IpPrefix) > 0 {
-		groups = append(groups, matchesIPPrefix(r.IpPrefix, m.ServerIP))
-	}
-	if len(r.Prefix) > 0 {
-		groups = append(groups, matchesPrefix(r.Prefix, m.FirstClientBytes))
-	}
-	if len(r.PathPrefix) > 0 {
-		groups = append(groups, matchesPathPrefix(r.PathPrefix, m))
-	}
-	switch r.Combine {
-	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL:
-		for _, hit := range groups {
-			if !hit {
-				return false
-			}
-		}
-		return true
-	case trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ANY:
-		for _, hit := range groups {
-			if hit {
-				return true
-			}
-		}
-		return len(groups) == 0
-	default:
-		return false
-	}
+	return evaluateIdentity(r, m, true) == triTrue
 }
 func normalizeHost(h string) string {
 	h = strings.TrimSpace(strings.ToLower(h))

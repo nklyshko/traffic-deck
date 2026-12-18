@@ -31,6 +31,7 @@ func feedHTTP(t *testing.T, client, server []byte) []*Flow {
 		latest[f.ID] = &snap
 	}}
 	s := &tcpStream{
+		transport:  transportClassifier{kind: transportTLS},
 		lt:         lt,
 		serverHost: "203.0.113.5",
 		serverPort: "443",

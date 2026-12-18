@@ -8,7 +8,6 @@ package decode
 
 import (
 	"context"
-	"errors"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -38,7 +37,6 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			// custom protocol is still decoded — on the HTTP/1.1 upgrade flow, via the WS path.
 			continue
 		}
-		meta := tcpConnMeta(info.sni, info.serverHost, info.serverPort, info.clientAddr)
 		if info.tlsStreamIdx == "" {
 			continue
 		}
@@ -46,112 +44,102 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 		if err != nil || len(turns) == 0 {
 			continue
 		}
-		if nativeStreamResult(turns) != nativeNotRecognized {
-			continue
-		}
-		meta.ClientAddr = info.clientAddr
-		for _, turn := range turns {
-			if !turn.FromClient {
-				break
-			}
-			n := min(len(turn.Data), decoders.MaxPeek-len(meta.FirstClientBytes))
-			meta.FirstClientBytes = append(meta.FirstClientBytes, turn.Data[:n]...)
-			if len(meta.FirstClientBytes) >= decoders.MaxPeek {
-				break
-			}
-		}
-		matched := decoders.Match(meta)
-		if len(matched) == 0 {
-			continue
-		}
-		sess := matched[0].NewSession(meta)
-		var msgs []decoders.Message
-		var decErr error
-		if sess == nil {
-			decErr = errors.New("decoder returned nil session")
-		}
-		for _, turn := range CoalesceTurns(turns) {
-			if decErr != nil {
-				break
-			}
-			if turn.TSUnixMicros == 0 {
-				turn.TSUnixMicros = info.tsMicros
-			}
-			out, err := sess.Feed(turn, "")
-			msgs = append(msgs, out...)
-			if err != nil {
-				decErr = err
-				break
-			}
-		}
-		if sess != nil {
-			if err := sess.Close(); decErr == nil {
-				decErr = err
-			}
-		}
-		if len(msgs) == 0 && decErr == nil {
-			continue
-		}
-		f := customFlow(info, tcp, matched[0].Name())
-		// Keep the raw (undecoded) directional streams on the flow body so the original
-		// bytes remain queryable alongside the decoded messages.
-		for _, tn := range turns {
-			if tn.FromClient {
-				f.RequestBody = append(f.RequestBody, tn.Data...)
-			} else {
-				f.ResponseBody = append(f.ResponseBody, tn.Data...)
-			}
-		}
-		f.RequestBytes = uint64(len(f.RequestBody))
+		decodeCustomStreamTurns(tcp, info, turns, st.ds)
+	}
+}
+
+func decodeCustomStreamTurns(tcp string, info *tlsStream, turns []decoders.Turn, ds *Dataset) {
+	result, clientPeek := nativeStreamResult(turns)
+	switch result {
+	case nativeRecognized:
+		return
+	case nativeNeedMore:
+		ds.Undecoded = append(ds.Undecoded, unparsedStream(tcp, info, turns))
+		return
+	}
+	meta := packetTCPConnMeta(info.endpoint())
+	meta.FirstClientBytes = clientPeek
+	dec, sess, decErr := OpenTCPSession(meta)
+	if dec == nil {
+		ds.Undecoded = append(ds.Undecoded, unparsedStream(tcp, info, turns))
+		return
+	}
+	var msgs []decoders.Message
+	for _, turn := range CoalesceTurns(turns) {
 		if decErr != nil {
-			u := DecoderFailure(f, matched[0].Name(), decErr)
-			u.SNI = info.sni
-			st.ds.Undecoded = append(st.ds.Undecoded, u)
+			break
 		}
-		st.ds.Flows = append(st.ds.Flows, f)
-		for _, m := range msgs {
-			st.ds.Messages = append(st.ds.Messages, &Message{
-				ID:           uuid.NewString(),
-				FlowID:       f.ID,
-				TSUnixMicros: m.TSUnixMicros,
-				FromClient:   m.FromClient,
-				Opcode:       matched[0].Name(),
-				DecoderName:  matched[0].Name(),
-				Payload:      m.Payload,
-				Metadata:     m.Fields,
-			})
+		if turn.TSUnixMicros == 0 {
+			turn.TSUnixMicros = info.tsMicros
 		}
+		out, err := sess.Feed(turn, "")
+		msgs = append(msgs, out...)
+		if err != nil {
+			decErr = err
+			break
+		}
+	}
+	if sess != nil {
+		if err := sess.Close(); decErr == nil {
+			decErr = err
+		}
+	}
+	f := customFlow(info, tcp, dec.Name())
+	// Keep the raw (undecoded) directional streams on the flow body so the original
+	// bytes remain queryable alongside the decoded messages.
+	for _, tn := range turns {
+		f.AppendBody(tn.FromClient, tn.Data)
+	}
+	if decErr != nil {
+		u := DecoderFailure(f, dec.Name(), decErr)
+		u.SNI = info.sni
+		u.LastTSMicros = info.lastTS()
+		ds.Undecoded = append(ds.Undecoded, u)
+	}
+	ds.Flows = append(ds.Flows, f)
+	for _, m := range msgs {
+		ds.Messages = append(ds.Messages, DecodedTCPMessage(f.ID, dec.Name(), m))
+	}
+}
+
+func unparsedStream(tcp string, info *tlsStream, turns []decoders.Turn) *UndecodedConn {
+	var up, down uint64
+	for _, tn := range turns {
+		if tn.FromClient {
+			up += uint64(len(tn.Data))
+		} else {
+			down += uint64(len(tn.Data))
+		}
+	}
+	return &UndecodedConn{
+		ConnectionID:  tcp,
+		Transport:     "tcp",
+		Client:        info.clientAddr,
+		Server:        addr(info.serverHost, "", info.serverPort),
+		SNI:           info.sni,
+		Reason:        UndecodedUnparsed,
+		BytesUp:       up,
+		BytesDown:     down,
+		FirstTSMicros: info.tsMicros,
+		LastTSMicros:  info.lastTS(),
+		PcapOffset:    -1,
 	}
 }
 
 // A native connection can contain only control frames and have no HTTP flow in
-// tshark's index. Ask the native handlers for their verdict, not their flow count.
-func nativeStreamResult(turns []decoders.Turn) nativeRecognition {
-	var client, server []byte
+// tshark's index. Ask the native handlers for their verdict, not their flow count,
+// and keep the accumulated client peek so batch and live matching see the same prefix.
+func nativeStreamResult(turns []decoders.Turn) (nativeRecognition, []byte) {
+	var acc peekAccumulator
 	result := nativeNotRecognized
 	for _, turn := range turns {
-		dst := &server
-		if turn.FromClient {
-			dst = &client
-		}
-		n := min(len(turn.Data), decoders.MaxPeek-len(client)-len(server))
-		*dst = append(*dst, turn.Data[:n]...)
-		h1, h2 := recognizeHTTP1(client, server), recognizeHTTP2(client, server)
-		if h1 == nativeRecognized || h2 == nativeRecognized {
-			return nativeRecognized
-		}
-		result = nativeNotRecognized
-		if h1 == nativeNeedMore || h2 == nativeNeedMore {
-			result = nativeNeedMore
-		}
-		if result == nativeNotRecognized && (!turn.FromClient || len(client) >= max(1, decoderPeekBytes())) {
-			return result
-		}
-		if len(client)+len(server) == decoders.MaxPeek {
-			return result
+		acc.append(turn.FromClient, turn.Data)
+		_, result = acc.recognizeNative(acc.client)
+		if !holdNativePeek(result, turn.FromClient, len(acc.client), acc.total()) {
+			return result, acc.client
 		}
 	}
-	return result
+	return result, acc.client
 }
 
 // httpStreamSet returns the tcp.stream ids tshark dissected as HTTP-family (HTTP/1.1 or
@@ -172,22 +160,31 @@ func httpStreamSet(ds *Dataset) map[string]bool {
 	return out
 }
 
-// customFlowMeta builds the synthetic Flow representing a decoded custom-protocol
-// connection (shared by the batch and live Go paths). Websocket=true so it reuses the
-// message-timeline UI; on the stored path attachMessageCounts recomputes that on read.
-func customFlowMeta(sni, serverHost, serverPort, clientAddr, name string) *Flow {
-	host := sni
+func (info *tlsStream) endpoint() tcpEndpoint {
+	return tcpEndpoint{
+		sni:        info.sni,
+		serverHost: info.serverHost,
+		serverPort: info.serverPort,
+		clientAddr: info.clientAddr,
+	}
+}
+
+// customFlowMeta builds the Flow for a connection claimed by a Protocol Decoder
+// (shared by the batch and live Go paths). HasMessages=true so it opens in
+// the message-timeline UI; on the stored path attachMessageCounts recomputes that on read.
+func customFlowMeta(ep tcpEndpoint, name string) *Flow {
+	host := ep.sni
 	if host == "" {
-		host = serverHost
+		host = ep.serverHost
 	}
 	return &Flow{
 		ID:           uuid.NewString(),
-		Protocol:     strings.ToUpper(name),
+		Protocol:     decoders.ProtocolLabel(name),
 		Authority:    host,
-		SrcAddr:      clientAddr,
-		DstAddr:      addr(serverHost, "", serverPort),
+		SrcAddr:      ep.clientAddr,
+		DstAddr:      addr(ep.serverHost, "", ep.serverPort),
 		TLSDecrypted: true,
-		Websocket:    true,
+		HasMessages:  true,
 	}
 }
 
@@ -195,7 +192,7 @@ func customFlowMeta(sni, serverHost, serverPort, clientAddr, name string) *Flow 
 // flow with the connection's ClientHello time (follow,tls,raw yields no per-frame times,
 // so without this the flow would sort to the top of the list with a blank time column).
 func customFlow(info *tlsStream, tcp, name string) *Flow {
-	f := customFlowMeta(info.sni, info.serverHost, info.serverPort, info.clientAddr, name)
+	f := customFlowMeta(info.endpoint(), name)
 	f.ConnectionID = tcp
 	f.TSUnixMicros = info.tsMicros
 	f.FrameNumber = info.frameNumber

@@ -139,9 +139,9 @@ message Flow {
   repeated Comment comments = 30;
 
   // Set when this flow owns Messages, fetched via ListMessages: an HTTP Upgrade
-  // carrying WebSocket frames, or the synthetic flow of a custom-protocol connection
-  // (ADR-0005). The name predates custom decoders and is kept for compatibility.
-  bool websocket = 31;
+  // carrying WebSocket frames, a protocol-decoded stream, or a raw TCP/UDP stream
+  // (ADR-0005). Wire field 31 is preserved from the earlier `websocket` name.
+  bool has_messages = 31;
   uint32 message_count = 32;
 
   // Proxy: set when this connection went through an HTTP CONNECT or SOCKS proxy,

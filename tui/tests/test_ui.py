@@ -46,7 +46,7 @@ def _session():
                       pcap_bytes=1024, created_at_unix_ms=1_700_000_000_000)
 
 
-def _flow(fid, method, status, websocket=False, connection_id="", stream_id="", frame=204):
+def _flow(fid, method, status, has_messages=False, connection_id="", stream_id="", frame=204):
     # frame defaults to a fixed number for the small fixtures, but paging keys off
     # (ts_micros, frame_number) and needs it distinct per flow — as it is on the wire,
     # where a frame number identifies a packet.
@@ -62,8 +62,8 @@ def _flow(fid, method, status, websocket=False, connection_id="", stream_id="", 
         f.request_body.CopyFrom(cp.Body(size=7, content_type="application/json", inline=b'{"k":1}'))
     if status:
         f.response_headers.append(cp.Header(name="server", value="nginx"))
-    if websocket:
-        f.websocket = True
+    if has_messages:
+        f.has_messages = True
         f.message_count = 2
     if fid == "f1":  # a TLS flow with two captured ClientHellos (as after a HelloRetryRequest)
         f.ja3 = "a" * 32
@@ -80,7 +80,7 @@ def _flow(fid, method, status, websocket=False, connection_id="", stream_id="", 
 _FLOWS = [
     _flow("f1", "GET", 200, connection_id="12", stream_id="1"),
     _flow("f2", "POST", 201, connection_id="12", stream_id="3"),
-    _flow("f3", "", 0, websocket=True, connection_id="13", stream_id="1"),
+    _flow("f3", "", 0, has_messages=True, connection_id="13", stream_id="1"),
 ]
 
 SESSION_ID2 = "sess-2"
@@ -2090,6 +2090,111 @@ async def test_capture_wizard_back_re_asks_previous_step():
         assert "mode" not in wiz._params
 
 
+async def test_capture_wizard_default_true_bool_sends_false_when_declined():
+    app = make_app()
+    app.client.capture_sources = [cp2.CaptureSourceInfo(name="mitmproxy", label="mitmproxy")]
+
+    async def describe_bool(_source, _params=None):
+        return cp2.SourceDescriptor(
+            readiness=cp2.READINESS_READY,
+            params=[cp2.Param(key="ssl_insecure", label="Skip upstream TLS",
+                              type=cp2.PARAM_TYPE_BOOL, default="true")],
+        )
+
+    app.client.describe_capture_source = describe_bool
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("a")
+        await settle(pilot)
+        ol = app.screen.query_one("#wizard-choice", OptionList)
+        assert ol.get_option_at_index(ol.highlighted).id == "true"  # "Yes" pre-selected
+        await pilot.press("down")   # move to "No"
+        await pilot.press("enter")  # commit "false"
+        await settle(pilot)
+        await pilot.press("enter")  # submit label
+        await settle(pilot)
+        assert app.client.started == [("mitmproxy", "mitmproxy", {"ssl_insecure": "false"})]
+
+
+async def test_capture_wizard_clearing_prefilled_optional_fields_sends_empty_strings():
+    app = make_app()
+    app.client.capture_sources = [cp2.CaptureSourceInfo(name="mitmproxy", label="mitmproxy")]
+    remembered = {
+        "listen_host": "192.168.0.19",
+        "ssl_insecure": "false",
+        "upstream_ca": "/tmp/custom-ca.pem",
+    }
+
+    async def describe_mitm(source, params=None):
+        params = dict(params or {})
+        app.client.describe_calls.append((source, params))
+        host = params["listen_host"] if "listen_host" in params else remembered["listen_host"]
+        ssl = params.get("ssl_insecure", remembered["ssl_insecure"])
+        ca = params["upstream_ca"] if "upstream_ca" in params else remembered["upstream_ca"]
+        return cp2.SourceDescriptor(
+            readiness=cp2.READINESS_READY,
+            params=[
+                cp2.Param(key="listen_host", label="Bind host", type=cp2.PARAM_TYPE_STRING, default=host),
+                cp2.Param(key="ssl_insecure", label="Skip upstream TLS", type=cp2.PARAM_TYPE_BOOL, default=ssl),
+                cp2.Param(key="upstream_ca", label="Custom CA", type=cp2.PARAM_TYPE_PATH, default=ca),
+            ],
+        )
+
+    app.client.describe_capture_source = describe_mitm
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("a")
+        await settle(pilot)
+        assert app.client.describe_calls[0] == ("mitmproxy", {})
+
+        # Step 1: clear prefilled listen_host (STRING)
+        inp = app.screen.query_one("#wizard-input", Input)
+        assert inp.value == "192.168.0.19"
+        inp.value = ""
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.client.describe_calls[-1] == ("mitmproxy", {"listen_host": ""})
+
+        # Stepping back drops the cleared answer so it becomes unanswered again.
+        await pilot.press("ctrl+b")
+        await settle(pilot)
+        assert app.client.describe_calls[-1] == ("mitmproxy", {})
+        inp = app.screen.query_one("#wizard-input", Input)
+        assert inp.value == "192.168.0.19"
+        inp.value = ""
+        await pilot.press("enter")
+        await settle(pilot)
+
+        # Step 2: keep prefilled ssl_insecure ("false")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.client.describe_calls[-1] == (
+            "mitmproxy", {"listen_host": "", "ssl_insecure": "false"},
+        )
+
+        # Step 3: clear prefilled upstream_ca (PATH)
+        inp = app.screen.query_one("#wizard-input", Input)
+        assert inp.value == "/tmp/custom-ca.pem"
+        inp.value = ""
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.client.describe_calls[-1] == (
+            "mitmproxy", {"listen_host": "", "ssl_insecure": "false", "upstream_ca": ""},
+        )
+        crumbs = app.screen.query_one("#wizard-crumbs", Static).render().plain
+        assert "listen_host=" not in crumbs
+        assert "upstream_ca=" not in crumbs
+
+        # Label step: start capture
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.client.started == [(
+            "mitmproxy",
+            "mitmproxy",
+            {"listen_host": "", "ssl_insecure": "false", "upstream_ca": ""},
+        )]
+
+
 async def test_new_capture_multiple_sources_prompts_first():
     app = make_app()
     app.client.capture_sources = [
@@ -2355,7 +2460,7 @@ async def test_updates_to_flows_off_the_window_are_not_counted_as_arrivals():
         assert gone not in pane.flows
         for _ in range(20):                # both keep publishing: frames, a late response
             pane._ingest(_flow(gone, "GET", 200, frame=1), added=False)
-            pane._ingest(_flow("ws0", "GET", 200, websocket=True, frame=9000), added=False)
+            pane._ingest(_flow("ws0", "GET", 200, has_messages=True, frame=9000), added=False)
         pane._flush()
         await settle(pilot)
 
@@ -2375,7 +2480,7 @@ async def test_an_arrival_behind_the_window_is_counted_exactly_once():
 
         pane._ingest(_flow("new1", "GET", 0, frame=9000), added=True)   # request published
         for _ in range(3):                     # the response lands, then WebSocket frames
-            pane._ingest(_flow("new1", "GET", 200, websocket=True, frame=9000), added=False)
+            pane._ingest(_flow("new1", "GET", 200, has_messages=True, frame=9000), added=False)
         pane._flush()
         await settle(pilot)
 

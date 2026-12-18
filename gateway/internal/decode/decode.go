@@ -1,7 +1,7 @@
 // Package decode turns a captured pcap + TLS key.log into HTTP flows. It holds two
 // engines: the native in-process Go pipeline (LiveDecode / EngineNative), which is the
 // default and the only one used for live capture (ADR-0009), and a batch tshark engine
-// used for pcap import, redecode and verify. The tshark path parses per-frame PDML (not
+// used for pcap import and verify. The tshark path parses per-frame PDML (not
 // flat `-T ek`) and stitches the records into flows, so multiplexed HTTP/2 frames in one
 // packet each keep their own stream id + fields.
 package decode
@@ -25,11 +25,6 @@ const (
 	EngineTshark = "tshark"
 	EngineNative = "native"
 )
-
-// EngineDecoders labels the analysis a `redecode` writes: only the custom-protocol
-// decoders re-ran over the stored capture. It is an analysis label, not a batch engine a
-// caller can select — redecode itself runs on EngineNative or EngineTshark.
-const EngineDecoders = "decoders"
 
 // Header is one HTTP header (order preserved, duplicates allowed).
 type Header struct {
@@ -78,9 +73,9 @@ type Flow struct {
 	// END_STREAM. Persistence writes a live flow's bodies as final only once this is set.
 	BodyDone bool
 
-	// Websocket is set when this flow owns Messages keyed by its ID: an HTTP Upgrade
-	// carrying WebSocket frames, or a custom-protocol connection's synthetic flow.
-	Websocket bool
+	// HasMessages is set when this flow owns Messages keyed by its ID: an HTTP Upgrade
+	// carrying WebSocket frames, a protocol-decoded stream, or a raw TCP/UDP stream.
+	HasMessages bool
 	// MessageCount tracks frames seen so far (for the live flow proto; the stored
 	// path recomputes it from messages via attachMessageCounts).
 	MessageCount uint32
@@ -129,6 +124,15 @@ type Flow struct {
 	emitted bool
 }
 
+func (f *Flow) AppendBody(fromClient bool, data []byte) {
+	if fromClient {
+		f.RequestBody = append(f.RequestBody, data...)
+		f.RequestBytes = uint64(len(f.RequestBody))
+	} else {
+		f.ResponseBody = append(f.ResponseBody, data...)
+	}
+}
+
 // FlowProxy describes a proxy a connection went through (detected from the wire).
 type FlowProxy struct {
 	Addr     string // proxy endpoint host:port (the connection's peer)
@@ -146,8 +150,9 @@ type Message struct {
 	FrameNumber  uint64
 	TSUnixMicros int64
 	FromClient   bool   // direction: true = client→server
-	Opcode       string // text|binary|close|ping|pong|continuation
-	Payload      []byte
+	Opcode      string // text|binary|close|ping|pong|continuation
+	ContentType string `json:",omitempty"`
+	Payload     []byte
 	Raw          []byte // original undecoded bytes, when a custom decoder produced this message
 	// WS opcodes describe the carrier, so CLI selection needs separate decoder provenance.
 	DecoderName string `json:"-"`
@@ -210,6 +215,11 @@ func tsharkArgs(input []string, keylogPath string, live bool) []string {
 	// packets plus all TLS/QUIC packets. TLS packets carry the per-stream ClientHello
 	// SNI + tls.stream index used to pick streams for custom raw-TCP decoders, which run
 	// in a separate `-z follow,tls,raw` pass (see streams.go for why).
+	//
+	// Known limitation of the deprecated tshark fallback: bare TCP-only segments
+	// (such as a trailing incomplete TLS record) do not match -Y, so they do not
+	// advance stitcher lastTSMicros; if they arrive more than connbytes' slack (2 s)
+	// after the last dissected packet, ReadConnection will stop before reaching them.
 	args = append(args, "-Y", "http or http2 or websocket or tls or http3 or socks", "-T", "pdml",
 		"-O", "frame,ip,ipv6,tcp,udp,tls,quic,http,http2,websocket,http3,socks")
 	return args
@@ -335,12 +345,43 @@ func Decode(ctx context.Context, tsharkPath, pcapPath, keylogPath string) (*Data
 // importing a stored pcap. Flows are returned in first-seen order; because the whole file
 // is read before returning, each flow reflects its final decoded state (later in-place
 // updates to a flow already emitted with isNew=true are seen when the caller reads it).
+// ctxReadSeeker wraps an *os.File so DecodeNative aborts promptly when ctx is
+// cancelled while still exposing io.ReadSeeker for pcapng DSB prescanning. Returning
+// io.EOF once ctx is cancelled makes LiveDecode exit its packet loop cleanly.
+type ctxReadSeeker struct {
+	ctx context.Context
+	f   *os.File
+}
+
+func (c ctxReadSeeker) Read(p []byte) (int, error) {
+	if c.ctx.Err() != nil {
+		return 0, io.EOF
+	}
+	n, err := c.f.Read(p)
+	if err != nil && c.ctx.Err() != nil {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func (c ctxReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if c.ctx.Err() != nil {
+		return 0, c.ctx.Err()
+	}
+	return c.f.Seek(offset, whence)
+}
+
 func DecodeNative(ctx context.Context, pcapPath, keylogPath string) (*Dataset, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(pcapPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = f.Close() })
+	defer stopClose()
 
 	ds := &Dataset{Engine: EngineNative, TLSKeyLogUsed: keylogPath != ""}
 	var mu sync.Mutex // callbacks may fire from the decoder's internal goroutines
@@ -362,7 +403,23 @@ func DecodeNative(ctx context.Context, pcapPath, keylogPath string) (*Dataset, e
 		ds.Undecoded = append(ds.Undecoded, u)
 		mu.Unlock()
 	}
-	if err := LiveDecode(f, keylogPath, Sinks{OnFlow: onFlow, OnMsg: onMsg, OnUndecoded: onUndecoded, CoarseCustom: true}); err != nil {
+	if err := LiveDecode(ctxReadSeeker{ctx: ctx, f: f}, keylogPath, Sinks{
+		OnFlow:       onFlow,
+		OnMsg:        onMsg,
+		OnUndecoded:  onUndecoded,
+		CoarseCustom: true,
+		onEmbeddedSecrets: func(int) {
+			mu.Lock()
+			ds.TLSKeyLogUsed = true
+			mu.Unlock()
+		},
+	}); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return ds, nil

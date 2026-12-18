@@ -2,8 +2,7 @@
 //
 //	gateway [run]                                      run the gateway with a foreground viewer
 //	gateway serve                                      run the gRPC server
-//	gateway import --pcap f [--keylog f] [--label s] [--decoder tshark|native]  import a capture
-//	gateway redecode <session-id> [-engine native|tshark] re-run the custom decoders
+//	gateway import --pcap f [--keylog f] [--label s] [--engine tshark|native]  import a capture
 //	gateway export <session-id> [-o file.tar.gz]       export a session bundle
 //	gateway import-session <file> [--new-id] [--label s] import a session bundle
 package main
@@ -19,7 +18,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -136,8 +134,6 @@ func main() {
 		runPktap(os.Args[2:])
 	case "import":
 		importCapture(os.Args[2:])
-	case "redecode":
-		redecode(os.Args[2:])
 	case "export":
 		exportSession(os.Args[2:])
 	case "import-session":
@@ -186,7 +182,7 @@ func runPktap(args []string) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: trafficdeck [run|serve|version|pktap|import|redecode|export|import-session|decoders|sdk] [flags]")
+	fmt.Fprintln(os.Stderr, "usage: trafficdeck [run|serve|version|pktap|import|export|import-session|decoders|sdk] [flags]")
 	fmt.Fprintln(os.Stderr, "  (no command)  run the gateway and the TUI together")
 	fmt.Fprintln(os.Stderr, "                (GATEWAY_VIEWER=tui|web|<module>|<command>|none picks the foreground viewer)")
 	os.Exit(2)
@@ -571,79 +567,51 @@ func webViewerEnv() map[string]string {
 	return map[string]string{"TRAFFICDECK_WEB_OPEN": "1"}
 }
 
+func parseImportFlags(fs *flag.FlagSet, args []string) (importer.Options, error) {
+	var opts importer.Options
+	fs.StringVar(&opts.PcapPath, "pcap", "", "path to capture .pcap")
+	fs.StringVar(&opts.KeylogPath, "keylog", "", "path to NSS key.log (optional)")
+	fs.StringVar(&opts.Label, "label", "", "session label")
+	fs.StringVar(&opts.Engine, "engine", decode.EngineNative, "batch decode engine: native (default, in-process Go) | tshark (deprecated)")
+	if err := fs.Parse(args); err != nil {
+		return opts, err
+	}
+	if opts.PcapPath == "" {
+		return opts, errors.New("import: --pcap is required")
+	}
+	if opts.Engine != decode.EngineTshark && opts.Engine != decode.EngineNative {
+		return opts, fmt.Errorf("import: --engine must be %q or %q", decode.EngineTshark, decode.EngineNative)
+	}
+	return opts, nil
+}
+
 func importCapture(args []string) {
-	fs := flag.NewFlagSet("import", flag.ExitOnError)
-	pcap := fs.String("pcap", "", "path to capture .pcap")
-	keylog := fs.String("keylog", "", "path to NSS key.log (optional)")
-	label := fs.String("label", "", "session label")
-	decoder := fs.String("decoder", decode.EngineTshark, "batch decoder: tshark | native (in-process Go, no tshark)")
-	_ = fs.Parse(args)
-	if *pcap == "" {
-		log.Fatal("import: --pcap is required")
-	}
-	if *decoder != decode.EngineTshark && *decoder != decode.EngineNative {
-		log.Fatalf("import: --decoder must be %q or %q", decode.EngineTshark, decode.EngineNative)
-	}
-
-	ctx := context.Background()
-	cfg := config.Load()
-	obj, st := openDeps(ctx, cfg)
-	defer st.Close()
-
-	decoderHost := startDecoderHost(ctx)
-	defer decoderHost.Close()
-	res, err := importer.Import(ctx, st, obj, importer.Options{
-		PcapPath:   *pcap,
-		KeylogPath: *keylog,
-		Label:      *label,
-		TsharkPath: cfg.TsharkPath,
-		Engine:     *decoder,
-	})
+	opts, err := parseImportFlags(flag.NewFlagSet("import", flag.ExitOnError), args)
 	if err != nil {
-		decoderHost.Close()
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
+	defer stop()
+	cfg := config.Load()
+	opts.TsharkPath = cfg.TsharkPath
+	res, err := runImportCapture(ctx, cfg, opts)
+	if err != nil {
+		stop()
 		log.Fatalf("import: %v", err)
 	}
 	log.Printf("imported session %s: %d flows", res.SessionID, res.FlowCount)
 }
 
-// redecode re-runs the custom (non-HTTP) decoders over an already-captured session's
-// stored pcap + key.log and inserts the decoded protocol flows (e.g. MAX).
-func redecode(args []string) {
-	fs := flag.NewFlagSet("redecode", flag.ExitOnError)
-	engine := fs.String("engine", decode.EngineNative,
-		"decode engine: native (in-process Go, as the live capture path) | tshark")
-	sid, ok := parsePositionalFlags(fs, args)
-	if !ok {
-		log.Fatal("usage: gateway redecode <session-id> [-engine native|tshark]")
-	}
-	if *engine != decode.EngineTshark && *engine != decode.EngineNative {
-		log.Fatalf("redecode: -engine must be %q or %q", decode.EngineNative, decode.EngineTshark)
-	}
-
-	ctx := context.Background()
-	cfg := config.Load()
+func runImportCapture(ctx context.Context, cfg config.Config, opts importer.Options) (*importer.Result, error) {
 	obj, st := openDeps(ctx, cfg)
 	defer st.Close()
 
-	pcapLocal, ok := obj.LocalPath(path.Join("sessions", sid, "capture.pcap"))
-	if !ok {
-		log.Fatalf("redecode: no capture.pcap for session %s", sid)
-	}
-	keylogLocal := ""
-	if p, ok := obj.LocalPath(path.Join("sessions", sid, "key.log")); ok {
-		if fi, err := os.Stat(p); err == nil && fi.Size() > 0 {
-			keylogLocal = p
-		}
-	}
-
 	decoderHost := startDecoderHost(ctx)
-	defer decoderHost.Close()
-	n, err := importer.RedecodeCustom(ctx, st, *engine, cfg.TsharkPath, sid, pcapLocal, keylogLocal)
-	if err != nil {
-		decoderHost.Close()
-		log.Fatalf("redecode: %v", err)
+	defer closeHostOnCancel(ctx, decoderHost)()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	log.Printf("redecoded session %s: %d custom-protocol flows", sid, n)
+	return importer.Import(ctx, st, obj, opts)
 }
 
 // parsePositionalFlags parses a subcommand that takes one leading positional arg

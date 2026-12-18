@@ -43,8 +43,13 @@ _ENUMS: dict[str, tuple[str, dict[str, tuple[str, str]]]] = {
     }),
     "conn.outcome": ("Not decoded", {
         "tls_rejected": ("the client rejected mitmproxy's certificate (pinned?)", "TLS rejected"),
+        "upstream_tls_failed": ("mitmproxy failed TLS with the upstream server (untrusted CA?)", "upstream TLS failed"),
         "no_request": ("the connection closed before any request", "no request"),
         "udp_undecoded": ("UDP that is neither DNS nor HTTP/3", "UDP, undecoded"),
+        "no_key": ("no TLS key-log secret arrived for this handshake", "no TLS key"),
+        "handshake_incomplete": ("the TLS handshake did not complete in the capture", "incomplete TLS"),
+        "unsupported": ("unsupported TLS version or cipher suite", "unsupported TLS"),
+        "unparsed": ("decrypted bytes no protocol parser recognised", "unparsed"),
         "tcp_passthrough": ("a raw TCP stream, kept as messages", "raw TCP"),
     }),
     "dns.rcode": ("DNS result", {

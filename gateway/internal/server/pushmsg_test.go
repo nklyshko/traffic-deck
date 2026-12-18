@@ -72,7 +72,7 @@ func TestPushFlowsWithMessages(t *testing.T) {
 		batches: []*trafficv1.FlowBatch{
 			// Batch 1: the WebSocket upgrade flow.
 			{SessionId: sid, Flows: []*trafficv1.Flow{
-				{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.example.com", Websocket: true},
+				{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.example.com", HasMessages: true},
 			}},
 			// Batch 2: two frames on that flow (client binary, server binary).
 			{SessionId: sid, Messages: []*trafficv1.Message{
@@ -130,7 +130,7 @@ func TestPushFlowsCustomWSDecode(t *testing.T) {
 	ing := &Ingest{st: st, hub: newLiveHub()}
 	stream := &fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
 		{SessionId: sid, Flows: []*trafficv1.Flow{
-			{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.custom.test", Websocket: true},
+			{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.custom.test", HasMessages: true},
 		}},
 		{SessionId: sid, Messages: []*trafficv1.Message{
 			{Id: uuid.NewString(), FlowId: fid, FromClient: true, Opcode: "binary",

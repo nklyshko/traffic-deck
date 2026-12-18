@@ -648,9 +648,9 @@ type Flow struct {
 	GroupIds  []string   `protobuf:"bytes,29,rep,name=group_ids,json=groupIds,proto3" json:"group_ids,omitempty"`
 	Comments  []*Comment `protobuf:"bytes,30,rep,name=comments,proto3" json:"comments,omitempty"`
 	// Set when this flow owns Messages, fetched via ListMessages: an HTTP Upgrade
-	// carrying WebSocket frames, or the synthetic flow of a custom-protocol connection
-	// (ADR-0005). The name predates custom decoders and is kept for compatibility.
-	Websocket    bool   `protobuf:"varint,31,opt,name=websocket,proto3" json:"websocket,omitempty"`
+	// carrying WebSocket frames, a protocol-decoded stream, or a raw TCP/UDP stream
+	// (ADR-0005). Wire field 31 is preserved from the earlier `websocket` name.
+	HasMessages  bool   `protobuf:"varint,31,opt,name=has_messages,json=hasMessages,proto3" json:"has_messages,omitempty"`
 	MessageCount uint32 `protobuf:"varint,32,opt,name=message_count,json=messageCount,proto3" json:"message_count,omitempty"`
 	// Proxy: set when this connection went through an HTTP CONNECT or SOCKS proxy,
 	// detected from the captured handshake.
@@ -952,9 +952,9 @@ func (x *Flow) GetComments() []*Comment {
 	return nil
 }
 
-func (x *Flow) GetWebsocket() bool {
+func (x *Flow) GetHasMessages() bool {
 	if x != nil {
-		return x.Websocket
+		return x.HasMessages
 	}
 	return false
 }
@@ -1655,7 +1655,7 @@ const file_traffic_v1_common_proto_rawDesc = "" +
 	"object_ref\x18\x04 \x01(\tH\x00R\tobjectRef\x12 \n" +
 	"\ttruncated\x18\x05 \x01(\bB\x02\x18\x01R\ttruncated\x12)\n" +
 	"\x10content_encoding\x18\x06 \x01(\tR\x0fcontentEncodingB\t\n" +
-	"\acontent\"\xda\r\n" +
+	"\acontent\"\xdf\r\n" +
 	"\x04Flow\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1d\n" +
 	"\n" +
@@ -1691,8 +1691,8 @@ const file_traffic_v1_common_proto_rawDesc = "" +
 	"\bfavorite\x18\x1b \x01(\bR\bfavorite\x12\x17\n" +
 	"\atag_ids\x18\x1c \x03(\tR\x06tagIds\x12\x1b\n" +
 	"\tgroup_ids\x18\x1d \x03(\tR\bgroupIds\x12/\n" +
-	"\bcomments\x18\x1e \x03(\v2\x13.traffic.v1.CommentR\bcomments\x12\x1c\n" +
-	"\twebsocket\x18\x1f \x01(\bR\twebsocket\x12#\n" +
+	"\bcomments\x18\x1e \x03(\v2\x13.traffic.v1.CommentR\bcomments\x12!\n" +
+	"\fhas_messages\x18\x1f \x01(\bR\vhasMessages\x12#\n" +
 	"\rmessage_count\x18  \x01(\rR\fmessageCount\x12'\n" +
 	"\x05proxy\x18! \x01(\v2\x11.traffic.v1.ProxyR\x05proxy\x12:\n" +
 	"\bmetadata\x18\" \x03(\v2\x1e.traffic.v1.Flow.MetadataEntryR\bmetadata\x12\x14\n" +

@@ -76,3 +76,31 @@ func TestPcapngPacketLargerThanItsBlockIsNotAllocated(t *testing.T) {
 		t.Fatalf("decoding an 84-byte capture allocated %d bytes", n)
 	}
 }
+
+func TestParseDSBBlockBounds(t *testing.T) {
+	le := binary.LittleEndian
+	// Valid DSB with 5-byte payload padded to 8 bytes (total 28).
+	valid := make([]byte, 28)
+	le.PutUint32(valid[0:4], ngDecryptionSecrets)
+	le.PutUint32(valid[4:8], 28)
+	le.PutUint32(valid[8:12], dsbSecretsTypeTLS)
+	le.PutUint32(valid[12:16], 5)
+	copy(valid[16:21], "hello")
+	le.PutUint32(valid[24:28], 28)
+	stype, payload, ok := parseDSBBlock(valid, le)
+	if !ok || stype != dsbSecretsTypeTLS || string(payload) != "hello" {
+		t.Fatalf("parseDSBBlock(valid) = (%#x, %q, %v), want (%#x, %q, true)",
+			stype, payload, ok, dsbSecretsTypeTLS, "hello")
+	}
+
+	// Malformed DSB claiming a 4 GiB secrets length inside a 24-byte block.
+	bad := make([]byte, 24)
+	le.PutUint32(bad[0:4], ngDecryptionSecrets)
+	le.PutUint32(bad[4:8], 24)
+	le.PutUint32(bad[8:12], dsbSecretsTypeTLS)
+	le.PutUint32(bad[12:16], 0xffffffff)
+	le.PutUint32(bad[20:24], 24)
+	if _, _, ok := parseDSBBlock(bad, le); ok {
+		t.Fatal("parseDSBBlock accepted secretsLen exceeding block length")
+	}
+}

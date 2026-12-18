@@ -40,11 +40,11 @@ const NOTE = 'text-purple'
 // Fixed order, packed from the left; selection and mark aren't flags because the row shows them.
 // Annotations share one hue; redirect and proxy are facts read from the glyph (SPEC §8.3).
 // A frame has only the annotation flags; the rest are a flow's.
-type Flagged = Annotations & Pick<Flow, 'websocket' | 'messageCount' | 'redirectLocation' | 'redirectedFromId' | 'proxy'>
+type Flagged = Annotations & Pick<Flow, 'hasMessages' | 'messageCount' | 'redirectLocation' | 'redirectedFromId' | 'proxy'>
 
 export function flagsOf(f: Flagged, tags: Map<string, Tag>, groups: Map<string, Group>): FlagItem[] {
   const out: FlagItem[] = []
-  if (f.websocket) out.push({ glyph: '⇅', title: `⇅ Open messages (${formatMatched(num(f.messageCount))})`, tone: 'text-blue-fg' })
+  if (f.hasMessages) out.push({ glyph: '⇅', title: `⇅ Open messages (${formatMatched(num(f.messageCount))})`, tone: 'text-blue-fg' })
   if (f.redirectLocation) out.push({ glyph: '↪', title: `Redirects to ${f.redirectLocation}`, tone: 'text-muted' })
   else if (f.redirectedFromId) out.push({ glyph: '↪', title: 'Arrived here via a redirect', tone: 'text-muted' })
   if (f.favorite) out.push({ glyph: '★', title: 'Favorite', tone: NOTE })

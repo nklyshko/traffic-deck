@@ -183,3 +183,28 @@ func TestUndecodedConnectionsAreIndexed(t *testing.T) {
 		t.Fatalf("capped read = %d bytes, truncated %v", len(b.Down), b.Truncated)
 	}
 }
+
+func TestClientAbortedHandshakeIsHandshakeIncompleteNotNoKey(t *testing.T) {
+	// Reproduce speculative/cancelled connection: client sends ClientHello and closes
+	// before reading ServerHello, while ServerHello arrives in flight. No client key-log
+	// secret can exist, so it must classify as handshake_incomplete rather than no_key.
+	c2s, s2c, _ := tlstest.Exchange(t, "iv.okcdn.ru", []byte("req"), []byte("resp"))
+	// Extract only the first TLS record (ClientHello) from c2s.
+	chLen := 5 + (int(c2s[3])<<8 | int(c2s[4]))
+	p := newMultiPcap(t)
+	cli, srv := net.IP{10, 0, 0, 1}, net.IP{185, 180, 200, 51}
+	p.tcp(cli, srv, 49676, 443, 1000, c2s[:chLen])
+	p.tcp(srv, cli, 443, 49676, 9000, s2c)
+
+	var got []*UndecodedConn
+	if err := LiveDecode(bytes.NewReader(p.out.Bytes()), "", Sinks{
+		OnFlow:      func(*Flow, bool) {},
+		OnUndecoded: func(u *UndecodedConn) { got = append(got, u) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Reason != UndecodedHandshake || got[0].SNI != "iv.okcdn.ru" ||
+		!strings.Contains(got[0].Detail, "client closed connection") {
+		t.Fatalf("got %+v, want single handshake_incomplete for iv.okcdn.ru", got)
+	}
+}

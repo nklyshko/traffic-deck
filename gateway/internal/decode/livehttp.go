@@ -24,10 +24,19 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 )
 
-// recognizeHTTP1 belongs to the native HTTP handler: recognition commits the
-// connection even if its later headers/body are malformed or no request is captured.
-func recognizeHTTP1(client, server []byte) nativeRecognition {
-	request, response := recognizeHTTP1Line(client, true), recognizeHTTP1Line(server, false)
+// A scan belongs to one append-only client prefix. A rejected prefix may still
+// grow while a custom matcher or the server side needs more bytes.
+type requestLineScan struct {
+	seen          int
+	methodDone    bool
+	invalidMethod bool
+	nonPrintable  bool
+	complete      bool
+	result        nativeRecognition
+}
+
+func (r *requestLineScan) recognizeHTTP1(client, server []byte) nativeRecognition {
+	request, response := r.request(client), recognizeResponse(server)
 	if request == nativeRecognized || response == nativeRecognized {
 		return nativeRecognized
 	}
@@ -37,44 +46,64 @@ func recognizeHTTP1(client, server []byte) nativeRecognition {
 	return nativeNotRecognized
 }
 
-func recognizeHTTP1Line(b []byte, request bool) nativeRecognition {
+func recognizeResponse(b []byte) nativeRecognition {
 	if len(b) == 0 {
 		return nativeNotRecognized
 	}
-	if !request {
-		for _, version := range []string{"HTTP/1.0 ", "HTTP/1.1 "} {
-			if bytes.HasPrefix(b, []byte(version)) {
-				return nativeRecognized
-			}
-			if bytes.HasPrefix([]byte(version), b) {
-				return nativeNeedMore
-			}
+	for _, version := range []string{"HTTP/1.0 ", "HTTP/1.1 "} {
+		if bytes.HasPrefix(b, []byte(version)) {
+			return nativeRecognized
 		}
-		return nativeNotRecognized
+		if bytes.HasPrefix([]byte(version), b) {
+			return nativeNeedMore
+		}
 	}
-	// The HTTP/2 client preface is not an HTTP/1 request, although net/http accepts
-	// its request line. Leave its partial bytes to the HTTP/2 handler.
+	return nativeNotRecognized
+}
+
+func (r *requestLineScan) request(b []byte) nativeRecognition {
+	if r.complete || len(b) == r.seen {
+		return r.result
+	}
+	// net/http accepts the HTTP/2 preface as a request line. Leave it to HTTP/2.
 	if bytes.HasPrefix(b, []byte("PRI * HTTP/2.0")) {
 		return nativeNotRecognized
 	}
-	line, _, complete := bytes.Cut(b, []byte("\n"))
-	if !complete {
-		method, _, _ := bytes.Cut(line, []byte(" "))
-		if !httpguts.ValidHeaderFieldName(string(method)) {
-			return nativeNotRecognized
-		}
-		if bytes.Contains(line, []byte(" HTTP/1.")) {
-			return nativeRecognized
-		}
-		for _, c := range line {
-			if c < 0x20 || c > 0x7e {
-				return nativeNotRecognized
+	start := r.seen
+	r.seen = len(b)
+	if i := bytes.IndexByte(b[start:], '\n'); i >= 0 {
+		r.complete = true
+		r.result = recognizeCompleteRequest(b[:start+i])
+		return r.result
+	}
+	for i, c := range b[start:] {
+		if !r.methodDone {
+			if c == ' ' && start+i > 0 {
+				r.methodDone = true
+			} else if !httpguts.IsTokenRune(rune(c)) {
+				r.invalidMethod = true
 			}
 		}
-		// Methods are extensible: a token without its delimiter can still become
-		// an HTTP request in the next packet, even if it also matches a decoder.
-		return nativeNeedMore
+		if c < 0x20 || c > 0x7e {
+			r.nonPrintable = true
+		}
 	}
+	// A marker split across fragments can start just before the new bytes.
+	const marker = " HTTP/1."
+	switch {
+	case r.invalidMethod:
+		r.result = nativeNotRecognized
+	case r.result == nativeRecognized || bytes.Contains(b[max(0, start-len(marker)+1):], []byte(marker)):
+		r.result = nativeRecognized
+	case r.nonPrintable:
+		r.result = nativeNotRecognized
+	default:
+		r.result = nativeNeedMore
+	}
+	return r.result
+}
+
+func recognizeCompleteRequest(line []byte) nativeRecognition {
 	line = bytes.TrimSuffix(line, []byte("\r"))
 	head := append(append([]byte(nil), line...), []byte("\r\n\r\n")...)
 	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
@@ -94,7 +123,7 @@ func recognizeHTTP1Line(b []byte, request bool) nativeRecognition {
 }
 
 func looksLikeHTTP1Request(b []byte) bool {
-	return recognizeHTTP1Line(b, true) == nativeRecognized
+	return new(requestLineScan).request(b) == nativeRecognized
 }
 
 // byteStream is an unbounded buffer whose Write never blocks and whose Read blocks until
@@ -287,7 +316,7 @@ func (h *httpStream) run() {
 			// resp.Body (it would consume the frames). Mark the flow and hand both
 			// directions (whatever the bufio readers buffered, then the byte streams) to
 			// the frame parsers. HTTP/1.1 can't carry more requests after the upgrade.
-			f.Websocket = true
+			f.HasMessages = true
 			h.onFlow(f, false)
 			h.startWebSocket(f, reqBr, respBr)
 			return
@@ -344,7 +373,7 @@ func isWSUpgrade(resp *http.Response) bool {
 // also be decoded. The host session only sees its declared frame types; control
 // frames and unclaimed connections pass through raw.
 func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
-	state := &WSDecoderState{Meta: wsConnMeta(f, h.owner.conn.SNI())}
+	state := &WSDecoderState{Meta: packetWSConnMeta(f, h.owner.conn.SNI())}
 	remaining := 2
 	emitResults := func(results []WSFrameResult) {
 		state.EmitResults(f, results, func(m *Message) {
@@ -362,7 +391,7 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 			stream = h.req
 		}
 		ts := tsMicros(stream.LastTS())
-		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode, nil)
+		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode, WSFrameTag{})
 		emitResults(results)
 		deferred := len(results) == 0
 		h.wsMu.Unlock()
@@ -381,9 +410,7 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 				results, err := state.Close()
 				emitResults(results)
 				if err != nil {
-					u := DecoderFailure(f, state.Dec.Name(), err)
-					u.SNI = state.Meta.SNI()
-					h.owner.lt.reportUndecoded(u)
+					SetDecoderError(f, state.Dec.Name(), err)
 				}
 				h.onFlow(f, false)
 			}
@@ -535,7 +562,7 @@ func (s *tcpStream) newHTTPFlow() *Flow {
 		s.httpFlows.Add(1)
 	}
 	scheme, host := "https", s.conn.SNI()
-	if s.plaintext {
+	if s.transport.kind == transportClear {
 		scheme, host = "http", ""
 	}
 	if host == "" {
@@ -551,7 +578,7 @@ func (s *tcpStream) newHTTPFlow() *Flow {
 		Authority:    host,
 		SrcAddr:      s.clientAddr,
 		DstAddr:      addr(s.serverHost, "", s.serverPort),
-		TLSDecrypted: !s.plaintext,
+		TLSDecrypted: s.transport.kind == transportTLS,
 		ConnectionID: s.connID,
 		Proxy:        s.proxy, // set once a CONNECT tunnel is established; nil otherwise
 	}

@@ -1881,8 +1881,8 @@ type ImportCaptureRequest struct {
 	PcapPath   string                 `protobuf:"bytes,1,opt,name=pcap_path,json=pcapPath,proto3" json:"pcap_path,omitempty"`       // path to the .pcap on the gateway host
 	KeylogPath string                 `protobuf:"bytes,2,opt,name=keylog_path,json=keylogPath,proto3" json:"keylog_path,omitempty"` // optional NSS key.log path (for TLS decryption)
 	Label      string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`                             // optional session label
-	// Batch decoder: "tshark" (default when empty) orchestrates tshark; "native" runs the
-	// in-process Go pipeline (no tshark). See ADR-0009.
+	// Batch decode engine: "native" (default when empty) runs the in-process Go pipeline
+	// (no tshark); "tshark" is deprecated for capture/import. See ADR-0009.
 	Engine        string `protobuf:"bytes,4,opt,name=engine,proto3" json:"engine,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

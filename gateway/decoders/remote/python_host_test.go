@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,42 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+func TestCrossLanguageWireLimitsMatch(t *testing.T) {
+	_, source, _, _ := runtime.Caller(0)
+	python := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../decoders/host/.venv/bin/python"))
+	if _, err := os.Stat(python); os.IsNotExist(err) {
+		t.Skip("prepare the Python decoder host with uv sync in decoders/host")
+	}
+	script := `import json, trafficdeck_decoder_sdk as sdk, trafficdeck_decoders.service as svc
+print(json.dumps({
+    "max_peek": sdk.MAX_PEEK_BYTES,
+    "max_chunk": sdk.MAX_CHUNK_BYTES,
+    "max_response": sdk.MAX_RESPONSE_BYTES,
+    "max_message": svc.MAX_MESSAGE_BYTES,
+    "max_sessions": svc.MAX_SESSIONS,
+}))`
+	out, err := exec.Command(python, "-I", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("read Python limits: %v\n%s", err, out)
+	}
+	var got struct {
+		MaxPeek     int `json:"max_peek"`
+		MaxChunk    int `json:"max_chunk"`
+		MaxResponse int `json:"max_response"`
+		MaxMessage  int `json:"max_message"`
+		MaxSessions int `json:"max_sessions"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("parse Python limits %q: %v", out, err)
+	}
+	if got.MaxPeek != decoders.MaxPeek || got.MaxChunk != MaxChunkBytes ||
+		got.MaxResponse != MaxMessageBytes || got.MaxMessage != MaxMessageBytes ||
+		got.MaxSessions != MaxSessions {
+		t.Fatalf("Python/Go wire limit drift: python=%+v go=(peek=%d chunk=%d msg=%d sessions=%d)",
+			got, decoders.MaxPeek, MaxChunkBytes, MaxMessageBytes, MaxSessions)
+	}
+}
+
 func TestPythonHostFailuresStayConnectionScoped(t *testing.T) {
 	_, source, _, _ := runtime.Caller(0)
 	python := filepath.Clean(filepath.Join(filepath.Dir(source), "../../../decoders/host/.venv/bin/python"))
@@ -25,7 +62,7 @@ func TestPythonHostFailuresStayConnectionScoped(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(home, "decoders"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	const plugin = `from trafficdeck_decoder_sdk import Decoder, MatchRules, Message, Transport
+	const decoderSource = `from trafficdeck_decoder_sdk import Decoder, MatchRules, Message, Transport
 class Example(Decoder):
     name = "host-regression"
     transport = Transport.TCP
@@ -47,7 +84,7 @@ class Session:
             raise ValueError("close failed")
 DECODERS = [Example, ExampleWebSocket]
 `
-	if err := os.WriteFile(filepath.Join(home, "decoders", "example.py"), []byte(plugin), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "decoders", "example.py"), []byte(decoderSource), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// Keep the Unix socket below sockaddr_un's limit even with a long test name.
@@ -80,23 +117,23 @@ DECODERS = [Example, ExampleWebSocket]
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { decoders.ReplaceRemote(nil) })
-	meta := decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "example.test", Source: "sni"}}}
-	matched := decoders.Match(meta)
-	if len(matched) != 1 {
-		t.Fatalf("matched decoders: %v", matched)
+	meta := decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Value: "example.test", Source: decoders.NameSourceSNI}}}
+	matched := decoders.MatchFirst(meta)
+	if matched == nil {
+		t.Fatal("no decoder matched")
 	}
 	open := func(path string) decoders.Session {
 		m := meta
 		m.Path = path
-		return matched[0].NewSession(m)
+		return matched.NewSession(m)
 	}
 	wsMeta := meta
 	wsMeta.Transport = decoders.WS
-	wsMatches := decoders.Match(wsMeta)
-	if len(wsMatches) != 1 || wsMatches[0].Name() != matched[0].Name() {
-		t.Fatalf("same-name WS registration missing: %v", wsMatches)
+	wsMatch := decoders.MatchFirst(wsMeta)
+	if wsMatch == nil || wsMatch.Name() != matched.Name() {
+		t.Fatalf("same-name WS registration missing: %v", wsMatch)
 	}
-	ws := wsMatches[0].NewSession(wsMeta)
+	ws := wsMatch.NewSession(wsMeta)
 	defer ws.Close()
 	large, healthy := open("large"), open("healthy")
 	defer healthy.Close()

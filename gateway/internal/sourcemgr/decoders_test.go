@@ -139,11 +139,11 @@ func TestDecoderHostLifecycleAndCachedClaims(t *testing.T) {
 	if err != nil || !state.Running || len(state.Decoders) != 1 {
 		t.Fatalf("state=%v err=%v", state, err)
 	}
-	matched := decoders.Match(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
-	if len(matched) != 1 {
-		t.Fatalf("claims %d", len(matched))
+	matched := decoders.MatchFirst(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Value: "helper.test", Source: decoders.NameSourceSNI}}})
+	if matched == nil {
+		t.Fatal("no matching decoder claim")
 	}
-	session := matched[0].NewSession(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
+	session := matched.NewSession(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Value: "helper.test", Source: decoders.NameSourceSNI}}})
 	messages, err := session.Feed(decoders.Turn{FromClient: true, Data: []byte("hello"), TSUnixMicros: 123}, "")
 	if err != nil || len(messages) != 1 || string(messages[0].Payload) != "hello" || messages[0].TSUnixMicros != 123 {
 		t.Fatalf("messages=%v err=%v", messages, err)
@@ -159,11 +159,11 @@ func TestDecoderHostLifecycleAndCachedClaims(t *testing.T) {
 	if state.Running {
 		t.Fatal("still running")
 	}
-	matched = decoders.Match(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
-	if len(matched) != 1 {
+	matched = decoders.MatchFirst(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Value: "helper.test", Source: decoders.NameSourceSNI}}})
+	if matched == nil {
 		t.Fatal("lost cached declaration")
 	}
-	session = matched[0].NewSession(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Name: "helper.test", Source: "sni"}}})
+	session = matched.NewSession(decoders.ConnMeta{Transport: decoders.TCP, Names: []decoders.Name{{Value: "helper.test", Source: decoders.NameSourceSNI}}})
 	if _, err := session.Feed(decoders.Turn{Data: []byte("later")}, ""); err == nil {
 		t.Fatal("offline decoder did not fail")
 	}

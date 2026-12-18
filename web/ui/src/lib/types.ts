@@ -26,7 +26,7 @@ export interface Flow extends Annotations {
   status?: number; srcAddr?: string; dstAddr?: string; userAgent?: string; contentType?: string
   tlsDecrypted?: boolean; connectionId?: string; streamId?: string
   requestHeaders?: Header[]; responseHeaders?: Header[]; requestCookies?: Cookie[]; responseCookies?: Cookie[]
-  requestBody?: Body; responseBody?: Body; websocket?: boolean; messageCount?: number; proxy?: Proxy
+  requestBody?: Body; responseBody?: Body; hasMessages?: boolean; messageCount?: number; proxy?: Proxy
   metadata?: Record<string, string>; error?: string; durationMicros?: Str64
   redirectLocation?: string; redirectedFromId?: string
   hiddenReason?: string // why the gateway hides it by default; empty when it does not

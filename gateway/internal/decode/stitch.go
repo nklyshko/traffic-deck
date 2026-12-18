@@ -57,6 +57,12 @@ type stitcher struct {
 	// frames on a matched connection are reframed into protocol messages instead of
 	// being stored as raw bytes — the WebSocket analog of the raw-TCP decoder path.
 	wsStates map[string]*WSDecoderState
+	wsFrags  map[wsDirKey]*wsFragmentAssembler
+}
+
+type wsDirKey struct {
+	flowID     string
+	fromClient bool
 }
 
 // tlsStream is the per-connection metadata captured from the ClientHello.
@@ -67,7 +73,12 @@ type tlsStream struct {
 	serverHost   string // server ip
 	serverPort   string
 	tsMicros     int64  // ClientHello frame time — the custom flow's timestamp (follow,tls,raw carries none)
+	lastTSMicros int64  // latest dissected packet time on this stream (legacy tshark -Y excludes TCP-only segments)
 	frameNumber  uint64 // ClientHello frame number
+}
+
+func (t *tlsStream) lastTS() int64 {
+	return max(t.lastTSMicros, t.tsMicros)
 }
 
 func newStitcher(ds *Dataset, onChange func(*Flow, bool)) *stitcher {
@@ -80,6 +91,7 @@ func newStitcher(ds *Dataset, onChange func(*Flow, bool)) *stitcher {
 		proxyByStream: map[string]*FlowProxy{},
 		onChange:      onChange,
 		wsStates:      map[string]*WSDecoderState{},
+		wsFrags:       map[wsDirKey]*wsFragmentAssembler{},
 	}
 }
 
@@ -91,7 +103,16 @@ func (s *stitcher) addPacket(l layers) {
 	if tcp == "" {
 		return
 	}
+	ts := epochToMicros(l.first(fFrameTime))
 	if l.first(fTLSSNI) != "" || (l.first(fTLSStream) != "" && s.streamMeta[tcp] == nil) {
+		prev := s.streamMeta[tcp]
+		firstTS, lastTS := ts, ts
+		if prev != nil {
+			if prev.tsMicros > 0 && (firstTS == 0 || prev.tsMicros < firstTS) {
+				firstTS = prev.tsMicros
+			}
+			lastTS = max(prev.lastTSMicros, ts)
+		}
 		sni := l.first(fTLSSNI)
 		s.streamMeta[tcp] = &tlsStream{
 			tlsStreamIdx: l.first(fTLSStream),
@@ -99,8 +120,16 @@ func (s *stitcher) addPacket(l layers) {
 			clientAddr:   addr(l.first(fIPSrc), l.first(fIP6Src), l.first(fTCPSrcPort)),
 			serverHost:   firstNonEmpty(l.first(fIPDst), l.first(fIP6Dst)),
 			serverPort:   l.first(fTCPDstPort),
-			tsMicros:     epochToMicros(l.first(fFrameTime)),
+			tsMicros:     firstTS,
+			lastTSMicros: lastTS,
 			frameNumber:  parseUint(l.first(fFrameNum)),
+		}
+	} else if info := s.streamMeta[tcp]; info != nil {
+		if info.tsMicros == 0 && ts > 0 {
+			info.tsMicros = ts
+		}
+		if ts > info.lastTSMicros {
+			info.lastTSMicros = ts
 		}
 	}
 	if l.first(fSocksVersion) != "" {
@@ -159,13 +188,18 @@ func (s *stitcher) emit(f *Flow, isNew bool) {
 // what the bytes were on the wire, not who decoded them.
 func (s *stitcher) finish() {
 	for _, f := range s.ds.Flows {
+		for _, fromClient := range []bool{true, false} {
+			if asm := s.wsFrags[wsDirKey{flowID: f.ID, fromClient: fromClient}]; asm != nil {
+				asm.flushIncomplete(func(op string, payload []byte, frameNum uint64, ts int64) {
+					s.deliverWSMessage(f, fromClient, op, payload, frameNum, ts)
+				})
+			}
+		}
 		if state := s.wsStates[f.ID]; state != nil {
 			results, err := state.Close()
 			state.EmitResults(f, results, func(m *Message) { s.emitMessage(f, m) })
 			if err != nil {
-				u := DecoderFailure(f, state.Dec.Name(), err)
-				u.SNI = state.Meta.SNI()
-				s.ds.Undecoded = append(s.ds.Undecoded, u)
+				SetDecoderError(f, state.Dec.Name(), err)
 			}
 		}
 		if enc := bodyEncoding(f.RequestHeaders); enc != "" && len(f.RequestBody) > 0 {
@@ -274,28 +308,40 @@ func (s *stitcher) addHTTP1(l layers, tcp string) {
 	s.emit(f, created)
 }
 
-// addWebsocket records one WebSocket frame as a Message on the Upgrade flow that
-// owns this TCP stream. Frames whose stream has no known HTTP flow (e.g. the Upgrade
-// handshake wasn't captured) are dropped.
+// addWebsocket records one WebSocket frame on the Upgrade flow that owns this TCP
+// stream, reassembling fragmented data messages per direction before feeding protocol
+// decoders. Frames whose stream has no known HTTP flow (e.g. the Upgrade handshake
+// wasn't captured) are dropped.
 func (s *stitcher) addWebsocket(l layers, tcp, opcode string) {
 	f := s.streamFlow[tcp]
 	if f == nil {
 		return
 	}
-	f.Websocket = true
+	f.HasMessages = true
 	src := addr(l.first(fIPSrc), l.first(fIP6Src), l.first(fTCPSrcPort))
 	fromClient := src != "" && src == f.SrcAddr
 	frameNum := parseUint(l.first(fFrameNum))
 	ts := epochToMicros(l.first(fFrameTime))
 	opName := wsOpcodeName(opcode)
-	payload := wsPayload(l)
 
-	// A registered WebSocket decoder reframes accepted data payloads into protocol
-	// messages, mirroring the raw-TCP decoder path. Control frames and unclaimed
-	// connections fall through raw.
+	key := wsDirKey{flowID: f.ID, fromClient: fromClient}
+	asm := s.wsFrags[key]
+	if asm == nil {
+		asm = &wsFragmentAssembler{}
+		s.wsFrags[key] = asm
+	}
+	asm.push(opName, wsFin(l), hexBytes(l.first(fWSPayload)), wsTextPayload(l), frameNum, ts, func(op string, payload []byte, fn uint64, t int64) {
+		s.deliverWSMessage(f, fromClient, op, payload, fn, t)
+	})
+}
+
+func (s *stitcher) deliverWSMessage(f *Flow, fromClient bool, opName string, payload []byte, frameNum uint64, ts int64) {
+	// A registered WebSocket decoder reframes accepted complete data payloads into
+	// protocol messages, mirroring the raw-TCP decoder path. Control frames,
+	// incomplete continuations, and unclaimed connections fall through raw.
 	if opName == "binary" || opName == "text" {
 		state := s.wsState(f)
-		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opName, frameNum)
+		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opName, WSFrameTag{FrameNumber: frameNum})
 		state.EmitResults(f, results, func(m *Message) { s.emitMessage(f, m) })
 		return
 	}
@@ -309,6 +355,23 @@ func (s *stitcher) addWebsocket(l layers, tcp, opcode string) {
 		Opcode:       opName,
 		Payload:      payload,
 	})
+}
+
+func wsFin(l layers) bool {
+	v := strings.TrimSpace(l.first(fWSFin))
+	return v != "0" && !strings.EqualFold(v, "false")
+}
+
+// wsTextPayload returns tshark's decoded/reassembled text payload when present.
+// With permessage-deflate (websocket.pmc=True) websocket.payload holds the
+// still-compressed bytes while websocket.payload.text holds the inflated text;
+// for fragmented text messages tshark emits the complete reassembled text in
+// websocket.payload.text on the completing FIN frame.
+func wsTextPayload(l layers) []byte {
+	if txt := l.first(fWSPayloadText); txt != "" {
+		return []byte(txt)
+	}
+	return nil
 }
 
 func (s *stitcher) emitMessage(f *Flow, msg *Message) {
@@ -327,24 +390,10 @@ func (s *stitcher) wsState(f *Flow) *WSDecoderState {
 		if info := s.streamMeta[f.ConnectionID]; info != nil {
 			sni = info.sni
 		}
-		state = &WSDecoderState{Meta: wsConnMeta(f, sni)}
+		state = &WSDecoderState{Meta: packetWSConnMeta(f, sni)}
 		s.wsStates[f.ID] = state
 	}
 	return state
-}
-
-// wsPayload returns a frame's application payload. With permessage-deflate
-// (websocket.pmc=True) websocket.payload holds the still-compressed bytes, which
-// render as undecodable binary; tshark inflates text frames into
-// websocket.payload.text, so prefer that — making compressed text decode the way
-// mitmproxy shows it. Uncompressed frames have no .text and fall back to the raw
-// payload. (Compressed *binary* frames aren't inflated here — tshark exposes no
-// text for them; that needs Go-side inflate with per-stream context-takeover.)
-func wsPayload(l layers) []byte {
-	if txt := l.first(fWSPayloadText); txt != "" {
-		return []byte(txt)
-	}
-	return hexBytes(l.first(fWSPayload))
 }
 
 // addHTTP3 correlates HTTP/3 frames into flows, keyed by QUIC connection + stream id.

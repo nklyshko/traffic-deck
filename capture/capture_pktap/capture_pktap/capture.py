@@ -151,7 +151,10 @@ class PktapCapture(ChromeCapture):
         # The process name the kernel filter matches, which is what explains a capture that
         # recorded nothing. excluded_pids is deliberately absent: capture_command fills it
         # after the session is already open.
-        return super().open_metadata() | {mk.PKTAP_PROC: self.proc_name}
+        return super().open_metadata() | {
+            mk.PKTAP_PROC: self.proc_name,
+            mk.CAPTURE_ISOLATED: "true",
+        }
 
     def close_metadata(self) -> dict[str, str]:
         # The kernel filter could only exclude the pids that existed before launch, so the

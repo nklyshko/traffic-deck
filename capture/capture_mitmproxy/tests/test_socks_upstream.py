@@ -540,6 +540,7 @@ class TestAddonTcpClose:
         pusher._send.assert_called_once()
         pf = pusher._send.call_args.kwargs["flows"][0]
         assert pf.duration_micros > 0
+        assert pusher._send.call_args.kwargs["closed_flow_ids"] == [flow.id]
 
     def test_tcp_error_sets_error_field(self):
         import asyncio
@@ -562,3 +563,19 @@ class TestAddonTcpClose:
         pusher._send.assert_called_once()
         pf = pusher._send.call_args.kwargs["flows"][0]
         assert pf.error == "connection reset"
+        assert pusher._send.call_args.kwargs["closed_flow_ids"] == [flow.id]
+
+    def test_websocket_end_sends_closed_flow_id(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from capture_mitmproxy.addon import GatewayPusher
+        from mitmproxy.test import tflow
+
+        pusher = GatewayPusher()
+        pusher.session_id = "test-session"
+        pusher._send = AsyncMock()
+
+        flow = tflow.twebsocketflow()
+        asyncio.run(pusher.websocket_end(flow))
+        pusher._send.assert_called_once()
+        assert pusher._send.call_args.kwargs["closed_flow_ids"] == [flow.id]

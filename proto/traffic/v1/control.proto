@@ -336,8 +336,8 @@ message ImportCaptureRequest {
   string pcap_path = 1;    // path to the .pcap on the gateway host
   string keylog_path = 2;  // optional NSS key.log path (for TLS decryption)
   string label = 3;        // optional session label
-  // Batch decoder: "tshark" (default when empty) orchestrates tshark; "native" runs the
-  // in-process Go pipeline (no tshark). See ADR-0009.
+  // Batch decode engine: "native" (default when empty) runs the in-process Go pipeline
+  // (no tshark); "tshark" is deprecated for capture/import. See ADR-0009.
   string engine = 4;
 }
 

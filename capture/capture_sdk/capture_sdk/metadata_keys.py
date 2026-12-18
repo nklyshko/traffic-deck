@@ -2,7 +2,7 @@
 
 Session and flow metadata are free-form `map<string,string>` on the wire, so the keys are a
 contract between components that share no code: the capture tools write them, the gateway
-reads a few (tls.sni, hostname.source, capture.pids, conn.outcome), and the TUI and MCP
+reads a few (tls.sni, hostname.source, capture.pids, capture.isolated, conn.outcome), and the TUI and MCP
 server display them. Name a key here rather than retyping the string at each producer; the
 full registry, including which component reads each key, is docs/metadata-keys.md. The TUI
 (traffic_viewer/metadata.py) and MCP server keep their own copies of the strings they read,
@@ -22,6 +22,9 @@ CAPTURE_DURATION_S = "capture.duration_s"
 #: Comma-separated pids a per-process capture narrowed to (macOS pktap); the gateway prunes
 #: the pcap to them on close.
 CAPTURE_PIDS = "capture.pids"
+#: "true" when the capture source isolates packets to the target app/process (Android UID
+#: NFLOG, macOS pktap); the gateway records undecoded connections as hidden flows.
+CAPTURE_ISOLATED = "capture.isolated"
 
 # The capture's own options, recorded so a bundle read back later says what it recorded.
 # Strings for a person to read; nothing parses them back.
@@ -42,10 +45,12 @@ ANDROID_METHOD = "android.method"
 ANDROID_SERIAL = "android.serial"
 ANDROID_SCRIPTS = "android.scripts"
 ANDROID_URL = "android.url"
-#: mitmproxy's mode and the listen address it was given (absent when defaulted).
+#: mitmproxy's mode, listen address (absent when defaulted), and upstream TLS settings.
 MITMPROXY_MODE = "mitmproxy.mode"
 MITMPROXY_LISTEN_PORT = "mitmproxy.listen_port"
 MITMPROXY_LISTEN_HOST = "mitmproxy.listen_host"
+MITMPROXY_SSL_INSECURE = "mitmproxy.ssl_insecure"
+MITMPROXY_UPSTREAM_CA = "mitmproxy.upstream_ca"
 
 # --- flow metadata ------------------------------------------------------------------------
 

@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
-	"net"
 	"path"
 	"slices"
 	"strconv"
@@ -19,10 +17,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/nklyshko/traffic-deck/gateway/decoders"
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
-	"github.com/nklyshko/traffic-deck/gateway/internal/filter"
 	"github.com/nklyshko/traffic-deck/gateway/internal/importer"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
@@ -46,6 +42,11 @@ const maxSessionFileBytes = 64 << 30 // 64 GiB
 // capture; this makes the exact one afterwards.
 const pidsCaptureKey = "capture.pids"
 
+// captureIsolatedKey is "true" when a packet capture source isolates traffic to the target
+// app/process (Android UID NFLOG, macOS pktap), so undecoded connections belong to it and
+// are recorded as hidden flows rather than only indexed out-of-band.
+const captureIsolatedKey = "capture.isolated"
+
 // Ingest implements trafficv1.IngestServiceServer: streamed capture upload (decoded
 // live and/or on close) and the pushed-flow path for already-decoded sources.
 type Ingest struct {
@@ -61,8 +62,12 @@ type Ingest struct {
 	// its many PushFlows streams — the addon opens one stream per flow/message.
 	// liveAnalyses is the live-decode counterpart, created at session start because rows
 	// reference it throughout the capture now, not only at close (ADR-0011 §7).
+	// pushGate serializes PushFlows batches (RLock) against CloseSession's final
+	// decoder teardown (Lock) so a late tcp_end push cannot overwrite a decoded flow.
+	pushGate     sync.RWMutex
 	pushMu       sync.Mutex
 	pushAnalyses map[string]string // sessionID -> analysisID
+	closedPush   map[string]bool   // sessionID -> finalized; reject late PushFlows
 	liveAnalyses map[string]string // sessionID -> analysisID
 
 	// stopCapture ends the capture feeding a session, for when its flush fails and the
@@ -76,44 +81,15 @@ type Ingest struct {
 	finalizeMu sync.Mutex
 	finalizing map[string]bool
 
-	// wsStates runs custom WebSocket decoders over pushed binary frames (the push path
-	// bypasses the tshark/Go decoders), keyed by the parent flow id.
+	// wsStates runs protocol WebSocket decoders over pushed binary frames (the push path
+	// bypasses the tshark/Go decoders), keyed by (sessionID, flowID).
 	wsDecMu  sync.Mutex
-	wsStates map[string]*wsPushState
+	wsStates map[pushFlowKey]*wsPushState
 
-	// tcpStates is the raw-TCP counterpart: a pushed connection a custom decoder claims
-	// (MAX's mobile transport through mitmproxy) is framed as on the pcap path, keyed by
-	// the flow id.
+	// tcpStates is the raw-TCP counterpart: a pushed connection a protocol decoder claims
+	// is framed as on the pcap path, keyed by (sessionID, flowID).
 	tcpDecMu  sync.Mutex
-	tcpStates map[string]*tcpPushState
-}
-
-const (
-	tcpPendingByteLimit  = 16 << 20
-	tcpPendingFrameLimit = 4096
-)
-
-// Matching waits for the byte peek: a name-only provisional claim could disagree
-// with an RPC matcher and leave a decoder without a session.
-type tcpPushState struct {
-	dec                    *decoders.Decoder
-	sess                   decoders.Session
-	meta                   decoders.ConnMeta
-	flow                   *decode.Flow
-	sid                    string
-	decided, closed, dirty bool
-	pending                []*decode.Message
-	pendingBytes           int
-	peek                   []byte
-	err                    error
-}
-
-// wsPushState is one pushed WebSocket flow's decoder framing state.
-type wsPushState struct {
-	state decode.WSDecoderState
-	flow  *decode.Flow
-	sid   string
-	dirty bool
+	tcpStates map[pushFlowKey]*tcpPushState
 }
 
 func NewIngest(st *store.Store, obj objstore.Store, tshark string, hub *liveHub, liveDecode, tsharkVerify bool) *Ingest {
@@ -167,16 +143,29 @@ func (i *Ingest) onFlushError(sid string, ferr error) {
 	}
 }
 
+var errPushClosed = status.Error(codes.FailedPrecondition, "session is closed")
+
 // pushAnalysis returns the session's push analysis id, creating it once. Shared across the
 // addon's many concurrent PushFlows streams so they don't each create an analysis.
+// Rejects finalized sessions (both in-memory closedPush and catalog status after restart).
 func (i *Ingest) pushAnalysis(ctx context.Context, sid string) (string, error) {
 	i.pushMu.Lock()
 	defer i.pushMu.Unlock()
-	if i.pushAnalyses == nil {
-		i.pushAnalyses = map[string]string{}
+	if i.closedPush[sid] {
+		return "", errPushClosed
 	}
 	if aid, ok := i.pushAnalyses[sid]; ok {
 		return aid, nil
+	}
+	if sess, err := i.st.GetSession(ctx, sid); err == nil && finalized(sess.GetStatus()) {
+		if i.closedPush == nil {
+			i.closedPush = map[string]bool{}
+		}
+		i.closedPush[sid] = true
+		return "", errPushClosed
+	}
+	if i.pushAnalyses == nil {
+		i.pushAnalyses = map[string]string{}
 	}
 	aid := uuid.NewString()
 	if err := i.st.CreateAnalysis(ctx, store.NewAnalysis{ID: aid, SessionID: sid, Engine: "mitmproxy"}); err != nil {
@@ -184,300 +173,6 @@ func (i *Ingest) pushAnalysis(ctx context.Context, sid string) (string, error) {
 	}
 	i.pushAnalyses[sid] = aid
 	return aid, nil
-}
-
-// Raw-TCP flows already use the TCP host session; only upgraded connections need
-// a WebSocket descriptor match on their delivered data frames.
-func (i *Ingest) recordWSMeta(pf *trafficv1.Flow, sessionID string) {
-	if !pf.GetWebsocket() || pf.GetProtocol() == "TCP" {
-		return
-	}
-	i.tcpDecMu.Lock()
-	_, rawTCP := i.tcpStates[pf.GetId()]
-	i.tcpDecMu.Unlock()
-	if rawTCP {
-		return
-	}
-	i.wsDecMu.Lock()
-	defer i.wsDecMu.Unlock()
-	if i.wsStates == nil {
-		i.wsStates = map[string]*wsPushState{}
-	}
-	if _, ok := i.wsStates[pf.GetId()]; !ok {
-		meta := pushedConnMeta(pf)
-		meta.Transport, meta.Path = decoders.WS, pf.GetPath()
-		if pf.GetAuthority() != "" {
-			meta.Names = append(meta.Names, decoders.Name{Name: pf.GetAuthority(), Source: "authority"})
-		}
-		i.wsStates[pf.GetId()] = &wsPushState{state: decode.WSDecoderState{Meta: meta}, flow: protoToDecodeFlow(pf)}
-	}
-	st := i.wsStates[pf.GetId()]
-	st.flow = mergePushedFlow(st.flow, pf)
-	st.dirty = true
-	if sessionID != "" {
-		st.sid = sessionID
-	}
-}
-
-// Keys a capture source sets on a pushed flow's metadata (capture/capture_mitmproxy):
-// the TLS SNI the client sent, where the flow's authority came from, and — for a
-// connection nothing decoded — why.
-const (
-	tlsSNIKey         = "tls.sni"
-	hostnameSourceKey = "hostname.source"
-	connOutcomeKey    = filter.ConnOutcomeKey
-)
-
-// The source re-pushes final status as TCP. Preserve a binding decoder decision
-// without re-matching, but leave undecided connections' protocol and outcome alone.
-func (i *Ingest) claimPushedTCP(pf *trafficv1.Flow, sessionID string) {
-	if pf.GetProtocol() != "TCP" {
-		return
-	}
-	i.tcpDecMu.Lock()
-	defer i.tcpDecMu.Unlock()
-	if i.tcpStates == nil {
-		i.tcpStates = map[string]*tcpPushState{}
-	}
-	st, ok := i.tcpStates[pf.GetId()]
-	if !ok {
-		st = &tcpPushState{meta: pushedConnMeta(pf), flow: protoToDecodeFlow(pf)}
-		i.tcpStates[pf.GetId()] = st
-	}
-	if st.dec != nil {
-		pf.Protocol = strings.ToUpper(st.dec.Name())
-		delete(pf.Metadata, connOutcomeKey)
-	}
-	st.flow = mergePushedFlow(st.flow, pf)
-	st.dirty = true
-	if sessionID != "" {
-		st.sid = sessionID
-	}
-}
-
-// An authority inferred from an IP is not a hostname. Keep the source's provenance
-// and actual endpoint separate so host rules cannot accidentally match an address.
-func pushedConnMeta(pf *trafficv1.Flow) decoders.ConnMeta {
-	m := decoders.ConnMeta{Transport: decoders.TCP, ClientAddr: pf.GetSrcAddr()}
-	if sni := pf.GetMetadata()[tlsSNIKey]; sni != "" {
-		m.Names = append(m.Names, decoders.Name{Name: sni, Source: "sni"})
-	}
-	if host, port, err := net.SplitHostPort(pf.GetDstAddr()); err == nil {
-		if net.ParseIP(host) != nil {
-			m.ServerIP = host
-		}
-		n, _ := strconv.ParseUint(port, 10, 16)
-		m.ServerPort = uint32(n)
-	}
-	if src := pf.GetMetadata()[hostnameSourceKey]; src != "" && src != "ip" {
-		host := pf.GetAuthority()
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if host != "" && net.ParseIP(host) == nil && !(src == "sni" && host == pf.GetMetadata()[tlsSNIKey]) {
-			m.Names = append(m.Names, decoders.Name{Name: host, Source: src})
-		}
-	}
-	return m
-}
-
-func pushedDecoded(pm *decode.Message, frames []decoders.Message, opcode, decoderName string) []*decode.Message {
-	var out []*decode.Message
-	for _, fr := range frames {
-		out = append(out, &decode.Message{ID: uuid.NewString(), FlowID: pm.FlowID,
-			FrameNumber: pm.FrameNumber, TSUnixMicros: fr.TSUnixMicros, FromClient: fr.FromClient,
-			Opcode: opcode, Payload: fr.Payload, Raw: pm.Payload, Metadata: fr.Fields,
-			DecoderName: decoderName})
-	}
-	return out
-}
-
-func mergePushedFlow(old *decode.Flow, pf *trafficv1.Flow) *decode.Flow {
-	f := protoToDecodeFlow(pf)
-	// The source re-pushes final status/headers, but owns none of the decoder's raw
-	// bodies or failure state. Never overwrite these with that later partial record.
-	if len(old.RequestBody) > 0 {
-		f.RequestBody, f.RequestBytes = old.RequestBody, old.RequestBytes
-	}
-	if len(old.ResponseBody) > 0 {
-		f.ResponseBody = old.ResponseBody
-	}
-	if old.Error != "" {
-		f.Error = old.Error
-	}
-	f.Metadata = maps.Clone(f.Metadata)
-	return f
-}
-
-func appendPushedRaw(f *decode.Flow, pm *decode.Message) {
-	if pm.FromClient {
-		f.RequestBody = append(f.RequestBody, pm.Payload...)
-		f.RequestBytes = uint64(len(f.RequestBody))
-	} else {
-		f.ResponseBody = append(f.ResponseBody, pm.Payload...)
-	}
-}
-
-func (st *tcpPushState) release() []*decode.Message {
-	if !st.decided {
-		st.meta.FirstClientBytes = st.peek
-		if m := decoders.Match(st.meta); len(m) > 0 {
-			st.dec = m[0]
-			st.sess = st.dec.NewSession(st.meta)
-			if st.sess == nil {
-				st.err = errors.New("decoder returned nil session")
-			}
-		}
-		st.decided = true
-	}
-	var out []*decode.Message
-	for _, pm := range st.pending {
-		if st.dec == nil || st.err != nil {
-			out = append(out, pm)
-			continue
-		}
-		frames, err := st.sess.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, "")
-		out = append(out, pushedDecoded(pm, frames, st.dec.Name(), st.dec.Name())...)
-		if err != nil {
-			st.err = err
-			out = append(out, pm)
-		}
-	}
-	st.pending = nil
-	st.pendingBytes = 0
-	if st.dec != nil {
-		st.flow.Protocol = strings.ToUpper(st.dec.Name())
-		delete(st.flow.Metadata, connOutcomeKey)
-	}
-	return out
-}
-
-func (st *wsPushState) emitResults(results []decode.WSFrameResult) []*decode.Message {
-	var out []*decode.Message
-	if st.state.EmitResults(st.flow, results, func(m *decode.Message) { out = append(out, m) }) {
-		st.dirty = true
-	}
-	return out
-}
-
-func (i *Ingest) decodePushedMessage(pm *decode.Message) []*decode.Message {
-	i.tcpDecMu.Lock()
-	if st := i.tcpStates[pm.FlowID]; st != nil {
-		st.dirty = true
-		appendPushedRaw(st.flow, pm)
-		st.pending = append(st.pending, pm)
-		st.pendingBytes += len(pm.Payload)
-		if !st.decided && pm.FromClient {
-			n := min(len(pm.Payload), decoders.MaxPeek-len(st.peek))
-			st.peek = append(st.peek, pm.Payload[:n]...)
-		}
-		var out []*decode.Message
-		waitForServerFirst := !pm.FromClient && len(st.peek) == 0 &&
-			decoders.NeedsClientBytes(st.meta) &&
-			len(st.pending) <= tcpPendingFrameLimit &&
-			st.pendingBytes <= tcpPendingByteLimit
-		needMoreClient := pm.FromClient &&
-			len(st.peek) < min(max(decoders.MaxPeekBytes(), 1), decoders.MaxPeek) &&
-			len(st.pending) <= tcpPendingFrameLimit &&
-			st.pendingBytes <= tcpPendingByteLimit
-		if st.decided || (!waitForServerFirst && !needMoreClient) {
-			out = st.release()
-		}
-		i.tcpDecMu.Unlock()
-		return out
-	}
-	i.tcpDecMu.Unlock()
-	i.wsDecMu.Lock()
-	defer i.wsDecMu.Unlock()
-	st := i.wsStates[pm.FlowID]
-	if st == nil {
-		return []*decode.Message{pm}
-	}
-	results := st.state.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, pm.Opcode, pm)
-	return st.emitResults(results)
-}
-
-// A push RPC is often only one frame long. Decoder sessions belong to the capture,
-// not that RPC, and are closed only when the capture is finalized.
-func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls *liveSession, closeSessions bool) error {
-	var flows []*decode.Flow
-	var msgs []*decode.Message
-	var failures []*decode.UndecodedConn
-	i.tcpDecMu.Lock()
-	for id, st := range i.tcpStates {
-		if st.sid != sid || (!st.dirty && !closeSessions) {
-			continue
-		}
-		if closeSessions && !st.closed {
-			msgs = append(msgs, st.release()...)
-			if st.sess != nil {
-				if err := st.sess.Close(); err != nil && st.err == nil {
-					st.err = err
-				}
-			}
-			st.closed = true
-		}
-		if st.err != nil {
-			u := decode.DecoderFailure(st.flow, st.dec.Name(), st.err)
-			u.SNI = st.meta.SNI()
-			failures = append(failures, u)
-		}
-		f := *st.flow
-		f.Metadata = maps.Clone(f.Metadata)
-		flows = append(flows, &f)
-		st.dirty = false
-		if closeSessions {
-			delete(i.tcpStates, id)
-		}
-	}
-	i.tcpDecMu.Unlock()
-	i.wsDecMu.Lock()
-	for id, st := range i.wsStates {
-		if st.sid != sid || (!st.dirty && !closeSessions) {
-			continue
-		}
-		if closeSessions {
-			results, _ := st.state.Close()
-			msgs = append(msgs, st.emitResults(results)...)
-		}
-		if st.state.Err != nil {
-			u := decode.DecoderFailure(st.flow, st.state.Dec.Name(), st.state.Err)
-			u.SNI = st.state.Meta.SNI()
-			failures = append(failures, u)
-		}
-		f := *st.flow
-		f.Metadata = maps.Clone(f.Metadata)
-		flows = append(flows, &f)
-		st.dirty = false
-		if closeSessions {
-			delete(i.wsStates, id)
-		}
-	}
-	i.wsDecMu.Unlock()
-	if len(flows) > 0 {
-		if _, err := i.st.InsertFlows(ctx, sid, aid, flows); err != nil {
-			return err
-		}
-		for _, f := range flows {
-			if ls != nil {
-				ls.publish(flowToProto(f), false)
-			}
-		}
-	}
-	if len(msgs) > 0 {
-		if _, err := i.st.InsertMessages(ctx, sid, msgs); err != nil {
-			return err
-		}
-		for _, m := range msgs {
-			if ls != nil {
-				ls.publishMessage(wsMsgToProto(m))
-			}
-		}
-	}
-	if len(failures) > 0 {
-		return i.st.RecordUndecoded(ctx, sid, failures)
-	}
-	return nil
 }
 
 func pcapKey(sid string) string   { return path.Join("sessions", sid, "capture.pcap") }
@@ -548,7 +243,11 @@ func (i *Ingest) UploadCapture(stream grpc.ClientStreamingServer[trafficv1.Captu
 				// Ensure the key.log exists so the in-process decoder can tail it, then start live decode.
 				_ = i.obj.WriteAt(keylogKey(sid), nil, 0)
 				keylogLocal, _ := i.obj.LocalPath(keylogKey(sid))
-				i.hub.start(sid, keylogLocal)
+				isolated := false
+				if sess, err := i.st.GetSession(stream.Context(), sid); err == nil {
+					isolated = sess.GetMetadata()[captureIsolatedKey] == "true"
+				}
+				i.hub.start(sid, keylogLocal, isolated)
 			}
 		case *trafficv1.CaptureChunk_Data:
 			if sid == "" {
@@ -598,65 +297,77 @@ func (i *Ingest) PushFlows(stream grpc.ClientStreamingServer[trafficv1.FlowBatch
 		if err != nil {
 			return err
 		}
-		sid := batch.GetSessionId()
-		if sid == "" {
-			return status.Error(codes.InvalidArgument, "FlowBatch.session_id required")
-		}
-		ls := i.hub.startPassive(sid)
-
-		aid, err := i.pushAnalysis(ctx, sid) // one analysis per session, across all streams
+		n, err := i.pushBatch(ctx, batch)
 		if err != nil {
-			return status.Errorf(codes.Internal, "create analysis: %v", err)
+			return err
 		}
-
-		flows := batch.GetFlows()
-		dflows := make([]*decode.Flow, 0, len(flows))
-		for _, pf := range flows {
-			if pf.GetId() == "" {
-				pf.Id = uuid.NewString() // keep persisted + live ids in sync
-			}
-			i.claimPushedTCP(pf, sid)
-			dflows = append(dflows, protoToDecodeFlow(pf))
-		}
-		if _, err := i.st.InsertFlows(ctx, sid, aid, dflows); err != nil {
-			return status.Errorf(codes.Internal, "insert flows: %v", err)
-		}
-		for _, pf := range flows {
-			ls.markInBundle(pf.GetId())
-			ls.publish(pf, true)
-			i.recordWSMeta(pf, sid)
-		}
-
-		// WebSocket / raw-TCP frames: their flow_id references a flow pushed earlier
-		// (same or prior batch), so the parent flow is already persisted. A registered
-		// The decoder host session reframes data frames into protocol messages (carrying the original
-		// bytes in Raw); unclaimed frames are stored as-is.
-		msgs := batch.GetMessages()
-		var store []*decode.Message
-		var pub []*trafficv1.Message
-		for _, pm := range msgs {
-			if pm.GetId() == "" {
-				pm.Id = uuid.NewString()
-			}
-			for _, dm := range i.decodePushedMessage(protoToDecodeMessage(pm)) {
-				store = append(store, dm)
-				pub = append(pub, wsMsgToProto(dm))
-			}
-		}
-		if len(store) > 0 {
-			if _, err := i.st.InsertMessages(ctx, sid, store); err != nil {
-				return status.Errorf(codes.Internal, "insert ws messages: %v", err)
-			}
-			for _, pm := range pub {
-				ls.publishMessage(pm)
-			}
-		}
-		if err := i.persistPushedDecoders(ctx, sid, aid, ls, false); err != nil {
-			return status.Errorf(codes.Internal, "persist pushed decoders: %v", err)
-		}
-		accepted += uint32(len(flows)) + uint32(len(msgs))
+		accepted += n
 	}
 	return stream.SendAndClose(&trafficv1.PushAck{Accepted: accepted})
+}
+
+func (i *Ingest) pushBatch(ctx context.Context, batch *trafficv1.FlowBatch) (uint32, error) {
+	sid := batch.GetSessionId()
+	if sid == "" {
+		return 0, status.Error(codes.InvalidArgument, "FlowBatch.session_id required")
+	}
+	i.pushGate.RLock()
+	defer i.pushGate.RUnlock()
+	aid, err := i.pushAnalysis(ctx, sid) // one analysis per session, across all streams
+	if err != nil {
+		if errors.Is(err, errPushClosed) {
+			return 0, err
+		}
+		return 0, status.Errorf(codes.Internal, "create analysis: %v", err)
+	}
+	ls := i.hub.startPassive(sid)
+
+	flows := batch.GetFlows()
+	dflows := make([]*decode.Flow, 0, len(flows))
+	for _, pf := range flows {
+		if pf.GetId() == "" {
+			pf.Id = uuid.NewString() // keep persisted + live ids in sync
+		}
+		i.claimPushedTCP(pf, sid)
+		dflows = append(dflows, protoToDecodeFlow(pf))
+	}
+	if _, err := i.st.InsertFlows(ctx, sid, aid, dflows); err != nil {
+		return 0, status.Errorf(codes.Internal, "insert flows: %v", err)
+	}
+	for _, pf := range flows {
+		ls.markInBundle(pf.GetId())
+		ls.publish(pf, true)
+		i.recordWSMeta(pf, sid)
+	}
+
+	// WebSocket / raw-TCP frames: their flow_id references a flow pushed earlier
+	// (same or prior batch), so the parent flow is already persisted. A registered
+	// decoder host session reframes data frames into protocol messages (carrying the original
+	// bytes in Raw); unclaimed frames are stored as-is.
+	msgs := batch.GetMessages()
+	var store []*decode.Message
+	var pub []*trafficv1.Message
+	for _, pm := range msgs {
+		if pm.GetId() == "" {
+			pm.Id = uuid.NewString()
+		}
+		for _, dm := range i.decodePushedMessage(sid, protoToDecodeMessage(pm)) {
+			store = append(store, dm)
+			pub = append(pub, wsMsgToProto(dm))
+		}
+	}
+	if len(store) > 0 {
+		if _, err := i.st.InsertMessages(ctx, sid, store); err != nil {
+			return 0, status.Errorf(codes.Internal, "insert ws messages: %v", err)
+		}
+		for _, pm := range pub {
+			ls.publishMessage(pm)
+		}
+	}
+	if err := i.persistPushedDecoders(ctx, sid, aid, ls, false, batch.GetClosedFlowIds()); err != nil {
+		return 0, status.Errorf(codes.Internal, "persist pushed decoders: %v", err)
+	}
+	return uint32(len(flows)) + uint32(len(msgs)), nil
 }
 
 // protoToDecodeFlow converts a pushed proto Flow to the decode.Flow the store
@@ -798,13 +509,22 @@ func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.Se
 
 	// Stop live decode (if any); ls holds the live flows not yet persisted.
 	ls := i.hub.stop(sid)
+	i.pushGate.Lock()
 	i.pushMu.Lock()
+	if i.closedPush == nil {
+		i.closedPush = map[string]bool{}
+	}
+	i.closedPush[sid] = true
 	pushAID := i.pushAnalyses[sid]
+	delete(i.pushAnalyses, sid)
 	i.pushMu.Unlock()
+	var closeErr error
 	if pushAID != "" {
-		if err := i.persistPushedDecoders(ctx, sid, pushAID, nil, true); err != nil {
-			return nil, status.Errorf(codes.Internal, "close pushed decoders: %v", err)
-		}
+		closeErr = i.persistPushedDecoders(ctx, sid, pushAID, nil, true, nil)
+	}
+	i.pushGate.Unlock()
+	if closeErr != nil {
+		return nil, status.Errorf(codes.Internal, "close pushed decoders: %v", closeErr)
 	}
 
 	// Narrow a per-process capture to the browser that was launched. This runs before the
@@ -844,7 +564,7 @@ func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.Se
 		// PACKET source with live decode off (GATEWAY_LIVE_DECODE=false): the batch decode
 		// over the finalized pcap is the only one.
 		pcapLocal, _ := i.obj.LocalPath(pcapKey(sid))
-		if _, err := importer.Finalize(ctx, i.st, decode.EngineTshark, i.tshark, sid, pcapLocal, keylogLocal); err != nil {
+		if _, err := importer.Finalize(ctx, i.st, decode.EngineNative, i.tshark, sid, pcapLocal, keylogLocal); err != nil {
 			return nil, status.Errorf(codes.Internal, "finalize: %v", err)
 		}
 	default:
@@ -1021,6 +741,7 @@ func protoToDecodeMessage(pm *trafficv1.Message) *decode.Message {
 		TSUnixMicros: pm.GetTsUnixMicros(),
 		FromClient:   pm.GetFromClient(),
 		Opcode:       pm.GetOpcode(),
+		ContentType:  pm.GetPayload().GetContentType(),
 		Payload:      pm.GetPayload().GetInline(),
 		Raw:          pm.GetRaw().GetInline(),
 		// The decoder's header fields, which every live frame reaches the bundle through:

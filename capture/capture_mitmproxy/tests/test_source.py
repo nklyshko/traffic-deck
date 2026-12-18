@@ -7,6 +7,7 @@ import sys
 import threading
 
 import grpc
+import pytest
 
 from capture_mitmproxy import launch
 from capture_mitmproxy import source as mitm_source
@@ -14,6 +15,11 @@ from capture_mitmproxy.source import MitmproxySource
 from capture_sdk import source as harness
 from capture_sdk.proto import control_pb2 as ctl
 from capture_sdk.proto import source_pb2_grpc as sp_grpc
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRAFFIC_DECK_HOME", str(tmp_path))
 
 
 class FakeProc:
@@ -60,10 +66,13 @@ class FakeProc:
 
 def test_describe_offers_proxy_options():
     d = MitmproxySource("gw").describe({})
-    assert [p.key for p in d.params] == ["mode", "listen_port", "listen_host"]
+    assert [p.key for p in d.params] == ["mode", "listen_port", "listen_host", "ssl_insecure", "upstream_ca"]
     assert [c.value for c in d.params[0].choices] == ["regular", "socks5", "wireguard", "transparent", "local"]
     assert d.params[0].default == "regular"
     assert d.params[1].default == "8888"
+    assert d.params[3].type == ctl.PARAM_TYPE_BOOL
+    assert d.params[3].default == "true"
+    assert d.params[4].type == ctl.PARAM_TYPE_PATH
 
 
 def test_start_stop_through_the_served_harness(monkeypatch):
@@ -176,6 +185,102 @@ def test_mitmdump_runs_without_per_flow_output(monkeypatch):
     assert "flow_detail=0" in cmds[0]
 
 
+def test_mitmdump_upstream_tls_options(monkeypatch):
+    cmds = []
+    monkeypatch.setattr(MitmproxySource, "_spawn",
+                        lambda self, cmd, env: cmds.append(cmd) or FakeProc())
+    src = MitmproxySource("gw")
+    src.start_capture("default", {})
+    assert "--ssl-insecure" in cmds[0]
+    assert "--no-ssl-insecure" not in cmds[0]
+    assert not any(a.startswith("ssl_verify_upstream_trusted_ca=") for a in cmds[0])
+
+    src.start_capture("strict", {"ssl_insecure": "false", "upstream_ca": "/tmp/custom-ca.pem"})
+    assert "--no-ssl-insecure" in cmds[1]
+    assert "--ssl-insecure" not in cmds[1]
+    assert "ssl_verify_upstream_trusted_ca=/tmp/custom-ca.pem" in cmds[1]
+
+
+def test_source_remembers_choices_and_drops_stale_host_or_ca(tmp_path, monkeypatch):
+    ca_file = tmp_path / "custom-ca.pem"
+    ca_file.write_text("-----BEGIN CERTIFICATE-----\n")
+    monkeypatch.setattr(MitmproxySource, "_spawn", lambda self, cmd, env: FakeProc())
+    monkeypatch.setattr(mitm_source, "_local_addrs", lambda: {"127.0.0.1", "192.168.0.19"})
+
+    src = MitmproxySource("gw")
+    src.start_capture("wg", {
+        "mode": "wireguard",
+        "listen_port": "9999",
+        "listen_host": "192.168.0.19",
+        "ssl_insecure": "false",
+        "upstream_ca": str(ca_file),
+    })
+
+    d = MitmproxySource("gw").describe({})
+    defaults = {p.key: p.default for p in d.params}
+    assert defaults == {
+        "mode": "wireguard",
+        "listen_port": "9999",
+        "listen_host": "192.168.0.19",
+        "ssl_insecure": "false",
+        "upstream_ca": str(ca_file),
+    }
+
+    # If the host IP changes or the CA file is removed, stale defaults fall back to empty.
+    monkeypatch.setattr(mitm_source, "_local_addrs", lambda: {"127.0.0.1", "10.0.0.5"})
+    ca_file.unlink()
+    d2 = MitmproxySource("gw").describe({})
+    defaults2 = {p.key: p.default for p in d2.params}
+    assert defaults2["listen_host"] == ""
+    assert defaults2["upstream_ca"] == ""
+    assert defaults2["mode"] == "wireguard"
+    assert defaults2["ssl_insecure"] == "false"
+
+
+def test_parameterless_start_preserves_remembered_settings_and_allows_explicit_clear(tmp_path, monkeypatch):
+    ca_file = tmp_path / "custom-ca.pem"
+    ca_file.write_text("-----BEGIN CERTIFICATE-----\n")
+    cmds = []
+    monkeypatch.setattr(MitmproxySource, "_spawn",
+                        lambda self, cmd, env: cmds.append(cmd) or FakeProc(sid=f"mm-{len(cmds)}"))
+    monkeypatch.setattr(mitm_source, "_local_addrs", lambda: {"127.0.0.1", "192.168.0.19"})
+
+    src = MitmproxySource("gw")
+    src.start_capture("strict", {
+        "mode": "socks5",
+        "listen_port": "9090",
+        "listen_host": "192.168.0.19",
+        "ssl_insecure": "false",
+        "upstream_ca": str(ca_file),
+    })
+
+    src.start_capture("followup", {})
+    assert "--ssl-insecure" not in cmds[1]
+    assert f"ssl_verify_upstream_trusted_ca={ca_file}" in cmds[1]
+    assert ["--mode", "socks5"] == cmds[1][cmds[1].index("--mode"):cmds[1].index("--mode") + 2]
+    assert ["--listen-port", "9090"] == cmds[1][cmds[1].index("--listen-port"):cmds[1].index("--listen-port") + 2]
+    assert ["--listen-host", "192.168.0.19"] == cmds[1][cmds[1].index("--listen-host"):cmds[1].index("--listen-host") + 2]
+
+    defaults = {p.key: p.default for p in MitmproxySource("gw").describe({}).params}
+    assert defaults == {
+        "mode": "socks5",
+        "listen_port": "9090",
+        "listen_host": "192.168.0.19",
+        "ssl_insecure": "false",
+        "upstream_ca": str(ca_file),
+    }
+
+    src.start_capture("cleared", {"listen_host": "", "upstream_ca": ""})
+    assert "--ssl-insecure" not in cmds[2]
+    assert "--listen-host" not in cmds[2]
+    assert not any(a.startswith("ssl_verify_upstream_trusted_ca=") for a in cmds[2])
+
+    defaults_after_clear = {p.key: p.default for p in MitmproxySource("gw").describe({}).params}
+    assert defaults_after_clear["listen_host"] == ""
+    assert defaults_after_clear["upstream_ca"] == ""
+    assert defaults_after_clear["ssl_insecure"] == "false"
+
+
 def test_mitmdump_is_the_one_beside_the_interpreter_not_on_path(monkeypatch):
     cmds = []
     monkeypatch.setattr(MitmproxySource, "_spawn",
@@ -194,3 +299,46 @@ def test_mitmdump_path_keeps_a_symlinked_interpreter_in_its_venv(tmp_path, monke
     link.symlink_to(real)
     monkeypatch.setattr(sys, "executable", str(link))
     assert launch.mitmdump() == str(link.parent / "mitmdump")
+
+
+def test_strict_upstream_tls_overrides_mitmproxy_config_yaml(tmp_path, monkeypatch):
+    import asyncio
+
+    from mitmproxy import optmanager, options
+    from mitmproxy.tools import cmdline, main as mitm_main
+    from mitmproxy.tools.dump import DumpMaster
+
+    from capture_mitmproxy import cli
+
+    conf_file = tmp_path / "config.yaml"
+    conf_file.write_text("ssl_insecure: true\n", encoding="utf-8")
+
+    def effective_ssl_insecure(argv: list[str]) -> bool:
+        async def _eval() -> bool:
+            opts = options.Options()
+            DumpMaster(opts, with_termlog=False, with_dumper=False)
+            parser = cmdline.mitmdump(opts)
+            parsed = parser.parse_args(argv)
+            opts.set(*parsed.setoptions, defer=True)
+            optmanager.load_paths(opts, str(conf_file))
+            mitm_main.process_options(parser, opts, parsed)
+            return opts.ssl_insecure
+
+        return asyncio.run(_eval())
+
+    # Sanity check: without an explicit flag, mitmproxy's config.yaml forces ssl_insecure=True.
+    assert effective_ssl_insecure(["--mode", "regular"]) is True
+
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(MitmproxySource, "_spawn",
+                        lambda self, cmd, env: cmds.append(cmd) or FakeProc())
+    MitmproxySource("gw").start_capture("strict", {"ssl_insecure": "false"})
+    assert effective_ssl_insecure(cmds[0][1:]) is False
+
+    cli_cmds: list[list[str]] = []
+    monkeypatch.setattr(cli.os, "execvpe", lambda file, argv, env: cli_cmds.append(argv))
+    monkeypatch.setattr(sys, "argv", [
+        "trafficdeck-capture-mitmproxy", "--mode", "regular", "--no-ssl-insecure",
+    ])
+    cli._interactive()
+    assert effective_ssl_insecure(cli_cmds[0][1:]) is False

@@ -212,3 +212,22 @@ class AdbClient:
 
     def push(self, local: str, remote: str) -> None:
         self.run("push", local, remote, capture=False)
+
+
+def package_pids(adb: AdbClient, package: str) -> list[int]:
+    """Return all running PIDs for `package` and its `package:*` child processes.
+
+    Reads Android's `ps` rather than Frida's `enumerate_processes()`, because Frida
+    reports an app's display label (e.g. "MAX") instead of its package name.
+    """
+    out = adb.sh_root("ps -A -o PID,NAME", check=False)
+    prefix = package + ":"
+    pids: list[int] = []
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid_s, name = parts[0], parts[1].strip()
+        if (name == package or name.startswith(prefix)) and pid_s.isdigit():
+            pids.append(int(pid_s))
+    return pids

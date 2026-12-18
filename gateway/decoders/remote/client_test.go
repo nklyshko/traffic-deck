@@ -119,15 +119,15 @@ func TestPublicAdapterMetadataAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
-	meta := decoders.ConnMeta{Transport: decoders.WS, Path: "/xmpp", Names: []decoders.Name{{Name: "tls.test", Source: "sni"}, {Name: "dns.test", Source: "dns"}, {Name: "example.test:443", Source: "authority"}}, ServerIP: "1.2.3.4", ServerPort: 443, ClientAddr: "client:123", FirstClientBytes: []byte("peek")}
-	ds := decoders.Match(meta)
-	if len(ds) != 1 {
-		t.Fatalf("match=%v", ds)
+	meta := decoders.ConnMeta{Transport: decoders.WS, Path: "/xmpp", Names: []decoders.Name{{Value: "tls.test", Source: decoders.NameSourceSNI}, {Value: "dns.test", Source: "dns"}, {Value: "example.test:443", Source: decoders.NameSourceAuthority}}, ServerIP: "1.2.3.4", ServerPort: 443, ClientAddr: "client:123", FirstClientBytes: []byte("peek")}
+	d := decoders.MatchFirst(meta)
+	if d == nil {
+		t.Fatal("expected decoder match")
 	}
-	if !ds[0].AcceptsFrame("text") || ds[0].AcceptsFrame("binary") {
+	if !d.AcceptsFrame("text") || d.AcceptsFrame("binary") {
 		t.Fatal("ws_frames ignored")
 	}
-	session := ds[0].NewSession(meta)
+	session := d.NewSession(meta)
 	open := nextRequest(t, h).GetOpen()
 	if open == nil || open.Decoder != "remote-test" || open.Conn.Path != "/xmpp" || open.Conn.ClientAddr != "client:123" || open.Conn.ServerIp != "1.2.3.4" || open.Conn.ServerPort != 443 || string(open.Conn.FirstClientBytes) != "peek" || len(open.Conn.Names) != 3 {
 		t.Fatalf("open=%v", open)
@@ -184,9 +184,9 @@ func TestRegistrationTransportScopedMatchAndOpen(t *testing.T) {
 		t.Fatalf("cross-carrier registrations not independently sorted: %v", all)
 	}
 	for _, transport := range []decoders.Transport{decoders.TCP, decoders.WS} {
-		meta := decoders.ConnMeta{Transport: transport, Names: []decoders.Name{{Name: "example.test"}}}
-		selected := decoders.Match(meta)
-		if len(selected) != 1 || selected[0].Transport() != transport {
+		meta := decoders.ConnMeta{Transport: transport, Names: []decoders.Name{{Value: "example.test"}}}
+		selected := decoders.MatchFirst(meta)
+		if selected == nil || selected.Transport() != transport {
 			t.Fatalf("selected=%v", selected)
 		}
 		select {
@@ -207,7 +207,7 @@ func TestRegistrationTransportScopedMatchAndOpen(t *testing.T) {
 		if transport == decoders.WS {
 			wrong.Transport = decoders.TCP
 		}
-		rejected := selected[0].NewSession(wrong)
+		rejected := selected.NewSession(wrong)
 		if _, err := rejected.Feed(decoders.Turn{}, ""); err == nil || !strings.Contains(err.Error(), "transport") {
 			t.Fatalf("registration/meta mismatch accepted: %v", err)
 		}
@@ -219,7 +219,7 @@ func TestRegistrationTransportScopedMatchAndOpen(t *testing.T) {
 			t.Fatalf("mismatch reached host: %v", r)
 		default:
 		}
-		session := selected[0].NewSession(meta)
+		session := selected.NewSession(meta)
 		open := nextRequest(t, h).GetOpen()
 		if open == nil || open.Decoder != "remote-test" || open.Conn == nil || open.Conn.Transport != trafficv1.DecoderTransport(transport) {
 			t.Fatalf("open=%v", open)
@@ -506,11 +506,11 @@ func TestStreamLossFailsSessionsAndOfflineMatching(t *testing.T) {
 	if _, err := other.Feed(decoders.Turn{}, ""); !errors.Is(err, ErrUnavailable) {
 		t.Fatal(err)
 	}
-	matches := decoders.Match(decoders.ConnMeta{Names: []decoders.Name{{Name: "example.test", Source: "sni"}}})
-	if len(matches) != 1 || matches[0].Name() != "remote-test" {
-		t.Fatalf("offline claims=%v", matches)
+	matched := decoders.MatchFirst(decoders.ConnMeta{Names: []decoders.Name{{Value: "example.test", Source: decoders.NameSourceSNI}}})
+	if matched == nil || matched.Name() != "remote-test" {
+		t.Fatalf("offline claim=%v", matched)
 	}
-	failed := matches[0].NewSession(decoders.ConnMeta{})
+	failed := matched.NewSession(decoders.ConnMeta{})
 	if _, err := failed.Feed(decoders.Turn{}, ""); !errors.Is(err, ErrUnavailable) {
 		t.Fatal(err)
 	}
@@ -532,13 +532,13 @@ func TestReloadValidatesAndRegistrationIsExplicit(t *testing.T) {
 	if err != nil || len(reply.Stale) != 1 || reply.Stale[0].Name != "old" || reply.Stale[0].Transport != trafficv1.DecoderTransport_DECODER_TRANSPORT_WS {
 		t.Fatal(reply, err)
 	}
-	if len(decoders.Match(decoders.ConnMeta{Names: []decoders.Name{{Name: "example.test", Source: "sni"}}})) != 1 {
+	if decoders.MatchFirst(decoders.ConnMeta{Names: []decoders.Name{{Value: "example.test", Source: decoders.NameSourceSNI}}}) == nil {
 		t.Fatal("reload changed registry before Register")
 	}
 	if err := c.Register(); err != nil {
 		t.Fatal(err)
 	}
-	if got := decoders.Match(decoders.ConnMeta{}); len(got) != 1 || got[0].Name() != "new" {
+	if got := decoders.MatchFirst(decoders.ConnMeta{}); got == nil || got.Name() != "new" {
 		t.Fatal(got)
 	}
 	if c.Snapshot().Version != "0.4.0+g2" {
@@ -620,12 +620,42 @@ func TestChunkAndSessionLimits(t *testing.T) {
 	h := newHost()
 	c := clientFor(t, h, time.Second)
 	s := c.newSession("remote-test", decoders.ConnMeta{})
-	if _, err := s.Feed(decoders.Turn{Data: make([]byte, MaxChunkBytes+1)}, ""); err == nil {
-		t.Fatal("oversized chunk accepted")
+	if req := <-h.requests; req.GetOpen() == nil {
+		t.Fatalf("expected Open request, got %+v", req)
 	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
+	_, chunkErr := s.Feed(decoders.Turn{Data: make([]byte, MaxChunkBytes+1)}, "")
+	if chunkErr == nil || !strings.Contains(chunkErr.Error(), "exceeds") {
+		t.Fatalf("oversized chunk err = %v, want chunk-size error", chunkErr)
 	}
+	// Terminal local failure must free the client slot and close the host session
+	// immediately — before the caller ever invokes Close().
+	c.mu.Lock()
+	active := len(c.sessions)
+	c.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("client sessions after oversized chunk = %d, want 0", active)
+	}
+	select {
+	case req := <-h.requests:
+		if req.GetClose() == nil {
+			t.Fatalf("expected Close request after local chunk failure, got %+v", req)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("host did not receive Close after local chunk failure")
+	}
+	// Subsequent Feed and Close calls are idempotent and preserve the original error.
+	if _, err := s.Feed(decoders.Turn{Data: []byte("ok")}, ""); err == nil || err.Error() != chunkErr.Error() {
+		t.Fatalf("subsequent Feed err = %v, want %v", err, chunkErr)
+	}
+	if err := s.Close(); err == nil || err.Error() != chunkErr.Error() {
+		t.Fatalf("subsequent Close err = %v, want %v", err, chunkErr)
+	}
+	select {
+	case req := <-h.requests:
+		t.Fatalf("unexpected extra host RPC after retired session: %+v", req)
+	default:
+	}
+
 	c.mu.Lock()
 	for i := 0; i < MaxSessions; i++ {
 		c.sessions[fmt.Sprintf("reserved-%d", i)] = nil
@@ -649,14 +679,14 @@ func TestRPCMatchUsesFullMetadataAndUnavailableFailsClosed(t *testing.T) {
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 	for _, tc := range []struct {
 		client, path string
-		want         int
-	}{{"yes", "/right", 1}, {"no", "/right", 0}, {"yes", "/wrong", 0}} {
-		if got := len(decoders.Match(decoders.ConnMeta{Transport: decoders.WS, ClientAddr: tc.client, Path: tc.path, FirstClientBytes: []byte("peek")})); got != tc.want {
-			t.Fatalf("%+v got %d", tc, got)
+		want         bool
+	}{{"yes", "/right", true}, {"no", "/right", false}, {"yes", "/wrong", false}} {
+		if got := decoders.MatchFirst(decoders.ConnMeta{Transport: decoders.WS, ClientAddr: tc.client, Path: tc.path, FirstClientBytes: []byte("peek")}) != nil; got != tc.want {
+			t.Fatalf("%+v got %v", tc, got)
 		}
 	}
 	c.Close()
-	if len(decoders.Match(decoders.ConnMeta{Transport: decoders.WS, ClientAddr: "yes", Path: "/right", FirstClientBytes: []byte("peek")})) != 0 {
+	if decoders.MatchFirst(decoders.ConnMeta{Transport: decoders.WS, ClientAddr: "yes", Path: "/right", FirstClientBytes: []byte("peek")}) != nil {
 		t.Fatal("unavailable RPC matcher claimed")
 	}
 }

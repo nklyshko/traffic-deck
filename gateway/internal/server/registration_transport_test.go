@@ -40,7 +40,7 @@ func TestPushFlowsRoutesSameNameRegistrationsByTransport(t *testing.T) {
 	defer st.Close()
 	ing := &Ingest{st: st, hub: newLiveHub()}
 	tcp := pushedTCP("tcp", "shared.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "shared.test"})
-	ws := &trafficv1.Flow{Id: "ws", Protocol: "HTTP/1.1", Authority: "shared.test", Websocket: true}
+	ws := &trafficv1.Flow{Id: "ws", Protocol: "HTTP/1.1", Authority: "shared.test", HasMessages: true}
 	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
 		{SessionId: sid, Flows: []*trafficv1.Flow{tcp, ws}},
 		{SessionId: sid, Messages: []*trafficv1.Message{

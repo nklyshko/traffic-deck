@@ -453,7 +453,10 @@ const (
 	HiddenMethod   = "CONNECT"
 )
 
-var HiddenOutcomes = []string{"tls_rejected", "no_request", "udp_undecoded"}
+var HiddenOutcomes = []string{
+	"tls_rejected", "upstream_tls_failed", "no_request", "udp_undecoded",
+	"no_key", "handshake_incomplete", "unsupported", "unparsed",
+}
 
 // ConnOutcomeKey is the flow metadata key a capture source sets on a connection nothing
 // decoded, naming why (capture/capture_mitmproxy).

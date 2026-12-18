@@ -46,3 +46,26 @@ func TestKeylogReloadHandlesPartialLine(t *testing.T) {
 		t.Fatalf("secret = %x, want %x (a truncated read must not be cached)", got, want)
 	}
 }
+
+func TestKeylogAddBytes(t *testing.T) {
+	crand := make([]byte, 32)
+	crandHex := strings.Repeat("01", 32)
+	secretHex := strings.Repeat("cd", 32)
+	// Intentionally omit the trailing newline and include a comment + uppercase hex.
+	data := []byte("# comment line\nCLIENT_TRAFFIC_SECRET_0 " + strings.ToUpper(crandHex) + " " + secretHex)
+
+	kl := NewKeylog("")
+	if n := kl.AddBytes(data); n != 1 {
+		t.Fatalf("AddBytes = %d, want 1", n)
+	}
+	crandBytes, _ := hex.DecodeString(crandHex)
+	copy(crand, crandBytes)
+	got, ok := kl.Get("CLIENT_TRAFFIC_SECRET_0", crand)
+	if !ok {
+		t.Fatal("secret added via AddBytes not found")
+	}
+	want, _ := hex.DecodeString(secretHex)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("secret = %x, want %x", got, want)
+	}
+}

@@ -29,7 +29,7 @@ func TestMessageRawRoundTrip(t *testing.T) {
 	}
 	fid := uuid.NewString()
 	if _, err := st.InsertFlows(ctx, sid, aid, []*decode.Flow{
-		{ID: fid, Protocol: "MAX", Websocket: true},
+		{ID: fid, Protocol: "MAX", HasMessages: true},
 	}); err != nil {
 		t.Fatal(err)
 	}

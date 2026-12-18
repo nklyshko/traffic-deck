@@ -56,6 +56,19 @@ func (k *Keylog) Get(label string, clientRandom []byte) ([]byte, bool) {
 	return s, ok
 }
 
+// AddBytes parses NSS key-log lines from an in-memory buffer (such as a pcapng Decryption
+// Secrets Block) and adds them to the key-log. Unlike the growing file path, data is
+// treated as complete so a trailing newline is not required. Returns the number of secret
+// entries parsed.
+func (k *Keylog) AddBytes(data []byte) int {
+	if len(data) == 0 {
+		return 0
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.parseLinesLocked(data)
+}
+
 // reloadLocked parses any bytes appended to the key-log since the last read.
 func (k *Keylog) reloadLocked() {
 	if k.path == "" {
@@ -87,6 +100,11 @@ func (k *Keylog) reloadLocked() {
 	}
 	chunk = chunk[:nl+1]
 	k.size += int64(len(chunk))
+	k.parseLinesLocked(chunk)
+}
+
+func (k *Keylog) parseLinesLocked(chunk []byte) int {
+	added := 0
 	for _, line := range strings.Split(string(chunk), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 3 {
@@ -98,5 +116,7 @@ func (k *Keylog) reloadLocked() {
 			continue
 		}
 		k.secrets[label+":"+strings.ToLower(crand)] = secret
+		added++
 	}
+	return added
 }

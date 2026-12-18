@@ -74,6 +74,7 @@ func feedH2Until(t *testing.T, client, server []byte, ready func([]*Flow) bool) 
 		latest[f.ID] = &snap
 	}}
 	s := &tcpStream{
+		transport:  transportClassifier{kind: transportTLS},
 		lt:         lt,
 		connID:     "7",
 		serverHost: "203.0.113.5",

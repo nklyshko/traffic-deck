@@ -106,15 +106,19 @@ func (g *classicGuard) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) {
 // ngGuard sits under pcapgo's pcapng reader and hands it one whole, checked block at a
 // time. A block longer than maxBlockBytes, or a packet block whose captured length does not
 // fit inside it, ends the stream at that block boundary. Bytes pass through unchanged.
+// When onDSB is set, complete Decryption Secrets Blocks are forwarded to it as they pass.
 type ngGuard struct {
-	r    *bufio.Reader
-	bo   binary.ByteOrder
-	buf  []byte // the current block, not yet handed out
-	err  error  // returned once buf is drained
-	done bool
+	r     *bufio.Reader
+	bo    binary.ByteOrder
+	buf   []byte // the current block, not yet handed out
+	err   error  // returned once buf is drained
+	done  bool
+	onDSB func(secretsType uint32, data []byte)
 }
 
-func newNgGuard(r *bufio.Reader) *ngGuard { return &ngGuard{r: r, bo: binary.LittleEndian} }
+func newNgGuard(r *bufio.Reader, onDSB func(secretsType uint32, data []byte)) *ngGuard {
+	return &ngGuard{r: r, bo: binary.LittleEndian, onDSB: onDSB}
+}
 
 func (g *ngGuard) Read(p []byte) (int, error) {
 	for len(g.buf) == 0 {
@@ -136,8 +140,10 @@ func (g *ngGuard) Read(p []byte) (int, error) {
 // length — the obsolete Packet Block and the Enhanced Packet Block. pcapgo allocates the
 // captured length for these.
 const (
-	ngObsoletePacket = 2
-	ngEnhancedPacket = 6
+	ngObsoletePacket    = 2
+	ngEnhancedPacket    = 6
+	ngDecryptionSecrets = 0x0000000A
+	dsbSecretsTypeTLS   = 0x544c534b // "TLSK" (TLS Key Log) in section byte order
 )
 
 func (g *ngGuard) nextBlock() ([]byte, error) {
@@ -182,7 +188,97 @@ func (g *ngGuard) nextBlock() ([]byte, error) {
 	if err != nil {
 		return block[:n], err // a block cut short: let pcapgo see the truncation
 	}
+	if typ == ngDecryptionSecrets && g.onDSB != nil {
+		if stype, payload, ok := parseDSBBlock(block, g.bo); ok {
+			g.onDSB(stype, payload)
+		}
+	}
 	return block, nil
+}
+
+// parseDSBBlock extracts the secrets type and unpadded payload from a complete pcapng
+// Decryption Secrets Block (type 0x0000000A): header (8), secrets type (4), secrets
+// length (4), secrets data (secretsLen), padding/options, trailing block length (4).
+func parseDSBBlock(block []byte, bo binary.ByteOrder) (secretsType uint32, payload []byte, ok bool) {
+	if len(block) < 20 {
+		return 0, nil, false
+	}
+	secretsType = bo.Uint32(block[8:12])
+	secretsLen := bo.Uint32(block[12:16])
+	if uint64(16)+uint64(secretsLen)+4 > uint64(len(block)) {
+		return 0, nil, false
+	}
+	return secretsType, block[16 : 16+secretsLen], true
+}
+
+// prescanPcapngDSB scans a seekable pcapng stream for Decryption Secrets Blocks and
+// rewinds to the starting offset. This ensures secrets embedded after packets (as
+// Wireshark may write when saving captures) are loaded before packet 1 is decoded,
+// without loading non-DSB packet payloads into memory.
+func prescanPcapngDSB(rs io.ReadSeeker, onDSB func(secretsType uint32, data []byte)) {
+	if onDSB == nil {
+		return
+	}
+	start, err := rs.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return
+	}
+	defer func() { _, _ = rs.Seek(start, io.SeekStart) }()
+
+	var hdr [8]byte
+	if _, err := io.ReadFull(rs, hdr[:]); err != nil {
+		return
+	}
+	// pcapng starts with a Section Header Block (0x0A0D0D0A, byte-order independent).
+	if hdr[0] != 0x0A || hdr[1] != 0x0D || hdr[2] != 0x0D || hdr[3] != 0x0A {
+		return
+	}
+	if _, err := rs.Seek(start, io.SeekStart); err != nil {
+		return
+	}
+
+	var bo binary.ByteOrder = binary.LittleEndian
+	for {
+		if _, err := io.ReadFull(rs, hdr[:]); err != nil {
+			return
+		}
+		typ := bo.Uint32(hdr[0:4])
+		consumed := int64(8)
+		if typ == blockSectionHeader {
+			var magic [4]byte
+			if _, err := io.ReadFull(rs, magic[:]); err != nil {
+				return
+			}
+			consumed += 4
+			switch {
+			case binary.BigEndian.Uint32(magic[:]) == sectionByteOrderMagic:
+				bo = binary.BigEndian
+			case binary.LittleEndian.Uint32(magic[:]) == sectionByteOrderMagic:
+				bo = binary.LittleEndian
+			default:
+				return
+			}
+		}
+		total := bo.Uint32(hdr[4:8])
+		if total < 12 || total > maxBlockBytes || int64(total) < consumed {
+			return
+		}
+		rem := int64(total) - consumed
+		if typ == ngDecryptionSecrets {
+			block := make([]byte, total)
+			copy(block[:8], hdr[:])
+			if _, err := io.ReadFull(rs, block[8:]); err != nil {
+				return
+			}
+			if stype, payload, ok := parseDSBBlock(block, bo); ok {
+				onDSB(stype, payload)
+			}
+			continue
+		}
+		if _, err := rs.Seek(rem, io.SeekCurrent); err != nil {
+			return
+		}
+	}
 }
 
 func (g *ngGuard) stop(format string, args ...any) ([]byte, error) {

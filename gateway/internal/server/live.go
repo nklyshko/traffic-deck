@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,7 @@ type liveSession struct {
 	// undecoded is the index of connections that ended without a flow, held until close
 	// (and readable meanwhile): a few small records per connection, nothing worth a flush.
 	undecoded []*decode.UndecodedConn
+	isolated  bool // capture.isolated == "true": also record undecoded connections as hidden flows
 	order     []string
 	subs      map[int]*flowSub
 	nextID    int
@@ -133,13 +135,14 @@ func (h *liveHub) liveFlowCount(sessionID string) (int, bool) {
 // whole capture — reassembling TCP/QUIC, decrypting TLS from the growing key-log, and
 // framing HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and custom raw-TCP protocols, plaintext or
 // TLS — with no tshark. Its flows are persisted as they settle and on close.
-func (h *liveHub) start(sessionID, keylogPath string) {
+func (h *liveHub) start(sessionID, keylogPath string, isolated bool) {
 	pr, pw := io.Pipe()
 	ls := &liveSession{
 		pw:        pw,
 		done:      make(chan struct{}),
 		flows:     map[string]*trafficv1.Flow{},
 		dflows:    map[string]*decode.Flow{},
+		isolated:  isolated,
 		subs:      map[int]*flowSub{},
 		msgSubs:   map[int]chan *trafficv1.Message{},
 		sessionID: sessionID,
@@ -433,8 +436,73 @@ func (ls *liveSession) onFlow(f *decode.Flow, isNew bool) {
 
 func (ls *liveSession) onUndecoded(u *decode.UndecodedConn) {
 	ls.mu.Lock()
-	defer ls.mu.Unlock()
 	ls.undecoded = append(ls.undecoded, u)
+	isolated := ls.isolated
+	ls.mu.Unlock()
+	if isolated && u.Reason != decode.UndecodedDecoderFailed {
+		ls.onFlow(undecodedToFlow(u), true)
+	}
+}
+
+func undecodedToFlow(u *decode.UndecodedConn) *decode.Flow {
+	proto := "TCP"
+	switch {
+	case strings.HasPrefix(u.ConnectionID, "quic:"):
+		proto = "QUIC"
+	case u.Transport == "udp":
+		proto = "UDP"
+	}
+	outcome := u.Reason
+	if outcome == decode.UndecodedNotQUIC {
+		outcome = "udp_undecoded"
+	}
+	errMsg := u.Detail
+	if errMsg == "" {
+		switch u.Reason {
+		case decode.UndecodedNoKey:
+			errMsg = "no TLS key-log secret for its handshake"
+		case decode.UndecodedHandshake:
+			errMsg = "TLS handshake did not complete in the capture"
+		case decode.UndecodedUnsupported:
+			errMsg = "unsupported TLS version or cipher suite"
+		case decode.UndecodedUnparsed:
+			errMsg = "no protocol parser recognised the decrypted bytes"
+		case decode.UndecodedNotQUIC:
+			errMsg = "UDP traffic that is not QUIC"
+		default:
+			errMsg = u.Reason
+		}
+	}
+	authority, hostSource := u.Server, "ip"
+	md := map[string]string{
+		filter.ConnOutcomeKey: outcome,
+		connBytesUpKey:        strconv.FormatUint(u.BytesUp, 10),
+		connBytesDownKey:      strconv.FormatUint(u.BytesDown, 10),
+	}
+	if u.SNI != "" {
+		authority, hostSource = u.SNI, "sni"
+		md[tlsSNIKey] = u.SNI
+	}
+	md[hostnameSourceKey] = hostSource
+	var dur uint64
+	if u.LastTSMicros > u.FirstTSMicros {
+		dur = uint64(u.LastTSMicros - u.FirstTSMicros)
+	}
+	return &decode.Flow{
+		ID:             "undecoded-" + u.ConnectionID,
+		TSUnixMicros:   u.FirstTSMicros,
+		DurationMicros: dur,
+		Protocol:       proto,
+		Authority:      authority,
+		SrcAddr:        u.Client,
+		DstAddr:        u.Server,
+		ConnectionID:   u.ConnectionID,
+		JA4:            u.JA4,
+		RequestBytes:   u.BytesUp,
+		Error:          errMsg,
+		Metadata:       md,
+		BodyDone:       true,
+	}
 }
 
 // undecodedSnapshot is the undecoded index so far, less the connections a per-process
@@ -472,7 +540,7 @@ func (ls *liveSession) publishMessage(pm *trafficv1.Message) {
 	// (the decode paths bump this on the Flow; the pushed path publishes messages
 	// separately, so bump it here) and re-publish the flow as an update.
 	if f := ls.flows[pm.GetFlowId()]; f != nil {
-		f.Websocket = true
+		f.HasMessages = true
 		f.MessageCount++
 		ls.markDirtyLocked(pm.GetFlowId())
 		ev := &trafficv1.FlowEvent{Event: &trafficv1.FlowEvent_FlowUpdated{FlowUpdated: f}}
@@ -533,7 +601,7 @@ func (ls *liveSession) publish(pf *trafficv1.Flow, isNew bool) {
 		if old.MessageCount > pf.MessageCount {
 			pf.MessageCount = old.MessageCount
 		}
-		pf.Websocket = pf.Websocket || old.Websocket
+		pf.HasMessages = pf.HasMessages || old.HasMessages
 	}
 	ls.flows[pf.Id] = pf
 	ls.markDirtyLocked(pf.Id)
@@ -597,7 +665,7 @@ func flowToProto(f *decode.Flow) *trafficv1.Flow {
 		TlsDecrypted:     f.TLSDecrypted,
 		ConnectionId:     f.ConnectionID,
 		StreamId:         f.StreamID,
-		Websocket:        f.Websocket,
+		HasMessages:      f.HasMessages,
 		MessageCount:     f.MessageCount,
 		Error:            f.Error,
 		DurationMicros:   f.DurationMicros,
@@ -645,8 +713,9 @@ func wsMsgToProto(m *decode.Message) *trafficv1.Message {
 	}
 	if len(m.Payload) > 0 {
 		pm.Payload = &trafficv1.Body{
-			Size:    uint64(len(m.Payload)),
-			Content: &trafficv1.Body_Inline{Inline: m.Payload},
+			Size:        uint64(len(m.Payload)),
+			ContentType: m.ContentType,
+			Content:     &trafficv1.Body_Inline{Inline: m.Payload},
 		}
 	}
 	if len(m.Raw) > 0 {

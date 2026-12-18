@@ -250,7 +250,7 @@ class CaptureWizardScreen(ModalScreen[str | None]):
 
     _POLL_SECONDS = 2.0  # how often to re-check a source that's still provisioning
 
-    _BOOL_CHOICES = [("Yes", "true"), ("No", "")]
+    _BOOL_CHOICES = [("Yes", "true"), ("No", "false")]
 
     def __init__(self, source: str, label: str) -> None:
         super().__init__()
@@ -320,7 +320,7 @@ class CaptureWizardScreen(ModalScreen[str | None]):
         if p.type == cpb.PARAM_TYPE_CHOICE and p.choices:
             await self._mount_choice(step, [(c.label or c.value, c.value) for c in p.choices], p.default)
         elif p.type == cpb.PARAM_TYPE_BOOL:
-            await self._mount_choice(step, self._BOOL_CHOICES, "true" if p.default == "true" else "")
+            await self._mount_choice(step, self._BOOL_CHOICES, "true" if p.default == "true" else "false")
         else:
             inp = Input(value=p.default, id="wizard-input")
             await step.mount(inp)
@@ -346,10 +346,17 @@ class CaptureWizardScreen(ModalScreen[str | None]):
         inp.focus()
 
     def _commit(self, key: str, value: str) -> None:
-        if value != "":
+        param = self._current
+        if value != "" or (
+            param is not None
+            and not param.required
+            and param.type in (cpb.PARAM_TYPE_STRING, cpb.PARAM_TYPE_PATH)
+        ):
+            # Preserve explicit empty strings for cleared optional text/path fields so
+            # sources can distinguish an intentional clear from an unanswered parameter.
             self._params[key] = value
         else:
-            self._params.pop(key, None)  # a cleared optional field
+            self._params.pop(key, None)
         self._answered.append(key)
         self._current = None
         self._advance()
@@ -793,7 +800,7 @@ class SessionsScreen(Screen):
     @work(exclusive=True)
     async def action_import_capture(self) -> None:
         """Import a pre-captured pcap (+ optional key.log), decoding it on the gateway with a
-        chosen batch decoder — tshark or the native Go pipeline (ADR-0009). The paths resolve
+        chosen batch decode engine — tshark or the native Go pipeline (ADR-0009). The paths resolve
         on the gateway host, which is the local host under one-command mode."""
         pcap = await self.app.push_screen_wait(TextPrompt("Import pcap — path (.pcap):"))
         if pcap is None or not pcap.strip():
@@ -802,7 +809,7 @@ class SessionsScreen(Screen):
             TextPrompt("NSS key.log path (optional; ↵ to skip):"))
         if keylog is None:
             return
-        engine = await self.app.push_screen_wait(SelectPrompt("Decoder", [
+        engine = await self.app.push_screen_wait(SelectPrompt("Decode engine", [
             ("tshark", Text("tshark — full-fidelity bodies + dissectors")),
             ("native", Text("native — in-process Go pipeline, fingerprints, no tshark")),
         ]))
@@ -1852,10 +1859,10 @@ class SessionPane(AnnotatableTable, Vertical):
         if fid is None:
             return
         f = self.flows.get(fid)
-        if not (f and f.websocket):
-            self.notify("not a WebSocket flow", severity="warning")
+        if not (f and f.has_messages):
+            self.notify("no messages on this flow", severity="warning")
             return
-        self.app.push_screen(MessagesScreen(self.session_id, fid))
+        self.app.push_screen(MessagesScreen(self.session_id, fid, flow_error=f.error))
 
     @work(exclusive=True, group="wireshark")
     async def action_wireshark(self) -> None:
@@ -2078,10 +2085,10 @@ class FlowDetailScreen(Screen):
         self.query_one("#body", Static).update(self._format_flow(f))
 
     def action_messages(self) -> None:
-        if not (self._flow and self._flow.websocket):
-            self.notify("not a WebSocket flow", severity="warning")
+        if not (self._flow and self._flow.has_messages):
+            self.notify("no messages on this flow", severity="warning")
             return
-        self.app.push_screen(MessagesScreen(self.session_id, self.flow_id))
+        self.app.push_screen(MessagesScreen(self.session_id, self.flow_id, flow_error=self._flow.error))
 
     @work(exclusive=True, group="wireshark")
     async def action_wireshark(self) -> None:
@@ -2559,10 +2566,11 @@ class MessagesScreen(AnnotatableTable, Screen):
         Binding("q", "quit", "Quit"),
     ]
 
-    def __init__(self, session_id: str, flow_id: str) -> None:
+    def __init__(self, session_id: str, flow_id: str, flow_error: str = "") -> None:
         super().__init__()
         self.session_id = session_id
         self.flow_id = flow_id
+        self._flow_error = flow_error
         self._msgs: dict[str, object] = {}
         self._rows: set[str] = set()
         self._cols: list = []
@@ -2583,6 +2591,11 @@ class MessagesScreen(AnnotatableTable, Screen):
 
     def compose(self) -> ComposeResult:
         yield Header()
+        if self._flow_error:
+            yield Static(
+                Content.from_markup("[b red]⚠ $e[/b red] — remaining frames shown raw", e=self._flow_error),
+                id="msg-flow-error",
+            )
         yield Input(id="filter", placeholder="filter: ~b subscribe  ~op text  ~from client  (f focus, Enter apply)")
         table = NavDataTable(id="msgs", cursor_type="row", zebra_stripes=True)
         self._cols = table.add_columns("", "Time", "Dir", "Opcode", "Len", "Preview")
@@ -3181,7 +3194,8 @@ class ServicesScreen(Screen):
             return
         confirmed = await self.app.push_screen_wait(ConfirmScreen(
             "Restart the decoder host? Active decoder connections will fail. "
-            "The prepared environment stays the same; dependencies are not synced."))
+            "Restart selects the active prepared environment for this TrafficDeck version "
+            "without syncing dependencies."))
         if confirmed and not self._busy:
             self.load_decoders(reload=True, restart=True)
 

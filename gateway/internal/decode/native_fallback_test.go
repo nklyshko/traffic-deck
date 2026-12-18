@@ -25,7 +25,7 @@ func TestNativeStreamResults(t *testing.T) {
 		{"custom MAX request", []decoders.Turn{{FromClient: true, Data: []byte{10, 0, 0, 1, 0, 6, 0, 0, 0, 0}}}, nativeNotRecognized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := nativeStreamResult(tc.turns); got != tc.want {
+			if got, _ := nativeStreamResult(tc.turns); got != tc.want {
 				t.Fatalf("result=%v want %v", got, tc.want)
 			}
 		})

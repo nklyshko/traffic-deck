@@ -149,7 +149,7 @@ func (s *tcpStream) feedSocks(fromClient bool, data []byte) {
 		case socksNotSocks:
 			req, resp := h.req, h.resp
 			s.socks = nil
-			s.sniffed = false // re-sniff: route() classifies the connection from scratch
+			s.resetSniff()
 			s.route(true, req)
 			s.route(false, resp)
 			return
@@ -389,8 +389,7 @@ func (s *tcpStream) establishSocks(h *socksHandshake) {
 	}
 	leftClient, leftServer := h.req, h.resp
 	s.socks = nil
-	s.sniffed, s.decided, s.plaintext = false, false, false
-	s.preBuf, s.peek, s.serverPeek, s.preBytes = nil, nil, nil, 0
+	s.resetSniff()
 	s.route(true, leftClient)  // the tunnelled client bytes (typically a TLS ClientHello)
 	s.route(false, leftServer) // and any server bytes already past the reply
 }

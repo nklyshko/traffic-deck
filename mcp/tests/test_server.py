@@ -330,11 +330,11 @@ def test_search_criteria_are_escaped_as_literal_substrings():
     assert len(f.split()) == 4  # the gateway splits on whitespace: still two terms
 
 
-def test_websocket_is_matched_on_the_page_the_gateway_returns():
-    ws, plain = _flow(websocket=True), _flow(websocket=False)
-    assert S._matches_post(ws, websocket=True) and not S._matches_post(plain, websocket=True)
-    assert S._matches_post(plain, websocket=False) and not S._matches_post(ws, websocket=False)
-    assert S._matches_post(ws) and S._matches_post(plain)  # tri-state: None = either
+def test_has_messages_is_matched_on_the_page_the_gateway_returns():
+    msg_flow, plain = _flow(has_messages=True), _flow(has_messages=False)
+    assert S._matches_post(msg_flow, has_messages=True) and not S._matches_post(plain, has_messages=True)
+    assert S._matches_post(plain, has_messages=False) and not S._matches_post(msg_flow, has_messages=False)
+    assert S._matches_post(msg_flow) and S._matches_post(plain)  # tri-state: None = either
 
 
 # --- status sets ----------------------------------------------------------
@@ -456,12 +456,12 @@ def test_timeline_row_relative_time():
 
 
 def test_timeline_row_unstamped_flow_has_null_time():
-    f = _flow(id="ws", authority="h", websocket=True, message_count=70,
+    f = _flow(id="ws", authority="h", has_messages=True, message_count=70,
               protocol="MAX", ts_unix_micros=0)
     row = S._timeline_row(0, f, 0)
     assert row["t_ms"] is None
-    assert row["method"] == "WS"         # falls back to WS marker
-    assert row["websocket"] is True and row["message_count"] == 70
+    assert row["method"] == "MSG"        # falls back to message-stream marker
+    assert row["has_messages"] is True and row["message_count"] == 70
 
 
 # --- serialization helpers ------------------------------------------------

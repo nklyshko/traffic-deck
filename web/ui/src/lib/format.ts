@@ -102,8 +102,13 @@ const HIDDEN: Record<string, string> = {
   dns: 'DNS lookup',
   proxy_tunnel: 'proxy tunnel',
   tls_rejected: 'the client rejected the TLS handshake (certificate pinned?)',
+  upstream_tls_failed: 'upstream TLS handshake failed (untrusted CA?)',
   no_request: 'connection closed before any request',
   udp_undecoded: 'UDP no decoder reads',
+  no_key: 'no TLS key-log secret for its handshake',
+  handshake_incomplete: 'TLS handshake did not complete in the capture',
+  unsupported: 'unsupported TLS version or cipher suite',
+  unparsed: 'no protocol parser recognised the decrypted bytes',
 }
 
 /** Why the gateway hides a flow by default, in words, or null when it does not. The gateway

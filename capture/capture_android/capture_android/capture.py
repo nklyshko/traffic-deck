@@ -20,7 +20,7 @@ from typing import Callable, Sequence
 import frida
 import grpc
 
-from capture_android.adb import AdbClient, nflog_rules
+from capture_android.adb import AdbClient, nflog_rules, package_pids
 from capture_android.frida_server import frida_device
 from capture_sdk.proto import common_pb2 as cp
 from capture_sdk.proto import ingest_pb2 as ip
@@ -108,6 +108,7 @@ def run_capture(
     # a bundle read back a week later otherwise says nothing about which app it recorded
     # under which uid. Strings for a person reading them, nothing parses them back.
     md = {mk.VIEWER_COLUMNS: PCAP_VIEWER_COLUMNS,
+          mk.CAPTURE_ISOLATED: "true",
           mk.ANDROID_PACKAGE: package, mk.ANDROID_UID: str(uid),
           mk.ANDROID_SCRIPTS: str(1 + len(extra_scripts))}
     if url:
@@ -127,7 +128,7 @@ def run_capture(
 
     add_rules, teardown_rules = nflog_rules(uid, mark, nflog_group)
     keys = {"n": 0}
-    tcpdump = rt = ut = pid = None
+    tcpdump = rt = ut = pid = device = on_child_added = None
     ack: dict = {}
     result: CaptureResult | None = None
     # Everything after the NFLOG rules go in: a try/finally so the rules + tcpdump are
@@ -159,6 +160,7 @@ def run_capture(
 
             # Frida: hook the app's (and its <pkg>:child processes') TLS for the key.log.
             device = frida_device(adb.serial)
+            hook_lock = threading.Lock()
             hooked: set[int] = set()
             sessions: list = []
 
@@ -174,21 +176,51 @@ def run_capture(
                     log(f"[frida-error] {message.get('description')}")
 
             def hook(target_pid: int) -> None:
-                if target_pid in hooked:
-                    return
-                hooked.add(target_pid)
-                s = device.attach(target_pid)
-                for src in scripts:
-                    sc = s.create_script(src)
-                    sc.on("message", on_message)
-                    sc.load()
-                    sessions.append((s, sc))
+                with hook_lock:
+                    if target_pid in hooked:
+                        return
+                    hooked.add(target_pid)
+                try:
+                    s = device.attach(target_pid)
+                    try:
+                        s.enable_child_gating()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    loaded = []
+                    for src in scripts:
+                        sc = s.create_script(src)
+                        sc.on("message", on_message)
+                        sc.load()
+                        loaded.append((s, sc))
+                    with hook_lock:
+                        sessions.extend(loaded)
+                except Exception:
+                    with hook_lock:
+                        hooked.discard(target_pid)
+                    raise
 
-            def belongs(name: str) -> bool:
-                return name == package or name.startswith(package + ":")
+            def on_child_added(child) -> None:
+                # Child gating pauses forked children before their first instruction so we
+                # hook TLS before any handshake; always resume so no process is left frozen.
+                try:
+                    if not stop.is_set():
+                        hook(child.pid)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[frida] child {child.pid} hook failed: {exc}")
+                finally:
+                    try:
+                        device.resume(child.pid)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            device.on("child-added", on_child_added)
 
             if attach:
-                hook(device.get_process(package).pid)
+                target_pids = package_pids(adb, package)
+                if not target_pids:
+                    target_pids = [device.get_process(package).pid]
+                for target_pid in target_pids:
+                    hook(target_pid)
             else:
                 pid = device.spawn([package])
                 hook(pid)  # hook the main process before it runs
@@ -204,14 +236,15 @@ def run_capture(
                     f"-d {shlex.quote(url)} {shlex.quote(package)}")
 
             def watch_children() -> None:
+                # Fallback for Android :service processes spawned via Zygote (not direct
+                # fork() children of the app, so child-gating does not intercept them).
                 while not stop.is_set():
                     try:
-                        for p in device.enumerate_processes():
-                            if belongs(p.name):
-                                hook(p.pid)
+                        for child_pid in package_pids(adb, package):
+                            hook(child_pid)
                     except Exception:  # noqa: BLE001
                         pass
-                    time.sleep(0.5)
+                    stop.wait(0.5)
             threading.Thread(target=watch_children, daemon=True).start()
 
             log(f"capturing {package}" + (f" (auto-stop in {duration:g}s)" if duration else " (Ctrl-C to stop)"))
@@ -227,6 +260,11 @@ def run_capture(
         finally:
             # Fast teardown first: stop frida + tcpdump and remove the NFLOG rules so
             # nothing keeps recording, even if a second Ctrl-C aborts the drain below.
+            if device is not None and on_child_added is not None:
+                try:
+                    device.off("child-added", on_child_added)
+                except Exception:  # noqa: BLE001
+                    pass
             if pid is not None:
                 try:
                     frida_device(adb.serial).kill(pid)

@@ -12,6 +12,8 @@ def test_known_values_read_as_what_they_mean():
     assert (p.label, p.value, p.short) == ("Hostname from", "the Host header", "Host header")
     assert pretty("hostname.source", "dns").short == "DNS (inferred)"
     assert "pinned" in pretty("conn.outcome", "tls_rejected").value
+    assert pretty("conn.outcome", "upstream_tls_failed").short == "upstream TLS failed"
+    assert pretty("conn.outcome", "no_key").short == "no TLS key"
     assert pretty("dns.rcode", "NXDOMAIN").short == "no such name"
 
 

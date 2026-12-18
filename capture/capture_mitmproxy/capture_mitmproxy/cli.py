@@ -26,7 +26,7 @@ from pathlib import Path
 from capture_sdk import prompt
 from capture_sdk.state import Store
 
-from capture_mitmproxy.launch import mitmdump
+from capture_mitmproxy.launch import mitmdump, upstream_tls_args
 
 # The modes offered by the interactive selector (label shown, value passed to mitmdump).
 # --mode still accepts any mitmproxy mode (transparent, local, ...) for power users.
@@ -127,13 +127,30 @@ def _interactive() -> None:
                          "connects to (omit to choose interactively from local interfaces)")
     ap.add_argument("--gateway", default=os.environ.get("GATEWAY_ADDR", "127.0.0.1:7331"),
                     help="gateway address (default 127.0.0.1:7331)")
+    ap.add_argument("--ssl-insecure", action=argparse.BooleanOptionalAction, default=None,
+                    help="skip upstream server TLS certificate verification (default: enabled; "
+                         "use --no-ssl-insecure to verify)")
+    ap.add_argument("--upstream-ca", default=None,
+                    help="PEM file of trusted upstream CA certificates (used with --no-ssl-insecure)")
     ap.add_argument("passthrough", nargs="*",
                     help="extra args forwarded to mitmdump (use `--` to separate)")
     args = ap.parse_args()
 
     args.mode = args.mode or _choose_mode(store)
+    # Intentionally default to skipping upstream TLS verification: target apps commonly
+    # talk to servers with self-signed or private-CA certs that should still be captured
+    # out of the box. Pass --no-ssl-insecure (optionally with --upstream-ca) to verify.
+    ssl_insecure = bool(store.get("ssl_insecure", True)) if args.ssl_insecure is None else args.ssl_insecure
+    if args.upstream_ca is not None:
+        upstream_ca = args.upstream_ca
+    else:
+        remembered_ca = str(store.get("upstream_ca", "") or "")
+        upstream_ca = remembered_ca if remembered_ca and Path(remembered_ca).is_file() else ""
     store.remember("mode", args.mode)
     store.remember("listen_port", args.listen_port)
+    store.remember("ssl_insecure", ssl_insecure)
+    if args.upstream_ca is not None:
+        store.remember("upstream_ca", upstream_ca)
 
     addon = Path(__file__).resolve().parent / "addon.py"
     cmd = [mitmdump(), "-s", str(addon), "--mode", args.mode,
@@ -147,6 +164,7 @@ def _interactive() -> None:
             cmd += ["--listen-host", host]
     elif args.listen_host:
         cmd += ["--listen-host", args.listen_host]
+    cmd += upstream_tls_args(ssl_insecure, upstream_ca)
     cmd += args.passthrough
 
     env = dict(os.environ, GATEWAY_ADDR=args.gateway, CAPTURE_LABEL=args.label)

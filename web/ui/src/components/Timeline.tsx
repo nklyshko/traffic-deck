@@ -225,6 +225,7 @@ export function TimelineModal({ session, sessionLabel, flow, picks, onTogglePick
         <ResetColumns onReset={() => { setOverrides({}); setWidths({}) }} />
       </Popover>
     </>}>
+      {flow.error && <div className="px-3 pt-2"><Banner singleLine>{flow.error} — remaining frames shown raw</Banner></div>}
       {hints.map((h, i) => <div key={i} className="px-3 py-1 tint tone-amber text-11">{h}</div>)}
       {lost && <div className="p-2"><Banner>stream lost — reopen the timeline to resync</Banner></div>}
       <div className="flex flex-1 min-h-0">

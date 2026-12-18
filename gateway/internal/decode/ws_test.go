@@ -37,8 +37,8 @@ func TestStitchWebsocket(t *testing.T) {
 		"websocket.opcode": {"2"}, "websocket.payload": {hexOf("world")},
 	})
 
-	if len(ds.Flows) != 1 || !ds.Flows[0].Websocket {
-		t.Fatalf("want 1 websocket flow, got %d (ws=%v)", len(ds.Flows), ds.Flows[0].Websocket)
+	if len(ds.Flows) != 1 || !ds.Flows[0].HasMessages {
+		t.Fatalf("want 1 websocket flow, got %d (has_messages=%v)", len(ds.Flows), ds.Flows[0].HasMessages)
 	}
 	if len(ds.Messages) != 2 {
 		t.Fatalf("want 2 messages, got %d", len(ds.Messages))
@@ -85,7 +85,7 @@ func TestStitchWebsocketLiveEmit(t *testing.T) {
 	if got := ds.Flows[0].MessageCount; got != 2 {
 		t.Fatalf("MessageCount = %d, want 2", got)
 	}
-	if !ds.Flows[0].Websocket {
+	if !ds.Flows[0].HasMessages {
 		t.Fatal("flow not marked websocket")
 	}
 	if emitted[0].FlowID != ds.Flows[0].ID {

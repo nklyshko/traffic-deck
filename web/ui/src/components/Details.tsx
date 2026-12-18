@@ -185,7 +185,7 @@ function MetaTab({ f }: { f: Flow }) {
     ['connection', f.connectionId && [f.connectionId, f.streamId && `stream ${f.streamId}`].filter(Boolean).join(' · ')],
     ['protocol', f.protocol], ['TLS decrypted', f.tlsDecrypted ? 'yes' : 'no'],
     ['proxy', f.proxy?.addr ? `${f.proxy.addr}${f.proxy.type ? ` (${f.proxy.type})` : ''}` : undefined],
-    ['WebSocket frames', f.websocket ? String(num(f.messageCount)) : undefined],
+    ['messages', f.hasMessages ? String(num(f.messageCount)) : undefined],
     ['error', f.error],
   ]
   const fingerprint: Row[] = [
@@ -405,7 +405,7 @@ function Footer({ flow, session, onOpenMessages }: { flow: Flow; session: string
         <Button size="sm" icon={<Copy size={rem(12)} />} className="font-mono" onClick={() => void curl()}>curl</Button>
         <Button size="sm" icon={<Download size={rem(12)} />} onClick={() => void raw()}>Raw</Button>
         <Button size="sm" tooltip="Open the flow's packets in Wireshark, on this machine" onClick={() => void wireshark()}>Wireshark</Button>
-        {flow.websocket && <Button size="sm" onClick={onOpenMessages}>Messages ({num(flow.messageCount)})</Button>}
+        {flow.hasMessages && <Button size="sm" onClick={onOpenMessages}>Messages ({num(flow.messageCount)})</Button>}
       </div>
     </div>
   )

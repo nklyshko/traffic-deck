@@ -179,3 +179,126 @@ def test_a_regular_proxy_tunnel_that_carried_nothing_names_its_connect_target():
     (pf,) = _pushed(p)
     assert (pf.authority, pf.dst_addr) == ("quiet.example:443", "quiet.example:443")
     assert pf.metadata["conn.outcome"] == "no_request"
+
+
+def test_failed_server_tls_on_raw_tcp_closes_cleanly_without_ssl_error():
+    """Regression for mitmproxy 12.x crash: when server TLS fails (e.g. untrusted
+    upstream CA like Russian Trusted Root CA) after TCP connect, TCPLayer would
+    otherwise relay client bytes into the dead ServerTLSLayer and raise
+    OpenSSL.SSL.Error: []."""
+    import time
+    from OpenSSL import SSL
+    from mitmproxy import options
+    from mitmproxy.connection import ConnectionState
+    from mitmproxy.proxy import commands, context, events, layer as proxy_layer, tunnel
+    from mitmproxy.proxy.layers import tcp as tcp_layer, tls as tls_layer
+
+    p = _pusher()
+    opts = options.Options()
+    client = _wireguard_client(dst=("155.212.204.150", 443), sni="api2.oneme.ru")
+    server = tflow.tserver_conn()
+    server.address = ("155.212.204.150", 443)
+    server.sni = "api2.oneme.ru"
+    server.tls = True
+    server.timestamp_start = time.time()
+    server.timestamp_tls_setup = None
+    server.state = ConnectionState.CLOSED
+    server.error = "Certificate verify failed: unable to get local issuer certificate"
+
+    ctx = context.Context(client, opts)
+    ctx.server = server
+
+    stl = tls_layer.ServerTLSLayer(ctx)
+    cctx = SSL.Context(SSL.TLS_CLIENT_METHOD)
+    stl.tls = SSL.Connection(cctx, None)
+    stl.tls.set_connect_state()
+    try:
+        stl.tls.do_handshake()
+    except SSL.WantReadError:
+        pass
+    stl.tls.bio_write(b"NOT TLS AT ALL!!!!!!!!")
+    try:
+        stl.tls.do_handshake()
+    except SSL.Error:
+        pass
+    stl.tunnel_state = tunnel.TunnelState.CLOSED
+
+    nl = proxy_layer.NextLayer(ctx, ask_on_start=False)
+    nl.layer = tcp_layer.TCPLayer(ctx)
+    nl.data_client = lambda: b"\x0a\x00\x00\x01\x00\x06"
+    p.next_layer(nl)
+
+    stl.child_layer = nl.layer
+    closed_client = False
+    pending = list(stl.child_layer.handle_event(events.Start()))
+    while pending:
+        cmd = pending.pop(0)
+        if isinstance(cmd, tcp_layer.TcpStartHook):
+            asyncio.run(p.tcp_start(cmd.flow))
+            pending.extend(stl.child_layer.handle_event(events.HookCompleted(cmd)))
+        elif isinstance(cmd, tcp_layer.TcpErrorHook):
+            asyncio.run(p.tcp_error(cmd.flow))
+            pending.extend(stl.child_layer.handle_event(events.HookCompleted(cmd)))
+        elif isinstance(cmd, commands.CloseConnection) and cmd.connection == client:
+            closed_client = True
+
+    # Client data arriving afterwards must not crash ServerTLSLayer.send_data.
+    for cmd in list(stl.handle_event(events.DataReceived(client, b"\x0a\x00\x00\x01\x00\x06"))):
+        if isinstance(cmd, commands.StartHook):
+            list(stl.handle_event(events.HookCompleted(cmd)))
+
+    assert closed_client
+    flows = _pushed(p)
+    assert any(
+        f.metadata.get("conn.outcome") == "upstream_tls_failed"
+        and "upstream TLS handshake failed" in f.error
+        and "unable to get local issuer certificate" in f.error
+        and "ssl_insecure" in f.error
+        for f in flows
+    )
+
+
+def test_tls_failed_server_records_hidden_outcome_without_duplicating_http_error():
+    from types import SimpleNamespace
+
+    p = _pusher()
+    client = _wireguard_client(dst=("155.212.204.150", 443), sni="api2.oneme.ru")
+    server = tflow.tserver_conn()
+    server.address = ("155.212.204.150", 443)
+    server.error = "Certificate verify failed: unable to get local issuer certificate"
+    p.tls_failed_server(SimpleNamespace(context=SimpleNamespace(client=client), conn=server))
+    asyncio.run(p.client_disconnected(client))
+    (pf,) = _pushed(p)
+    assert pf.metadata["conn.outcome"] == "upstream_tls_failed"
+    assert "unable to get local issuer certificate" in pf.error
+    assert "ssl_insecure" in pf.error
+
+    from mitmproxy import flow as mflow
+
+    p2 = _pusher()
+    http_flow = tflow.tflow()
+    http_flow.error = mflow.Error("Certificate verify failed: self-signed certificate")
+    p2.tls_failed_server(SimpleNamespace(
+        context=SimpleNamespace(client=http_flow.client_conn),
+        conn=SimpleNamespace(address=("203.0.113.10", 443), error=http_flow.error.msg),
+    ))
+    asyncio.run(p2.error(http_flow))
+    asyncio.run(p2.client_disconnected(http_flow.client_conn))
+    assert len(_pushed(p2)) == 1
+
+
+def test_done_clears_session_id_so_late_hooks_do_not_push(monkeypatch):
+    from unittest.mock import MagicMock
+    from capture_mitmproxy import addon as addon_mod
+
+    p = GatewayPusher()
+    p.session_id = "sid-close"
+    stub = MagicMock()
+    p._stub = stub
+    monkeypatch.setattr(addon_mod.grpc, "insecure_channel", MagicMock())
+    monkeypatch.setattr(addon_mod.ig, "IngestServiceStub", lambda ch: MagicMock())
+
+    p.done()
+    assert p.session_id is None
+    asyncio.run(p.tcp_end(tflow.ttcpflow()))
+    stub.PushFlows.assert_not_called()

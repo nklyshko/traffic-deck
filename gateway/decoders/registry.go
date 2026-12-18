@@ -3,8 +3,11 @@ package decoders
 
 import (
 	"sort"
+	"strings"
 	"sync"
 )
+
+func ProtocolLabel(name string) string { return strings.ToUpper(name) }
 
 // Transport identifies the carrier after transport decryption/classification.
 type Transport uint8
@@ -14,7 +17,17 @@ const (
 	WS
 )
 
-type Name struct{ Name, Source string }
+const (
+	NameSourceSNI       = "sni"
+	NameSourceHost      = "host"
+	NameSourceAuthority = "authority"
+	NameSourceIP        = "ip"
+
+	WSFrameBinary = "binary"
+	WSFrameText   = "text"
+)
+
+type Name struct{ Value, Source string }
 type ConnMeta struct {
 	Transport        Transport
 	Names            []Name
@@ -25,11 +38,10 @@ type ConnMeta struct {
 	FirstClientBytes []byte
 }
 
-// SNI returns the first TLS SNI name carried in Names, or "".
 func (m ConnMeta) SNI() string {
 	for _, n := range m.Names {
-		if n.Source == "sni" {
-			return n.Name
+		if n.Source == NameSourceSNI {
+			return n.Value
 		}
 	}
 	return ""
@@ -66,7 +78,7 @@ func (d *Decoder) NewSession(meta ConnMeta) Session {
 func (d *Decoder) AcceptsFrame(frame string) bool {
 	frames := d.registration.Descriptor.WsFrames
 	if len(frames) == 0 {
-		return frame == "binary"
+		return frame == WSFrameBinary
 	}
 	for _, f := range frames {
 		if f == frame {
@@ -102,12 +114,13 @@ func All() []*Decoder {
 	return out
 }
 
-func Match(meta ConnMeta) []*Decoder {
-	var out []*Decoder
+// MatchFirst returns the first matching decoder in deterministic registry order
+// without evaluating later matchers, avoiding unnecessary remote match RPCs.
+func MatchFirst(meta ConnMeta) *Decoder {
 	for _, d := range All() {
 		if MatchesDescriptor(d.registration.Descriptor, meta, d.registration.MatchRPC) {
-			out = append(out, d)
+			return d
 		}
 	}
-	return out
+	return nil
 }

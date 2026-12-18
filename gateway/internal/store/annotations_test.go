@@ -201,7 +201,7 @@ func TestMessagesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get flow: %v", err)
 	}
-	if !f.Websocket || f.MessageCount != 2 {
-		t.Fatalf("flow ws=%v count=%d", f.Websocket, f.MessageCount)
+	if !f.HasMessages || f.MessageCount != 2 {
+		t.Fatalf("flow has_messages=%v count=%d", f.HasMessages, f.MessageCount)
 	}
 }

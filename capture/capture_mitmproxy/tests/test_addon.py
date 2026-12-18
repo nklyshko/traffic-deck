@@ -185,3 +185,38 @@ def test_a_cut_message_is_named_and_logged(monkeypatch, caplog):
     assert m.metadata["body.truncated"] == "payload"
     assert "payload cut" in caplog.text
     assert "body.truncated" not in _addon._message("f1", True, "binary", b"short", 0).metadata
+
+
+def test_running_records_upstream_tls_session_metadata(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    opened = []
+
+    class FakeStub:
+        async def OpenSession(self, req):
+            opened.append(req)
+            return SimpleNamespace(session_id="sid-1")
+
+    monkeypatch.setattr(_addon.grpc.aio, "insecure_channel", MagicMock())
+    monkeypatch.setattr(_addon.ig, "IngestServiceStub", lambda ch: FakeStub())
+
+    for insecure, ca, want_insecure in [(True, None, "true"), (False, "/tmp/ca.pem", "false")]:
+        opts = SimpleNamespace(
+            mode=["wireguard"],
+            listen_port=8888,
+            listen_host="",
+            ssl_insecure=insecure,
+            ssl_verify_upstream_trusted_ca=ca,
+        )
+        fake_ctx = SimpleNamespace(options=opts, log=SimpleNamespace(info=MagicMock()))
+        monkeypatch.setattr(_addon, "ctx", fake_ctx)
+        p = _addon.GatewayPusher()
+        asyncio.run(p.running())
+        md = dict(opened[-1].metadata)
+        assert md["mitmproxy.ssl_insecure"] == want_insecure
+        if ca:
+            assert md["mitmproxy.upstream_ca"] == ca
+        else:
+            assert "mitmproxy.upstream_ca" not in md

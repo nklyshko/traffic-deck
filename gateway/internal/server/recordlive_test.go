@@ -47,7 +47,7 @@ func TestPersistLiveFullBodies(t *testing.T) {
 	ls.onFlow(flow, false)      // response completes
 
 	f2 := uuid.NewString()
-	ls.onFlow(&decode.Flow{ID: f2, Authority: "ws.example.com", Protocol: "HTTP/1.1", Websocket: true}, true)
+	ls.onFlow(&decode.Flow{ID: f2, Authority: "ws.example.com", Protocol: "HTTP/1.1", HasMessages: true}, true)
 	ls.publishMessage(&trafficv1.Message{
 		Id: uuid.NewString(), FlowId: f2, Opcode: "text",
 		Payload: &trafficv1.Body{Size: 2, Content: &trafficv1.Body_Inline{Inline: []byte("hi")}},

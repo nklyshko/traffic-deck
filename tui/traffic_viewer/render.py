@@ -210,7 +210,10 @@ def status_cell(f) -> Text:
         style = "green"
     else:
         style = "white"
-    return Text(str(s), style=style)
+    t = Text(str(s), style=style)
+    if f.error:
+        t.append(" ⚠", style="bold yellow")
+    return t
 
 
 _H2_SETTINGS = {
@@ -305,7 +308,7 @@ def flags_cell(f, selected: bool) -> Text:
         t.append("💬 ", style="dim")
     if f.group_ids:
         t.append("⬡ ", style="blue")
-    if getattr(f, "websocket", False):
+    if getattr(f, "has_messages", False):
         t.append(f"⇅{f.message_count} ", style="bold magenta")
     if getattr(getattr(f, "proxy", None), "addr", ""):
         t.append("⇄ ", style="yellow")  # went through a proxy

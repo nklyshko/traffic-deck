@@ -71,6 +71,7 @@ type Conn struct {
 	suite12      *tls12Suite      // SSL 3.0 – TLS 1.2 suite (AEAD or CBC)
 	haveCH       bool
 	haveSH       bool
+	clientPostCH bool   // client sent a non-alert TLS record after ClientHello (not aborted pre-ServerHello)
 	unsupported  bool   // ServerHello seen but not a supported version/suite
 	unsupReason  string // human-readable reason, for diagnostics/logging
 
@@ -164,6 +165,12 @@ func (c *Conn) ready() bool { return c.clientRandom != nil && c.suite != nil }
 // for a connection whose handshake predates the capture or never got its ServerHello.
 func (c *Conn) HelloSeen() bool { return c.haveCH && c.haveSH }
 
+// ClientPostHello reports whether the client sent at least one non-alert TLS record after
+// ClientHello. False when the client closed/aborted before ServerHello arrived (e.g. a
+// cancelled speculative connection) or only sent a fatal alert — in which case no client
+// key-log secret can exist even if ServerHello arrived in flight.
+func (c *Conn) ClientPostHello() bool { return c.clientPostCH }
+
 // Keyed reports whether the key-log holds this connection's secret: the server traffic
 // secret for TLS 1.3, the master secret for SSL 3.0 – TLS 1.2. It tells a connection that
 // could not be decrypted from one that had nothing to decrypt.
@@ -197,6 +204,9 @@ func (c *Conn) drain(fromClient bool) bool {
 		}
 		header := ds.buf[:recHeaderLen]
 		frag := ds.buf[recHeaderLen : recHeaderLen+length]
+		if fromClient && c.haveCH && typ != ctAlert {
+			c.clientPostCH = true
+		}
 
 		// handle* return false when the record can't be processed yet (keys/ServerHello
 		// not available); leave it buffered and retry on a later Feed.

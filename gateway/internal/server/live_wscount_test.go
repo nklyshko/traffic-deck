@@ -18,7 +18,7 @@ func TestPublishPreservesAccumulatedMessageCount(t *testing.T) {
 	}
 
 	const fid = "ws-flow"
-	ls.publish(&trafficv1.Flow{Id: fid, Websocket: true}, true)
+	ls.publish(&trafficv1.Flow{Id: fid, HasMessages: true}, true)
 	for i := 0; i < 6; i++ {
 		ls.publishMessage(&trafficv1.Message{Id: "m", FlowId: fid, Opcode: "text"})
 	}
@@ -27,13 +27,13 @@ func TestPublishPreservesAccumulatedMessageCount(t *testing.T) {
 	}
 
 	// The websocket_end re-push: whole flow again, no count (build_flow never sets it).
-	ls.publish(&trafficv1.Flow{Id: fid, Websocket: true, DurationMicros: 1234}, false)
+	ls.publish(&trafficv1.Flow{Id: fid, HasMessages: true, DurationMicros: 1234}, false)
 
 	f := ls.flows[fid]
 	if got := f.GetMessageCount(); got != 6 {
 		t.Fatalf("after re-push, live count = %d, want 6 (must not reset)", got)
 	}
-	if !f.GetWebsocket() {
+	if !f.GetHasMessages() {
 		t.Fatal("Websocket flag lost on re-push")
 	}
 	if f.GetDurationMicros() != 1234 {

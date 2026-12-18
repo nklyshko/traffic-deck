@@ -3,12 +3,14 @@ package decode
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -283,7 +285,7 @@ func TestSkippedFateNamesTheWayBack(t *testing.T) {
 			t.Errorf("fate = %q, must not promise a recovery that won't happen", fate)
 		}
 	}
-	if !strings.Contains(skippedFate, "import --decoder tshark") {
+	if !strings.Contains(skippedFate, "import --engine tshark") {
 		t.Errorf("skippedFate = %q, want the import that can recover it", skippedFate)
 	}
 	if strings.Contains(partialFate, "import") {
@@ -371,9 +373,9 @@ func TestLiveDecodePlaintextHTTPReset(t *testing.T) {
 }
 
 // TestClassifyPrefersHTTPOverHostCustomDecoder is the regression for the live-vs-batch
-// gap: a host that matches a raw-TCP custom decoder also serves plain HTTP/2 and HTTP/1.1
+// gap: a host that matches a raw-TCP protocol decoder also serves plain HTTP/2 and HTTP/1.1
 // on other connections. Those must classify as HTTP (and emit flows), not be committed to
-// the custom decoder — which would frame none of their bytes and drop the flow.
+// the protocol decoder — which would frame none of their bytes and drop the flow.
 func TestClassifyPrefersHTTPOverHostCustomDecoder(t *testing.T) {
 	installPipelineDecoder(t, &trafficv1.DecoderDescriptor{Name: "hostecho",
 		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
@@ -389,7 +391,7 @@ func TestClassifyPrefersHTTPOverHostCustomDecoder(t *testing.T) {
 		}
 	}
 
-	// HTTP/2 preface on a custom-decoder host → HTTP/2, not the custom decoder.
+	// HTTP/2 preface on a protocol-decoder host → HTTP/2, not the protocol decoder.
 	s := newStream()
 	s.classify([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
 	if s.matched || !s.isH2 {
@@ -397,7 +399,7 @@ func TestClassifyPrefersHTTPOverHostCustomDecoder(t *testing.T) {
 	}
 	s.h2Sess.close()
 
-	// HTTP/1.1 request (e.g. a WebSocket upgrade) on a custom-decoder host → HTTP/1.1.
+	// HTTP/1.1 request (e.g. a WebSocket upgrade) on a protocol-decoder host → HTTP/1.1.
 	s = newStream()
 	s.classify([]byte("GET /websocket HTTP/1.1\r\nHost: a\r\n\r\n"))
 	if s.matched || !s.isHTTP {
@@ -405,11 +407,11 @@ func TestClassifyPrefersHTTPOverHostCustomDecoder(t *testing.T) {
 	}
 	s.httpSess.close()
 
-	// Genuinely binary bytes (a raw custom-protocol frame) on that host → custom decoder.
+	// Genuinely binary bytes (a raw custom-protocol frame) on that host → protocol decoder.
 	s = newStream()
 	s.classify([]byte{0x01, 0x00, 0x12, 0x00, 0xff})
 	if !s.matched {
-		t.Errorf("binary frame: matched=%v; want matched (custom decoder)", s.matched)
+		t.Errorf("binary frame: matched=%v; want matched (protocol decoder)", s.matched)
 	}
 	// The custom flow must carry a timestamp, or it persists with time 0 and sorts to the
 	// top of the flows list with a blank time column.
@@ -662,4 +664,722 @@ func buildPktapNgPcap(t *testing.T, c2s, s2c []byte) []byte {
 // here do not look at.
 func liveDecodeFlows(r io.Reader, keylogPath string, onFlow func(*Flow, bool), onMsg func(*Message)) error {
 	return LiveDecode(r, keylogPath, Sinks{OnFlow: onFlow, OnMsg: onMsg})
+}
+
+func TestFragmentedTLSHandshakeNeverReachesProtocolDecoder(t *testing.T) {
+	c2s, s2c, keylogBytes := tlstest.Exchange(t, "svc.tls.test", []byte("SECRET_CLIENT"), []byte("SECRET_SERVER"))
+	if len(c2s) < 6 || c2s[0] != 0x16 || c2s[1] != 0x03 {
+		t.Fatalf("unexpected TLS ClientHello prefix: %x", c2s[:min(len(c2s), 6)])
+	}
+
+	makeStream := func(kl *tlsdecrypt.Keylog, msgs *[]*Message, failures *[]*UndecodedConn) *tcpStream {
+		lt := &liveTCP{
+			onFlow:      func(*Flow, bool) {},
+			onMsg:       func(m *Message) { *msgs = append(*msgs, m) },
+			onUndecoded: func(u *UndecodedConn) { *failures = append(*failures, u) },
+		}
+		s := &tcpStream{
+			lt:         lt,
+			connID:     "21",
+			serverHost: "192.0.2.44",
+			serverPort: "443",
+			clientAddr: "192.0.2.1:1234",
+			httpFlows:  new(atomic.Int32),
+		}
+		s.conn = tlsdecrypt.NewConn(kl, s.onApp)
+		return s
+	}
+
+	// Unkeyed TLS split at every record-header byte boundary (1..5) and byte-by-byte:
+	// encrypted bytes must never reach a port-only protocol decoder.
+	for _, split := range []int{1, 2, 3, 4, 5, -1} {
+		name := "byte-by-byte"
+		if split > 0 {
+			name = "split-" + string(rune('0'+split))
+		}
+		t.Run("unkeyed/"+name, func(t *testing.T) {
+			calls, opens := 0, 0
+			d := &trafficv1.DecoderDescriptor{
+				Name:      "port443",
+				Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+				Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{443}, NeedsRpc: true}},
+			}
+			if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+				Descriptor: d,
+				MatchRPC:   func(decoders.ConnMeta) bool { calls++; return true },
+				NewSession: func(decoders.ConnMeta) decoders.Session { opens++; return &pipelineSession{} },
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+
+			var msgs []*Message
+			var failures []*UndecodedConn
+			s := makeStream(tlsdecrypt.NewKeylog(""), &msgs, &failures)
+			ts := time.Unix(1700000100, 0)
+			if split < 0 {
+				for i := 0; i < 5; i++ {
+					s.reassembled(true, c2s[i:i+1], ts)
+				}
+				s.reassembled(true, c2s[5:], ts)
+			} else {
+				s.reassembled(true, c2s[:split], ts)
+				s.reassembled(true, c2s[split:], ts)
+			}
+			s.reassembled(false, s2c, ts)
+			s.ReassemblyComplete(nil)
+			s.lt.wg.Wait()
+
+			if calls != 0 || opens != 0 || s.matched {
+				t.Fatalf("fragmented TLS reached protocol decoder: calls=%d opens=%d matched=%v", calls, opens, s.matched)
+			}
+			if s.transport.kind != transportTLS {
+				t.Fatalf("stream misclassified: transport=%v", s.transport.kind)
+			}
+			if len(failures) != 1 || failures[0].Reason != UndecodedNoKey {
+				t.Fatalf("failures = %+v, want 1 UndecodedNoKey", failures)
+			}
+		})
+	}
+
+	// Keyed TLS split after the first byte (0x16) still decrypts and hands only
+	// plaintext application data to the protocol decoder.
+	t.Run("keyed/split-1", func(t *testing.T) {
+		var sess *pipelineSession
+		d := &trafficv1.DecoderDescriptor{
+			Name:      "port443",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+			Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{443}}},
+		}
+		installPipelineDecoder(t, d, func(decoders.ConnMeta) decoders.Session {
+			sess = &pipelineSession{}
+			return sess
+		})
+		kl := tlsdecrypt.NewKeylog("")
+		kl.AddBytes(keylogBytes)
+		var msgs []*Message
+		var failures []*UndecodedConn
+		s := makeStream(kl, &msgs, &failures)
+		ts := time.Unix(1700000100, 0)
+		s.reassembled(true, c2s[:1], ts)
+		s.reassembled(true, c2s[1:], ts)
+		s.reassembled(false, s2c, ts)
+		s.ReassemblyComplete(nil)
+		s.lt.wg.Wait()
+
+		if sess == nil || len(sess.turns) == 0 {
+			t.Fatal("keyed fragmented TLS did not reach protocol decoder with plaintext")
+		}
+		var clientPlain []byte
+		for _, turn := range sess.turns {
+			if turn.FromClient {
+				clientPlain = append(clientPlain, turn.Data...)
+			}
+		}
+		if string(clientPlain) != "SECRET_CLIENT" {
+			t.Fatalf("client plaintext = %q, want %q", clientPlain, "SECRET_CLIENT")
+		}
+	})
+
+	// Single 0x16 byte followed by EOF and fragmented midstream TLS (0x17 then 0x03...)
+	// must never reach a protocol decoder.
+	for _, tc := range []struct {
+		name   string
+		chunks [][]byte
+	}{
+		{"single-0x16-eof", [][]byte{{0x16}}},
+		{"midstream-tls-split-1", [][]byte{{0x17}, {0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, opens := 0, 0
+			d := &trafficv1.DecoderDescriptor{
+				Name:      "port443",
+				Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+				Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{443}, NeedsRpc: true}},
+			}
+			if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+				Descriptor: d,
+				MatchRPC:   func(decoders.ConnMeta) bool { calls++; return true },
+				NewSession: func(decoders.ConnMeta) decoders.Session { opens++; return &pipelineSession{} },
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+
+			var msgs []*Message
+			var failures []*UndecodedConn
+			s := makeStream(tlsdecrypt.NewKeylog(""), &msgs, &failures)
+			ts := time.Unix(1700000100, 0)
+			for _, c := range tc.chunks {
+				s.reassembled(true, c, ts)
+			}
+			s.ReassemblyComplete(nil)
+			s.lt.wg.Wait()
+
+			if calls != 0 || opens != 0 || s.matched {
+				t.Fatalf("%s reached protocol decoder: calls=%d opens=%d", tc.name, calls, opens)
+			}
+		})
+	}
+
+	// Non-TLS binary protocol starting with 0x16 followed by non-0x03 still delivers all bytes.
+	t.Run("non-tls-0x16-binary", func(t *testing.T) {
+		var sess *pipelineSession
+		d := &trafficv1.DecoderDescriptor{
+			Name:      "port443",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+			Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{443}}},
+		}
+		installPipelineDecoder(t, d, func(decoders.ConnMeta) decoders.Session {
+			sess = &pipelineSession{}
+			return sess
+		})
+		var msgs []*Message
+		var failures []*UndecodedConn
+		s := makeStream(tlsdecrypt.NewKeylog(""), &msgs, &failures)
+		ts := time.Unix(1700000100, 0)
+		s.reassembled(true, []byte{0x16}, ts)
+		s.reassembled(true, []byte{0x99, 0x01, 0x02}, ts)
+		s.ReassemblyComplete(nil)
+		s.lt.wg.Wait()
+
+		if sess == nil {
+			t.Fatal("non-TLS 0x16 binary protocol did not match protocol decoder")
+		}
+		var got []byte
+		for _, turn := range sess.turns {
+			got = append(got, turn.Data...)
+		}
+		if !bytes.Equal(got, []byte{0x16, 0x99, 0x01, 0x02}) {
+			t.Fatalf("got %x, want 16990102", got)
+		}
+	})
+}
+
+func TestFragmentedTLSHandshakeAfterTunnelNeverReachesProtocolDecoder(t *testing.T) {
+	c2s, s2c, _ := tlstest.Exchange(t, "svc.tunnel.test", []byte("TUNNEL_CLIENT"), []byte("TUNNEL_SERVER"))
+	ts := time.Unix(1700000200, 0)
+
+	socks5Req := []byte{
+		0x05, 0x01, 0x00, 0x03, byte(len("svc.tunnel.test")),
+	}
+	socks5Req = append(socks5Req, []byte("svc.tunnel.test")...)
+	socks5Req = append(socks5Req, 0x01, 0xbb) // port 443
+	socks5Rep := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xbb}
+
+	cases := []struct {
+		name   string
+		chunks []tunnelChunk
+	}{
+		{
+			name: "HTTP-CONNECT-split-1",
+			chunks: []tunnelChunk{
+				{true, []byte("CONNECT svc.tunnel.test:443 HTTP/1.1\r\nHost: svc.tunnel.test:443\r\n\r\n"), ts},
+				{false, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"), ts},
+				{true, c2s[:1], ts},
+				{true, c2s[1:], ts},
+				{false, s2c, ts},
+			},
+		},
+		{
+			name: "HTTP-CONNECT-fragmented-request-line",
+			chunks: []tunnelChunk{
+				{true, []byte("CONNECT svc.tunnel.test:443"), ts},
+				{true, []byte(" HTTP/1.1\r\nHost: svc.tunnel.test:443\r\n\r\n"), ts},
+				{false, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"), ts},
+				{true, c2s, ts},
+				{false, s2c, ts},
+			},
+		},
+		{
+			name: "HTTP-CONNECT-fragmented-method",
+			chunks: []tunnelChunk{
+				{true, []byte("CON"), ts},
+				{true, []byte("NECT svc.tunnel.test:443"), ts},
+				{true, []byte(" HTTP/1.1\r\nHost: svc.tunnel.test:443\r\n\r\n"), ts},
+				{false, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"), ts},
+				{true, c2s, ts},
+				{false, s2c, ts},
+			},
+		},
+		{
+			name: "HTTP-CONNECT-piggybacked-0x16",
+			chunks: []tunnelChunk{
+				{true, append([]byte("CONNECT svc.tunnel.test:443 HTTP/1.1\r\nHost: svc.tunnel.test:443\r\n\r\n"), c2s[:1]...), ts},
+				{false, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"), ts},
+				{true, c2s[1:], ts},
+				{false, s2c, ts},
+			},
+		},
+		{
+			name: "SOCKS5-split-1",
+			chunks: []tunnelChunk{
+				{true, []byte{0x05, 0x01, 0x00}, ts},
+				{false, []byte{0x05, 0x00}, ts},
+				{true, socks5Req, ts},
+				{false, socks5Rep, ts},
+				{true, c2s[:1], ts},
+				{true, c2s[1:], ts},
+				{false, s2c, ts},
+			},
+		},
+		{
+			name: "SOCKS5-piggybacked-0x16",
+			chunks: []tunnelChunk{
+				{true, []byte{0x05, 0x01, 0x00}, ts},
+				{false, []byte{0x05, 0x00}, ts},
+				{true, append(append([]byte(nil), socks5Req...), c2s[:1]...), ts},
+				{false, socks5Rep, ts},
+				{true, c2s[1:], ts},
+				{false, s2c, ts},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, opens := 0, 0
+			d := &trafficv1.DecoderDescriptor{
+				Name:      "port443",
+				Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+				Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{443}, NeedsRpc: true}},
+			}
+			if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+				Descriptor: d,
+				MatchRPC:   func(decoders.ConnMeta) bool { calls++; return true },
+				NewSession: func(decoders.ConnMeta) decoders.Session { opens++; return &pipelineSession{} },
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+
+			var failures []*UndecodedConn
+			lt := &liveTCP{
+				onFlow:      func(*Flow, bool) {},
+				onMsg:       func(*Message) {},
+				onUndecoded: func(u *UndecodedConn) { failures = append(failures, u) },
+			}
+			s := &tcpStream{
+				lt:         lt,
+				connID:     "22",
+				serverHost: "10.0.0.9",
+				serverPort: "8080",
+				clientAddr: "10.0.0.1:55000",
+				httpFlows:  new(atomic.Int32),
+			}
+			s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+			for _, c := range tc.chunks {
+				s.reassembled(c.fromClient, c.data, c.ts)
+			}
+			s.ReassemblyComplete(nil)
+			s.lt.wg.Wait()
+
+			if calls != 0 || opens != 0 || s.matched {
+				t.Fatalf("tunnelled fragmented TLS reached protocol decoder: calls=%d opens=%d matched=%v", calls, opens, s.matched)
+			}
+			if s.transport.kind != transportTLS {
+				t.Fatalf("tunnelled stream misclassified: transport=%v", s.transport.kind)
+			}
+			if len(failures) != 1 || failures[0].Reason != UndecodedNoKey {
+				t.Fatalf("failures = %+v, want 1 UndecodedNoKey", failures)
+			}
+		})
+	}
+}
+
+func TestFragmentedConnectLookalikeFallsBackToCleartext(t *testing.T) {
+	ts := time.Unix(1700000300, 0)
+
+	t.Run("custom_protocol_starting_with_CON", func(t *testing.T) {
+		sess := &pipelineSession{}
+		d := &trafficv1.DecoderDescriptor{
+			Name:      "conflict-proto",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+			Match: []*trafficv1.DecoderMatchRules{{
+				Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("CONFLICT\x00")}},
+			}},
+		}
+		if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+			Descriptor: d,
+			NewSession: func(decoders.ConnMeta) decoders.Session { return sess },
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+
+		var msgs []*Message
+		lt := &liveTCP{
+			onFlow:      func(*Flow, bool) {},
+			onMsg:       func(m *Message) { msgs = append(msgs, m) },
+			onUndecoded: func(*UndecodedConn) {},
+		}
+		s := &tcpStream{
+			lt:         lt,
+			connID:     "23",
+			serverHost: "10.0.0.9",
+			serverPort: "9000",
+			clientAddr: "10.0.0.1:55001",
+			httpFlows:  new(atomic.Int32),
+		}
+		s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+		s.reassembled(true, []byte("CON"), ts)
+		s.reassembled(true, []byte("FLICT\x00payload"), ts.Add(time.Millisecond))
+		s.ReassemblyComplete(nil)
+		s.lt.wg.Wait()
+
+		if !s.matched || s.inConnect {
+			t.Fatalf("expected custom protocol match without CONNECT: matched=%v inConnect=%v", s.matched, s.inConnect)
+		}
+		var got bytes.Buffer
+		for _, turn := range sess.turns {
+			got.Write(turn.Data)
+		}
+		if got.String() != "CONFLICT\x00payload" {
+			t.Fatalf("decoder received %q, want %q", got.String(), "CONFLICT\x00payload")
+		}
+	})
+
+	t.Run("eof_on_incomplete_connect_prefix_flushes_cleanly", func(t *testing.T) {
+		var undec []*UndecodedConn
+		lt := &liveTCP{
+			onFlow:      func(*Flow, bool) {},
+			onMsg:       func(*Message) {},
+			onUndecoded: func(u *UndecodedConn) { undec = append(undec, u) },
+		}
+		s := &tcpStream{
+			lt:         lt,
+			connID:     "24",
+			serverHost: "10.0.0.9",
+			serverPort: "8080",
+			clientAddr: "10.0.0.1:55002",
+			httpFlows:  new(atomic.Int32),
+		}
+		s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+		s.reassembled(true, []byte("CONNECT api.example:443"), ts)
+		s.ReassemblyComplete(nil)
+		s.lt.wg.Wait()
+
+		if s.connectPending || s.inConnect {
+			t.Fatalf("connect peek not flushed on EOF: pending=%v inConnect=%v", s.connectPending, s.inConnect)
+		}
+		if len(undec) != 1 || undec[0].Reason != UndecodedUnparsed {
+			t.Fatalf("undecoded = %+v, want 1 UndecodedUnparsed", undec)
+		}
+	})
+}
+
+type bufferingSession struct{ closes int }
+
+func (*bufferingSession) Feed(decoders.Turn, string) ([]decoders.Message, error) { return nil, nil }
+func (b *bufferingSession) Close() error                                         { b.closes++; return nil }
+
+func TestLiveCustomZeroMessagesPublishesRawFlow(t *testing.T) {
+	sess := &bufferingSession{}
+	d := &trafficv1.DecoderDescriptor{
+		Name:      "partial",
+		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+		Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{9000}}},
+	}
+	installPipelineDecoder(t, d, func(decoders.ConnMeta) decoders.Session { return sess })
+
+	var flows []*Flow
+	var isNew []bool
+	var msgs []*Message
+	var undecoded []*UndecodedConn
+	lt := &liveTCP{
+		onFlow:      func(f *Flow, created bool) { flows = append(flows, f); isNew = append(isNew, created) },
+		onMsg:       func(m *Message) { msgs = append(msgs, m) },
+		onUndecoded: func(u *UndecodedConn) { undecoded = append(undecoded, u) },
+	}
+	s := &tcpStream{
+		lt:         lt,
+		connID:     "30",
+		serverHost: "10.0.0.2",
+		serverPort: "9000",
+		clientAddr: "10.0.0.1:54321",
+		httpFlows:  new(atomic.Int32),
+	}
+	s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+
+	ts := time.Unix(1700000000, 0)
+	clientBytes := []byte{0x00, 0x01, 0x02, 0x03}
+	serverBytes := []byte{0x04, 0x05}
+	s.reassembled(true, clientBytes, ts)
+	s.reassembled(false, serverBytes, ts.Add(time.Millisecond))
+	s.ReassemblyComplete(nil)
+	s.lt.wg.Wait()
+
+	if !s.matched || sess.closes != 1 {
+		t.Fatalf("matched=%v closes=%d, want true/1", s.matched, sess.closes)
+	}
+	if len(msgs) != 0 || len(undecoded) != 0 {
+		t.Fatalf("msgs=%d undecoded=%+v, want 0/0", len(msgs), undecoded)
+	}
+	if len(flows) != 2 || !isNew[0] || isNew[1] {
+		t.Fatalf("onFlow calls = %d isNew=%v, want 2 [true false]", len(flows), isNew)
+	}
+	f := flows[0]
+	if f.Protocol != "PARTIAL" || f.MessageCount != 0 || !f.BodyDone || f.Error != "" {
+		t.Fatalf("flow = %+v", f)
+	}
+	if string(f.RequestBody) != string(clientBytes) || string(f.ResponseBody) != string(serverBytes) {
+		t.Fatalf("bodies req=%x resp=%x, want %x/%x", f.RequestBody, f.ResponseBody, clientBytes, serverBytes)
+	}
+}
+
+func TestServerFirstTLSCiphertextBlockedFromDecoders(t *testing.T) {
+	pad := func(prefix []byte, total int) []byte {
+		out := make([]byte, total)
+		copy(out, prefix)
+		return out
+	}
+	replay := func(connID, serverPort string, lt *liveTCP, chunks [][]byte, clientAfter int, clientChunk []byte) *tcpStream {
+		s := &tcpStream{
+			lt:         lt,
+			connID:     connID,
+			serverHost: "10.0.0.2",
+			serverPort: serverPort,
+			clientAddr: "10.0.0.1:54321",
+			httpFlows:  new(atomic.Int32),
+		}
+		s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+		if clientChunk == nil {
+			clientChunk = []byte{0, 0xaa}
+		}
+
+		ts := time.Unix(1700000000, 0)
+		for i, chunk := range chunks {
+			s.reassembled(false, chunk, ts)
+			if clientAfter > 0 && i+1 == clientAfter {
+				s.reassembled(true, clientChunk, ts)
+			}
+		}
+		s.ReassemblyComplete(nil)
+		s.lt.wg.Wait()
+		return s
+	}
+
+	t.Run("buffered TLS never reaches decoder", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			chunks      [][]byte
+			clientAfter int
+		}{
+			{
+				name:        "server record then mid-record client bytes",
+				chunks:      [][]byte{pad([]byte{0x17, 3, 3, 0, 32}, 37)},
+				clientAfter: 1,
+			},
+			{
+				name:        "client bytes interrupt fragmented server header",
+				chunks:      [][]byte{{0x17}, {3, 3, 0, 2, 1, 2}},
+				clientAfter: 1,
+			},
+			{
+				name:   "eof application data",
+				chunks: [][]byte{{0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb, 0xcc}},
+			},
+			{
+				name:   "eof fragmented prefix",
+				chunks: [][]byte{{0x17}, {0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5}},
+			},
+			{
+				name:   "eof byte3 collides with HTTP2 SETTINGS",
+				chunks: [][]byte{{0x17, 0x03, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00}},
+			},
+			{
+				name: "peek limit multi-chunk",
+				chunks: [][]byte{
+					{0x17, 0x03, 0x03, 0x00, 0x20},
+					pad([]byte{0xaa}, decoders.MaxPeek),
+				},
+			},
+			{
+				name:   "peek limit single chunk",
+				chunks: [][]byte{pad([]byte{0x17, 0x03, 0x03, 0x00, 0x20}, decoders.MaxPeek)},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				calls, opens := 0, 0
+				d := &trafficv1.DecoderDescriptor{
+					Name:      "port443",
+					Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+					Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{443}, NeedsRpc: true}},
+				}
+				if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+					Descriptor: d,
+					MatchRPC:   func(decoders.ConnMeta) bool { calls++; return true },
+					NewSession: func(decoders.ConnMeta) decoders.Session { opens++; return &pipelineSession{} },
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { decoders.ReplaceRemote(nil) })
+
+				var flows int
+				var undecoded []*UndecodedConn
+				lt := &liveTCP{
+					onFlow:      func(*Flow, bool) { flows++ },
+					onMsg:       func(*Message) {},
+					onUndecoded: func(u *UndecodedConn) { undecoded = append(undecoded, u) },
+				}
+				s := replay("31", "443", lt, tc.chunks, tc.clientAfter, nil)
+
+				if calls != 0 || opens != 0 || s.matched || s.isHTTP || s.isH2 || flows != 0 {
+					t.Fatalf("ciphertext reached decoder or native parser: calls=%d opens=%d matched=%v h1=%v h2=%v flows=%d",
+						calls, opens, s.matched, s.isHTTP, s.isH2, flows)
+				}
+				if len(undecoded) != 1 || undecoded[0].Reason != UndecodedHandshake {
+					t.Fatalf("undecoded = %+v, want 1 UndecodedHandshake", undecoded)
+				}
+			})
+		}
+	})
+
+	t.Run("server-first plaintext still reaches decoder", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			chunks      [][]byte
+			clientAfter int
+			clientChunk []byte
+		}{
+			{
+				name:   "eof banner",
+				chunks: [][]byte{[]byte("220 banner.example ready\r\n")},
+			},
+			{
+				name:   "eof non-TLS binary 0x17 0x01",
+				chunks: [][]byte{{0x17, 0x01, 0x00, 0x04, 'p', 'i', 'n', 'g'}},
+			},
+			{
+				name:        "eof incomplete 4-byte TLS prefix with client binary",
+				chunks:      [][]byte{{0x17, 0x03, 0x03, 0x00}},
+				clientAfter: 1,
+			},
+			{
+				name:        "peek limit incomplete 4-byte TLS prefix with client binary",
+				chunks:      [][]byte{{0x17, 0x03, 0x03, 0x00}},
+				clientAfter: 1,
+				clientChunk: pad([]byte{0x00, 0xaa}, decoders.MaxPeek),
+			},
+			{
+				name:   "peek limit plaintext",
+				chunks: [][]byte{pad([]byte("BANNER:"), decoders.MaxPeek)},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d := &trafficv1.DecoderDescriptor{
+					Name:      "banner",
+					Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+					Match:     []*trafficv1.DecoderMatchRules{{Port: []uint32{9000}}},
+				}
+				installPipelineDecoder(t, d, func(decoders.ConnMeta) decoders.Session { return &pipelineSession{} })
+
+				var msgs []*Message
+				var undecoded []*UndecodedConn
+				lt := &liveTCP{
+					onFlow:      func(*Flow, bool) {},
+					onMsg:       func(m *Message) { msgs = append(msgs, m) },
+					onUndecoded: func(u *UndecodedConn) { undecoded = append(undecoded, u) },
+				}
+				s := replay("32", "9000", lt, tc.chunks, tc.clientAfter, tc.clientChunk)
+
+				if !s.matched || len(msgs) == 0 || len(undecoded) != 0 {
+					t.Fatalf("matched=%v msgs=%d undecoded=%+v, want matched with messages and 0 undecoded",
+						s.matched, len(msgs), undecoded)
+				}
+			})
+		}
+	})
+}
+
+func TestConnectPeekCapFlushesOversizedPrefix(t *testing.T) {
+	ts := time.Unix(1700000300, 0)
+	lt := &liveTCP{onFlow: func(*Flow, bool) {}, onMsg: func(*Message) {}, onUndecoded: func(*UndecodedConn) {}}
+	s := &tcpStream{
+		lt: lt, connID: "40", serverHost: "10.0.0.9", serverPort: "8080",
+		clientAddr: "10.0.0.1:55040", httpFlows: new(atomic.Int32),
+	}
+	s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+	s.reassembled(true, []byte("CONNECT "), ts)
+	if !s.connectPending {
+		t.Fatal("expected connectPending after initial CONNECT prefix")
+	}
+	s.reassembled(false, bytes.Repeat([]byte("s"), 511-len(connectPrefix)), ts.Add(time.Millisecond))
+	if !s.connectPending || string(s.connectClient) != "CONNECT " {
+		t.Fatalf("server chunk altered connectClient: pending=%v client=%q", s.connectPending, s.connectClient)
+	}
+	s.reassembled(false, []byte("s"), ts.Add(2*time.Millisecond))
+	if s.connectPending || s.inConnect {
+		t.Fatalf("expected oversized CONNECT prefix to flush: pending=%v inConnect=%v", s.connectPending, s.inConnect)
+	}
+	s.ReassemblyComplete(nil)
+	s.lt.wg.Wait()
+}
+
+func TestFragmentedConnectRetry(t *testing.T) {
+	var statuses []uint32
+	lt := &liveTCP{onFlow: func(f *Flow, first bool) {
+		if first {
+			statuses = append(statuses, f.Status)
+		}
+	}}
+	s := &tcpStream{lt: lt, serverHost: "proxy", serverPort: "8080"}
+	s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+	feed := func(client bool, data string) {
+		for i := range data {
+			s.reassembled(client, []byte{data[i]}, time.Time{})
+		}
+	}
+	feed(true, "CONNECT example.com:443 HTTP/1.1\r\nX-Long: "+strings.Repeat("x", 8192)+"\r\n\r\n")
+	feed(false, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+	feed(true, "CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+	feed(false, "HTTP/1.1 200 OK\r\n\r\n")
+	if len(statuses) != 2 || statuses[0] != 407 || statuses[1] != 200 || s.inConnect {
+		t.Fatalf("CONNECT statuses = %v, inConnect = %v", statuses, s.inConnect)
+	}
+}
+
+func TestNativeFragmentedRequestLine(t *testing.T) {
+	line := []byte("CUSTOM /" + strings.Repeat("x", 32000) + " HTTP/1.")
+	var turns []decoders.Turn
+	for i := range line {
+		turns = append(turns, decoders.Turn{FromClient: true, Data: line[i : i+1]})
+		if i%100 == 0 {
+			turns = append(turns, decoders.Turn{Data: []byte("x")})
+		}
+	}
+	if got, prefix := nativeStreamResult(turns); got != nativeRecognized || !bytes.Equal(prefix, line) {
+		t.Fatalf("result = %v after %d client bytes, want HTTP at %d", got, len(prefix), len(line))
+	}
+}
+
+func BenchmarkConnectPeekFragmented(b *testing.B) {
+	for size := 2; size <= 64; size *= 2 {
+		b.Run(fmt.Sprintf("%dKiB", size), func(b *testing.B) {
+			benchmarkConnectFragments(b, size*1024)
+		})
+	}
+}
+
+func benchmarkConnectFragments(b *testing.B, size int) {
+	ts := time.Unix(1700000300, 0)
+	payload := append([]byte("CONNECT "), bytes.Repeat([]byte("a"), size)...)
+	b.ResetTimer()
+	for range b.N {
+		lt := &liveTCP{onFlow: func(*Flow, bool) {}, onMsg: func(*Message) {}, onUndecoded: func(*UndecodedConn) {}}
+		s := &tcpStream{
+			lt: lt, connID: "bench", serverHost: "10.0.0.9", serverPort: "8080",
+			clientAddr: "10.0.0.1:55041", httpFlows: new(atomic.Int32),
+		}
+		s.conn = tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), s.onApp)
+		for i := range payload {
+			s.reassembled(true, payload[i:i+1], ts)
+		}
+		s.ReassemblyComplete(nil)
+		lt.wg.Wait()
+	}
 }

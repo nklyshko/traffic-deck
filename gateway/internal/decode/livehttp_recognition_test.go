@@ -25,18 +25,27 @@ func TestRecognizeHTTP1(t *testing.T) {
 		{"empty", "", "", nativeNotRecognized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := recognizeHTTP1([]byte(tc.client), []byte(tc.server)); got != tc.want {
+			client, server := []byte(tc.client), []byte(tc.server)
+			var scan requestLineScan
+			for i := 1; i <= len(client); i++ {
+				want := new(requestLineScan).request(client[:i])
+				if got := scan.request(client[:i]); got != want {
+					t.Fatalf("at byte %d: fragmented = %v, whole prefix = %v", i, got, want)
+				}
+			}
+			if got := scan.recognizeHTTP1(client, server); got != tc.want {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
 		})
 	}
 	for _, line := range []string{"GET / HTTP/1.1\r\n", "HTTP/1.1 200 OK\r\n"} {
+		var scan requestLineScan
 		for i := 1; i < len(line); i++ {
 			var result nativeRecognition
 			if line[0] == 'G' {
-				result = recognizeHTTP1([]byte(line[:i]), nil)
+				result = scan.recognizeHTTP1([]byte(line[:i]), nil)
 			} else {
-				result = recognizeHTTP1(nil, []byte(line[:i]))
+				result = scan.recognizeHTTP1(nil, []byte(line[:i]))
 			}
 			if result == nativeNotRecognized {
 				t.Fatalf("native prefix rejected at %d: %q", i, line[:i])

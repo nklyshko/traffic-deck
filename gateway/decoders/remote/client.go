@@ -184,7 +184,7 @@ func (c *Client) match(name string, m decoders.ConnMeta) bool {
 func toProto(m decoders.ConnMeta) *trafficv1.DecoderConnMeta {
 	names := make([]*trafficv1.DecoderName, 0, len(m.Names))
 	for _, n := range m.Names {
-		names = append(names, &trafficv1.DecoderName{Name: n.Name, Source: n.Source})
+		names = append(names, &trafficv1.DecoderName{Name: n.Value, Source: n.Source})
 	}
 	return &trafficv1.DecoderConnMeta{Transport: trafficv1.DecoderTransport(m.Transport), Names: names, ServerIp: m.ServerIP, ServerPort: m.ServerPort, ClientAddr: m.ClientAddr, Path: m.Path, FirstClientBytes: append([]byte(nil), m.FirstClientBytes...)}
 }
@@ -348,12 +348,16 @@ func (s *session) Feed(t decoders.Turn, wsFrame string) ([]decoders.Message, err
 		return nil, errors.New("decoder session closed")
 	}
 	if len(t.Data) > MaxChunkBytes {
-		return nil, fmt.Errorf("decoder chunk exceeds %d bytes", MaxChunkBytes)
+		err := fmt.Errorf("decoder chunk exceeds %d bytes", MaxChunkBytes)
+		s.setError(err)
+		_ = s.closeLocked()
+		return nil, err
 	}
 	s.seq++
 	res, err := s.client.exchange(s.id, s.seq, &trafficv1.DecodeRequest{Op: &trafficv1.DecodeRequest_Chunk{Chunk: &trafficv1.DecoderChunk{ConnId: s.id, Seq: s.seq, FromClient: t.FromClient, Data: append([]byte(nil), t.Data...), TsUnixMicros: t.TSUnixMicros, WsFrame: wsFrame}}})
 	if err != nil {
 		s.setError(err)
+		s.closed = true
 		s.client.remove(s.id)
 	}
 	var messages []decoders.Message
@@ -369,21 +373,28 @@ func (s *session) Feed(t decoders.Turn, wsFrame string) ([]decoders.Message, err
 	}
 	return messages, err
 }
-func (s *session) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return s.getError()
-	}
+
+func (s *session) closeLocked() error {
 	s.closed = true
 	defer s.client.remove(s.id)
-	if err := s.getError(); err != nil {
-		return err
-	}
 	s.seq++
 	_, err := s.client.exchange(s.id, s.seq, &trafficv1.DecodeRequest{Op: &trafficv1.DecodeRequest_Close{Close: &trafficv1.DecoderClose{ConnId: s.id, Seq: s.seq}}})
 	if err != nil {
 		s.setError(err)
 	}
 	return err
+}
+
+func (s *session) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return s.getError()
+	}
+	if err := s.getError(); err != nil {
+		s.closed = true
+		s.client.remove(s.id)
+		return err
+	}
+	return s.closeLocked()
 }

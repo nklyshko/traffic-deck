@@ -857,6 +857,8 @@ describe('hidden flows', () => {
     expect(hiddenReason('dns')).toBe('DNS lookup')
     expect(hiddenReason('proxy_tunnel')).toBe('proxy tunnel')
     expect(hiddenReason('no_request')).toBe('connection closed before any request')
+    expect(hiddenReason('upstream_tls_failed')).toBe('upstream TLS handshake failed (untrusted CA?)')
+    expect(hiddenReason('no_key')).toBe('no TLS key-log secret for its handshake')
     expect(hiddenReason('a_new_reason')).toBe('a_new_reason')
     expect(hiddenReason('')).toBeNull()
     expect(hiddenReason(undefined)).toBeNull()

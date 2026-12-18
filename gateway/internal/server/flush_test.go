@@ -183,7 +183,7 @@ func TestFlushWebSocketMessages(t *testing.T) {
 	ls := newFlushSession(t, st, "s1")
 
 	ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "ws.example.com",
-		Path: "/socket", Status: 101, Websocket: true}, true)
+		Path: "/socket", Status: 101, HasMessages: true}, true)
 	for i := range 5 {
 		ls.onMessage(&decode.Message{
 			ID: string(rune('a' + i)), FlowID: "f1", Opcode: "text",

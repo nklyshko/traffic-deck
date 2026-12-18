@@ -37,7 +37,7 @@ func recognizeHTTP2(client, server []byte) nativeRecognition {
 		if err == nil && fh.StreamID == 0 && (len(server) < 4 || fh.Type == http2.FrameSettings) {
 			if len(server) >= headerSize {
 				// SETTINGS identity, not validity, owns the connection. The streaming
-				// framer handles bad lengths/values; custom decoders must never see them.
+				// framer handles bad lengths/values; protocol decoders must never see them.
 				return nativeRecognized
 			}
 			// Waiting is bounded by the header, never by its possibly invalid length.

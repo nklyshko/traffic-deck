@@ -2,9 +2,16 @@ package decode
 
 import (
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
+	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 )
 
 func bytesEqual(a, b []byte) bool {
@@ -52,7 +59,7 @@ func TestParseFollowRaw(t *testing.T) {
 func TestHTTPStreamSet(t *testing.T) {
 	ds := &Dataset{Flows: []*Flow{
 		{Protocol: "HTTP/2", ConnectionID: "11"},                   // HTTP/2 to web.max.ru — skip custom
-		{Protocol: "HTTP/1.1", ConnectionID: "8", Websocket: true}, // WS upgrade — MAX via WS path
+		{Protocol: "HTTP/1.1", ConnectionID: "8", HasMessages: true}, // WS upgrade — MAX via WS path
 		{Protocol: "HTTP/3", ConnectionID: "quic:abcd"},            // h3 — not a tcp stream
 		{Protocol: "MAX", ConnectionID: "9"},                       // a genuine raw-TLS custom flow
 		{Protocol: "HTTP/2", ConnectionID: ""},                     // no stream id — ignored
@@ -94,12 +101,12 @@ func TestParsedTurnsDecodeCustomFixture(t *testing.T) {
 	out := "Node 0: a\nNode 1: b\n" + hex.EncodeToString(frame) + "\n"
 	turns := parseFollowRaw(out)
 
-	meta := tcpConnMeta("fixture.echo.test", "192.0.2.10", "443", "192.0.2.1:1234")
-	d := decoders.Match(meta)
-	if len(d) == 0 {
+	meta := packetTCPConnMeta(tcpEndpoint{sni: "fixture.echo.test", serverHost: "192.0.2.10", serverPort: "443", clientAddr: "192.0.2.1:1234"})
+	d := decoders.MatchFirst(meta)
+	if d == nil {
 		t.Fatal("fixture decoder not registered/matched")
 	}
-	sess := d[0].NewSession(meta)
+	sess := d.NewSession(meta)
 	t.Cleanup(func() {
 		if err := sess.Close(); err != nil {
 			t.Error(err)
@@ -119,4 +126,169 @@ func TestParsedTurnsDecodeCustomFixture(t *testing.T) {
 	if msgs[0].Fields["echo.op"] != "echo" || string(msgs[0].Payload) != `{"hello":"world"}` {
 		t.Fatalf("msg = %+v", msgs[0])
 	}
+}
+
+func TestDecodeCustomStreamTurnsIndexesUnresolvedAndUnclaimed(t *testing.T) {
+	info := &tlsStream{
+		sni: "mystery.example", serverHost: "192.0.2.10", serverPort: "443",
+		clientAddr: "192.0.2.1:5000", tsMicros: 123456,
+	}
+
+	t.Run("unresolved NeedMore is indexed as unparsed", func(t *testing.T) {
+		ds := &Dataset{}
+		decodeCustomStreamTurns("7", info, []decoders.Turn{{FromClient: true, Data: []byte("GET")}}, ds)
+		if len(ds.Flows) != 0 || len(ds.Undecoded) != 1 {
+			t.Fatalf("flows=%d undecoded=%+v", len(ds.Flows), ds.Undecoded)
+		}
+		u := ds.Undecoded[0]
+		if u.Reason != UndecodedUnparsed || u.ConnectionID != "7" || u.SNI != "mystery.example" || u.BytesUp != 3 || u.PcapOffset != -1 {
+			t.Fatalf("undecoded = %+v", u)
+		}
+	})
+
+	t.Run("unclaimed NotRecognized is indexed as unparsed", func(t *testing.T) {
+		ds := &Dataset{}
+		decodeCustomStreamTurns("8", info, []decoders.Turn{
+			{FromClient: true, Data: []byte("\x00\x01\x02\x03")},
+			{FromClient: false, Data: []byte("resp")},
+		}, ds)
+		if len(ds.Flows) != 0 || len(ds.Undecoded) != 1 {
+			t.Fatalf("flows=%d undecoded=%+v", len(ds.Flows), ds.Undecoded)
+		}
+		u := ds.Undecoded[0]
+		if u.Reason != UndecodedUnparsed || u.BytesUp != 4 || u.BytesDown != 4 {
+			t.Fatalf("undecoded = %+v", u)
+		}
+	})
+
+	t.Run("recognized native HTTP control-only stream is not indexed as unparsed", func(t *testing.T) {
+		ds := &Dataset{}
+		decodeCustomStreamTurns("9", info, []decoders.Turn{
+			{FromClient: true, Data: []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")},
+		}, ds)
+		if len(ds.Flows) != 0 || len(ds.Undecoded) != 0 {
+			t.Fatalf("flows=%d undecoded=%+v, want 0/0", len(ds.Flows), ds.Undecoded)
+		}
+	})
+
+	t.Run("matched stream with zero messages publishes raw flow", func(t *testing.T) {
+		installPipelineDecoder(t, &trafficv1.DecoderDescriptor{
+			Name:      "partial",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+			Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"mystery.example"}}},
+		}, func(decoders.ConnMeta) decoders.Session { return &bufferingSession{} })
+
+		ds := &Dataset{}
+		decodeCustomStreamTurns("10", info, []decoders.Turn{
+			{FromClient: true, Data: []byte{0x00, 0x01, 0x02, 0x03}},
+			{FromClient: false, Data: []byte("resp")},
+		}, ds)
+		if len(ds.Flows) != 1 || len(ds.Messages) != 0 || len(ds.Undecoded) != 0 {
+			t.Fatalf("flows=%d msgs=%d undecoded=%+v, want 1/0/0", len(ds.Flows), len(ds.Messages), ds.Undecoded)
+		}
+		f := ds.Flows[0]
+		if f.Protocol != "PARTIAL" || string(f.RequestBody) != "\x00\x01\x02\x03" || string(f.ResponseBody) != "resp" {
+			t.Fatalf("flow = %+v", f)
+		}
+	})
+}
+
+type failingSession struct{}
+
+func (failingSession) Feed(decoders.Turn, string) ([]decoders.Message, error) {
+	return nil, errors.New("boom")
+}
+func (failingSession) Close() error { return nil }
+
+func TestTsharkUndecodedTimestampsPreservePacketRetrieval(t *testing.T) {
+	cli, srv := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+	p := newMultiPcap(t)
+	firstTS := p.ts.Add(time.Second) // multiPcap advances ts by 1s before writing each packet
+	p.tcp(cli, srv, 41000, 443, 1000, []byte("part1-"))
+	p.ts = p.ts.Add(5 * time.Second) // > 2s ReadConnection slack past ClientHello
+	lastTS := p.ts.Add(time.Second)
+	p.tcp(cli, srv, 41000, 443, 1006, []byte("part2"))
+
+	pcapPath := filepath.Join(t.TempDir(), "long.pcap")
+	if err := os.WriteFile(pcapPath, p.out.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newStitcher(&Dataset{}, nil)
+	st.addPacket(layers{
+		fTCPStream:  {"4"},
+		fTLSStream:  {"4"},
+		fTLSSNI:     {"fail.example"},
+		fIPSrc:      {cli.String()},
+		fIPDst:      {srv.String()},
+		fTCPSrcPort: {"41000"},
+		fTCPDstPort: {"443"},
+		fFrameTime:  {timeToEpochStr(firstTS)},
+		fFrameNum:   {"1"},
+	})
+	st.addPacket(layers{
+		fTCPStream: {"4"},
+		fTLSStream: {"4"},
+		fFrameTime: {timeToEpochStr(lastTS)},
+		fFrameNum:  {"2"},
+	})
+	info := st.streamMeta["4"]
+	if info == nil {
+		t.Fatal("streamMeta[4] missing")
+	}
+	if info.tsMicros != firstTS.UnixMicro() || info.lastTSMicros != lastTS.UnixMicro() {
+		t.Fatalf("streamMeta ts=%d..%d, want %d..%d", info.tsMicros, info.lastTSMicros, firstTS.UnixMicro(), lastTS.UnixMicro())
+	}
+
+	t.Run("unparsed connection >2s returns all packets", func(t *testing.T) {
+		ds := &Dataset{}
+		decodeCustomStreamTurns("4", info, []decoders.Turn{
+			{FromClient: true, Data: []byte("\x00\x01\x02\x03")},
+		}, ds)
+		if len(ds.Undecoded) != 1 {
+			t.Fatalf("undecoded = %+v, want 1", ds.Undecoded)
+		}
+		u := ds.Undecoded[0]
+		if u.FirstTSMicros != firstTS.UnixMicro() || u.LastTSMicros != lastTS.UnixMicro() {
+			t.Fatalf("ts = %d..%d, want %d..%d", u.FirstTSMicros, u.LastTSMicros, firstTS.UnixMicro(), lastTS.UnixMicro())
+		}
+		got, err := ReadConnection(pcapPath, u, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got.Up) != "part1-part2" {
+			t.Fatalf("ReadConnection Up = %q, want %q", got.Up, "part1-part2")
+		}
+	})
+
+	t.Run("decoder failure >2s returns all packets", func(t *testing.T) {
+		installPipelineDecoder(t, &trafficv1.DecoderDescriptor{
+			Name:      "failtest",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+			Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"fail.example"}}},
+		}, func(decoders.ConnMeta) decoders.Session { return failingSession{} })
+
+		ds := &Dataset{}
+		decodeCustomStreamTurns("4", info, []decoders.Turn{
+			{FromClient: true, Data: []byte("\x00\x01\x02\x03")},
+		}, ds)
+		if len(ds.Undecoded) != 1 || ds.Undecoded[0].Reason != UndecodedDecoderFailed {
+			t.Fatalf("undecoded = %+v, want 1 decoder_failed", ds.Undecoded)
+		}
+		u := ds.Undecoded[0]
+		if u.FirstTSMicros != firstTS.UnixMicro() || u.LastTSMicros != lastTS.UnixMicro() || u.PcapOffset != -1 {
+			t.Fatalf("undecoded = %+v", u)
+		}
+		got, err := ReadConnection(pcapPath, u, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got.Up) != "part1-part2" {
+			t.Fatalf("ReadConnection Up = %q, want %q", got.Up, "part1-part2")
+		}
+	})
+}
+
+func timeToEpochStr(ts time.Time) string {
+	return fmt.Sprintf("%d.%06d", ts.Unix(), ts.Nanosecond()/1000)
 }

@@ -6,13 +6,14 @@ from capture_mitmproxy.cli import _WGConfigScanner, _iface_rank, _print_qr
 
 class _FakeStore:
     def __init__(self, *_):
-        pass
+        self.data = {}
 
     def get(self, key, default=""):
-        return default
+        return self.data.get(key, default)
 
     def remember(self, key, value):
-        pass
+        self.data[key] = value
+        return value
 
 
 def test_iface_rank_physical_lan_first():
@@ -112,3 +113,26 @@ def test_interactive_runs_the_mitmdump_beside_the_interpreter(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["trafficdeck-capture-mitmproxy", "--mode", "regular"])
     cli._interactive()
     assert execs == ["/venv/bin/mitmdump"]
+
+
+def test_interactive_forwards_upstream_tls_flags(monkeypatch):
+    argvs = []
+    monkeypatch.setattr(cli, "Store", _FakeStore)
+    monkeypatch.setattr(cli.os, "execvpe", lambda file, argv, env: argvs.append(argv))
+    monkeypatch.setattr(sys, "executable", "/venv/bin/python")
+
+    # Default enables --ssl-insecure so non-public upstream CAs work out of the box.
+    monkeypatch.setattr(sys, "argv", ["trafficdeck-capture-mitmproxy", "--mode", "regular"])
+    cli._interactive()
+    assert "--ssl-insecure" in argvs[0]
+    assert "--no-ssl-insecure" not in argvs[0]
+
+    # --no-ssl-insecure opts into upstream cert verification, optionally with --upstream-ca.
+    monkeypatch.setattr(sys, "argv", [
+        "trafficdeck-capture-mitmproxy", "--mode", "regular",
+        "--no-ssl-insecure", "--upstream-ca", "/tmp/ca.pem",
+    ])
+    cli._interactive()
+    assert "--no-ssl-insecure" in argvs[1]
+    assert "--ssl-insecure" not in argvs[1]
+    assert "ssl_verify_upstream_trusted_ca=/tmp/ca.pem" in argvs[1]

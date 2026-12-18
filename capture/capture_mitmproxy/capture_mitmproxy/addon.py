@@ -23,11 +23,12 @@ import uuid
 import zlib
 
 import grpc
-from mitmproxy import connection, ctx, dns, http, tcp, udp
+from mitmproxy import connection, ctx, dns, flow as mflow, http, tcp, udp
 from mitmproxy.net.dns import response_codes as dns_rcodes
 from mitmproxy.net.dns import types as dns_types
 
-from mitmproxy.proxy import layer as proxy_layer
+from mitmproxy.proxy import commands, events, layer as proxy_layer
+from mitmproxy.proxy.layers import tcp as tcp_layer
 
 # Not defined here: mitmproxy loads this file as a script under a module name it never
 # registers in sys.modules, and a dataclass looks its module up there — so a dataclass in
@@ -247,7 +248,7 @@ def build_flow(flow: http.HTTPFlow, names: DnsNames | None = None) -> cp.Flow:
         ts_unix_micros=int((req.timestamp_start or 0) * 1_000_000),
         tls_decrypted=(req.scheme == "https"),
         user_agent=req.headers.get("user-agent", ""),
-        websocket=_is_ws_upgrade(resp),
+        has_messages=_is_ws_upgrade(resp),
         connection_id=_conn_id(flow.client_conn),
     )
     for k, v in req.headers.fields:
@@ -301,10 +302,21 @@ def build_flow(flow: http.HTTPFlow, names: DnsNames | None = None) -> cp.Flow:
 # conn.outcome: why a connection is recorded without decoded traffic. The gateway hides
 # all but tcp_passthrough by default (filter.Hidden) and drops it once a decoder claims
 # the stream.
-TCP_PASSTHROUGH = "tcp_passthrough"  # a raw TCP stream, its bytes kept as messages
-UDP_UNDECODED = "udp_undecoded"      # UDP that is neither DNS nor HTTP/3
-TLS_REJECTED = "tls_rejected"        # the client refused mitmproxy's certificate
-NO_REQUEST = "no_request"            # closed before it carried anything
+TCP_PASSTHROUGH = "tcp_passthrough"          # a raw TCP stream, its bytes kept as messages
+UDP_UNDECODED = "udp_undecoded"              # UDP that is neither DNS nor HTTP/3
+TLS_REJECTED = "tls_rejected"                # the client refused mitmproxy's certificate
+UPSTREAM_TLS_FAILED = "upstream_tls_failed"  # mitmproxy failed TLS with the upstream server
+NO_REQUEST = "no_request"                    # closed before it carried anything
+
+
+def _upstream_tls_error(err) -> str:
+    msg = _s(err or "handshake failed")
+    hint = (
+        " (enable ssl_insecure or configure upstream_ca)"
+        if "Certificate verify failed" in msg
+        else ""
+    )
+    return f"upstream TLS handshake failed: {msg}{hint}"
 
 
 def _named_authority(hostname: Hostname, addr) -> str:
@@ -317,8 +329,7 @@ def _named_authority(hostname: Hostname, addr) -> str:
 
 def build_stream_flow(flow, names: DnsNames | None = None) -> cp.Flow:
     """Synthesize a Flow for a raw TCP or UDP stream mitmproxy forwarded without decoding.
-    Its bytes are surfaced as directional messages (like WebSocket), so websocket=True
-    reuses the message-timeline UI."""
+    Its bytes are surfaced as directional messages (has_messages=True)."""
     is_udp = isinstance(flow, udp.UDPFlow)
     addr = flow.server_conn.address
     hostname = stream_hostname(flow, names)
@@ -330,11 +341,13 @@ def build_stream_flow(flow, names: DnsNames | None = None) -> cp.Flow:
         dst_addr=_peer(addr),
         ts_unix_micros=int((flow.client_conn.timestamp_start or 0) * 1_000_000),
         tls_decrypted=bool(getattr(flow.server_conn, "tls_established", False)),
-        websocket=True,
+        has_messages=True,
         connection_id=_conn_id(flow.client_conn),
     )
     _hostname_metadata(pf, hostname, _sni(flow))
-    pf.metadata[mk.CONN_OUTCOME] = UDP_UNDECODED if is_udp else TCP_PASSTHROUGH
+    pf.metadata[mk.CONN_OUTCOME] = (flow.metadata or {}).get(mk.CONN_OUTCOME) or (
+        UDP_UNDECODED if is_udp else TCP_PASSTHROUGH
+    )
     _byte_counts(pf, flow.messages)
     return pf
 
@@ -451,6 +464,23 @@ def _extra_metadata(raw: str) -> dict[str, str]:
         return {}
 
 
+class FailedServerTCPLayer(proxy_layer.Layer):
+    """Graceful teardown for raw-TCP connections whose upstream TLS already failed.
+
+    Works around mitmproxy 12.x's TCPLayer relaying client bytes into a dead
+    ServerTLSLayer when establish_server_tls_first fails after TCP connected.
+    """
+
+    def _handle_event(self, event: events.Event) -> proxy_layer.CommandGenerator[None]:
+        if isinstance(event, events.Start):
+            flow = tcp.TCPFlow(self.context.client, self.context.server, True)
+            flow.metadata[mk.CONN_OUTCOME] = UPSTREAM_TLS_FAILED
+            flow.error = mflow.Error(_upstream_tls_error(self.context.server.error))
+            yield tcp_layer.TcpStartHook(flow)
+            yield tcp_layer.TcpErrorHook(flow)
+            yield commands.CloseConnection(self.context.client)
+
+
 class GatewayPusher:
     """Pushes completed flows to the gateway; opens the session on startup."""
 
@@ -478,6 +508,9 @@ class GatewayPusher:
         # A regular proxy's CONNECT target per client: where a tunnel that then carried
         # nothing (or failed TLS) was going.
         self._targets: dict[str, tuple[str, int]] = {}
+        # Upstream TLS handshake failures keyed by client id: emitted on disconnect only if
+        # no HTTP or TCP flow already recorded the connection.
+        self._server_tls_errors: dict[str, tuple[tuple[str, int] | None, str]] = {}
 
     async def running(self) -> None:
         if self.session_id is not None:
@@ -498,6 +531,9 @@ class GatewayPusher:
             metadata[mk.MITMPROXY_LISTEN_PORT] = str(ctx.options.listen_port)
         if ctx.options.listen_host:
             metadata[mk.MITMPROXY_LISTEN_HOST] = ctx.options.listen_host
+        metadata[mk.MITMPROXY_SSL_INSECURE] = "true" if ctx.options.ssl_insecure else "false"
+        if ctx.options.ssl_verify_upstream_trusted_ca:
+            metadata[mk.MITMPROXY_UPSTREAM_CA] = str(ctx.options.ssl_verify_upstream_trusted_ca)
         if self.viewer_columns:
             metadata[mk.VIEWER_COLUMNS] = self.viewer_columns
         metadata.update(_extra_metadata(self.extra_metadata))
@@ -525,7 +561,8 @@ class GatewayPusher:
         # Push request-only flows too (connection reset, upstream error, …).
         if isinstance(flow, http.HTTPFlow):
             self._used.add(flow.client_conn.id)
-            await self._send(flows=[build_flow(flow, self.names)])
+            closed = [flow.id] if flow.websocket else None
+            await self._send(flows=[build_flow(flow, self.names)], closed_flow_ids=closed)
 
     # --- DNS -------------------------------------------------------------------------
     # In WireGuard mode the device's resolver is mitmproxy itself, so every lookup passes
@@ -552,14 +589,32 @@ class GatewayPusher:
         await self._push_conn(client, TLS_REJECTED,
                               f"client rejected the TLS handshake (certificate pinned?): {why}")
 
+    def tls_failed_server(self, data) -> None:
+        # Mitmproxy failed TLS with the upstream server (e.g. untrusted/self-signed CA).
+        # Stash rather than pushing immediately so an HTTP error() or FailedServerTCPLayer
+        # flow doesn't produce a duplicate; client_disconnected emits it if nothing else did.
+        client = getattr(getattr(data, "context", None), "client", None)
+        if client is None:
+            return
+        server = getattr(data, "conn", None)
+        self._server_tls_errors[client.id] = (
+            getattr(server, "address", None),
+            _upstream_tls_error(getattr(server, "error", None)),
+        )
+
     def http_connect(self, flow: http.HTTPFlow) -> None:
         # Not a request in itself: a tunnel that carries nothing is still a no_request.
         self._targets[flow.client_conn.id] = (flow.request.host, flow.request.port)
 
     async def client_disconnected(self, client: connection.Client) -> None:
         target = self._targets.pop(client.id, None)
+        server_tls_err = self._server_tls_errors.pop(client.id, None)
         if client.id in self._used:
             self._used.discard(client.id)
+            return
+        if server_tls_err is not None:
+            server_addr, err = server_tls_err
+            await self._push_conn(client, UPSTREAM_TLS_FAILED, err, target or server_addr)
             return
         await self._push_conn(client, NO_REQUEST, "connection closed before any request", target)
 
@@ -621,9 +676,10 @@ class GatewayPusher:
         await self._close_tcp_flow(flow)
 
     async def websocket_end(self, flow: http.HTTPFlow) -> None:
-        # WebSocket closed — re-push the parent flow so the viewer reflects the final state.
+        # WebSocket closed — re-push the parent flow so the viewer reflects the final state,
+        # and signal the gateway to close any active decoder session for this connection.
         if flow.websocket:
-            await self._send(flows=[build_flow(flow, self.names)])
+            await self._send(flows=[build_flow(flow, self.names)], closed_flow_ids=[flow.id])
 
     async def _close_tcp_flow(self, flow) -> None:
         start = self._tcp_started.pop(flow.id, None)
@@ -632,7 +688,7 @@ class GatewayPusher:
             pf.duration_micros = max(int((time.time() - start) * 1_000_000), 0)
         if flow.error and flow.error.msg:
             pf.error = _s(flow.error.msg)
-        await self._send(flows=[pf])
+        await self._send(flows=[pf], closed_flow_ids=[flow.id])
 
     def tls_clienthello(self, data) -> None:
         # For a SOCKS-intercepted connection the upstream socket is an already-open tunnel
@@ -659,33 +715,41 @@ class GatewayPusher:
         # first), so it has already picked TCPLayer for the SOCKS5 greeting (rawtcp=True +
         # non-HTTP first bytes).  We override that fallback — but only TCPLayer, never a
         # TLS/HTTP layer that a legitimate protocol sniff correctly identified.
-        from mitmproxy.proxy.layers import tcp as tcp_layer
         if nextlayer.layer and not isinstance(nextlayer.layer, tcp_layer.TCPLayer):
             return  # a non-TCP layer was already chosen — don't clobber it
+        server = nextlayer.context.server
+        if server.tls and server.error and not server.connected:
+            nextlayer.layer = FailedServerTCPLayer(nextlayer.context)
+            return
         if looks_like_socks5(nextlayer.data_client()):
             nextlayer.layer = SocksUpstreamLayer(nextlayer.context)
 
-    async def _send(self, flows=None, messages=None) -> None:
+    async def _send(self, flows=None, messages=None, closed_flow_ids=None) -> None:
         if self._stub is None or self.session_id is None:
             return
         try:
             call = self._stub.PushFlows(timeout=PUSH_TIMEOUT)
             await call.write(ip.FlowBatch(
-                session_id=self.session_id, flows=flows or [], messages=messages or []))
+                session_id=self.session_id,
+                flows=flows or [],
+                messages=messages or [],
+                closed_flow_ids=closed_flow_ids or [],
+            ))
             await call.done_writing()
             await call
         except Exception as exc:  # noqa: BLE001 (never break the proxy on a push error)
             ctx.log.warn(f"gateway push failed: {exc}")
 
     def done(self) -> None:
-        # Shutdown: close the session over a short-lived sync channel (the async loop
-        # is tearing down, so don't rely on it here).
-        if self.session_id is None:
+        # Shutdown: clear session_id first so teardown hooks (tcp_end, client_disconnected)
+        # cannot push late raw flows after CloseSession has already finalized decoders.
+        sid, self.session_id = self.session_id, None
+        if sid is None:
             return
         try:
             with grpc.insecure_channel(self.addr) as ch:
                 ig.IngestServiceStub(ch).CloseSession(
-                    ip.CloseSessionRequest(session_id=self.session_id), timeout=10
+                    ip.CloseSessionRequest(session_id=sid), timeout=10
                 )
         except Exception:  # noqa: BLE001
             pass

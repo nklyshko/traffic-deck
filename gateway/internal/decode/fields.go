@@ -53,6 +53,7 @@ const (
 )
 
 const (
+	fWSFin         = "websocket.fin"
 	fWSOpcode      = "websocket.opcode"
 	fWSPayload     = "websocket.payload"
 	fWSPayloadText = "websocket.payload.text"

@@ -70,7 +70,7 @@ class FlowSummary(Annotations):
     content_type: str | None
     request_bytes: int
     tls_decrypted: bool
-    websocket: bool
+    has_messages: bool
     message_count: int
     connection_id: str | None     # tcp stream number, or quic:<n> for HTTP/3
     undecoded_reason: str | None  # conn.outcome for an undecoded connection, else None
@@ -267,7 +267,7 @@ def _flow_summary(f: common_pb2.Flow, tagnames: dict[str, str],
         "content_type": f.content_type or None,
         "request_bytes": f.request_bytes,
         "tls_decrypted": f.tls_decrypted,
-        "websocket": f.websocket,
+        "has_messages": f.has_messages,
         "message_count": f.message_count,
         "connection_id": f.connection_id or None,
         # Why a connection is recorded without decoded traffic (tls_rejected — likely
@@ -526,7 +526,7 @@ def _criteria_filter(*, domain="", method="", content_type="", status=0, status_
     """Build a DSL expression from the structured criteria the gateway can evaluate.
 
     Everything expressible goes here so the scan narrows in the gateway rather than in
-    this process. What is left over (`websocket`) is applied per page by _matches_post."""
+    this process. What is left over (`has_messages`) is applied per page by _matches_post."""
     terms: list[str] = []
     if domain:
         terms += ["~d", _rx(domain)]
@@ -559,9 +559,9 @@ def _criteria_filter(*, domain="", method="", content_type="", status=0, status_
     return " ".join(terms)
 
 
-def _matches_post(f, *, websocket=None) -> bool:
+def _matches_post(f, *, has_messages=None) -> bool:
     """The criteria with no DSL term, applied to a page the gateway already narrowed."""
-    return websocket is None or bool(f.websocket) == websocket
+    return has_messages is None or bool(f.has_messages) == has_messages
 
 
 async def _match_previews(sid: str, flow_id: str, req_header: str, resp_header: str,
@@ -687,7 +687,7 @@ def _timeline_row(seq: int, f, t0: int) -> dict:
         "seq": seq,
         "id": f.id,
         "t_ms": t_ms,
-        "method": f.method or ("WS" if f.websocket else ""),
+        "method": f.method or ("MSG" if f.has_messages else ""),
         "status": f.status or None,
         "error": f.error or None,
         "domain": f.authority,
@@ -695,7 +695,7 @@ def _timeline_row(seq: int, f, t0: int) -> dict:
         "content_subtype": _short_type(f.content_type),
         "request_bytes": f.request_bytes,
         "protocol": f.protocol,
-        "websocket": f.websocket or None,
+        "has_messages": f.has_messages or None,
         "message_count": f.message_count or None,
     }
 
@@ -961,7 +961,7 @@ async def network_timeline(session_id: str, limit: int = 200, cursor: str = "",
 
     One compact row per flow ordered by time: relative start (t_ms = ms from the first
     request), method, status, domain, path, content_subtype ('json', 'html'), request
-    bytes, protocol, websocket and message_count. Use `search`/`filter_flows` to narrow
+    bytes, protocol, has_messages and message_count. Use `search`/`filter_flows` to narrow
     and `get_flow` for full detail.
 
     Paged by cursor, not offset: pass the returned `next_cursor` back to continue, or omit
@@ -1091,7 +1091,7 @@ async def search(session_id: str = "", domain: str = "", method: str = "",
                  path_contains: str = "", url_contains: str = "",
                  request_header_contains: str = "", response_header_contains: str = "",
                  request_body_contains: str = "", response_body_contains: str = "",
-                 since: str = "", until: str = "", websocket: bool | None = None,
+                 since: str = "", until: str = "", has_messages: bool | None = None,
                  has_response: bool | None = None, limit: int = 100, cursor: str = "",
                  max_scan: int = 400, include_hidden: bool = False) -> dict:
     """Combined structured search over flows — every criterion you pass is ANDed in
@@ -1101,7 +1101,7 @@ async def search(session_id: str = "", domain: str = "", method: str = "",
       `domain`, `content_type`, `path_contains`, `url_contains` — case-insensitive
       substrings; `method` — exact (case-insensitive); `status` — one exact code
       (0 = any); `status_in` — a code *set*: "401,403", "400-499", "4xx", "4xx,500-503";
-      `websocket`/`has_response` — tri-state (omit = any).
+      `has_messages`/`has_response` — tri-state (omit = any).
 
     Time window: `since`/`until` bound the request timestamp, each an ISO-8601 stamp
     ("2026-07-27T06:08"), a clock time today ("06:08"), a relative offset back from now
@@ -1154,8 +1154,8 @@ async def search(session_id: str = "", domain: str = "", method: str = "",
                             response_header_contains=response_header_contains,
                             request_body_contains=request_body_contains,
                             response_body_contains=response_body_contains)
-    # `websocket` has no term, so it is the one criterion still applied to each page here.
-    post = {"websocket": websocket}
+    # `has_messages` has no term, so it is the one criterion still applied to each page here.
+    post = {"has_messages": has_messages}
 
     sessions = ([(await _resolve_session(session_id), None)] if session_id
                 else [(s.id, s.label) for s in await client().list_sessions()])
@@ -1819,8 +1819,8 @@ async def get_flow_headers(session_id: str, flow_id: str) -> dict:
             "body": _body_ref(f.response_body),
         },
     }
-    if f.websocket:
-        out["websocket"] = {"message_count": f.message_count}
+    if f.has_messages:
+        out["messages"] = {"message_count": f.message_count}
     return out
 
 

@@ -100,7 +100,7 @@ func (ls *liveSession) markDirtyLocked(id string) {
 // arriving later, was never stored. A WebSocket flow is excluded because an upgraded
 // connection goes on producing frames (ADR-0011 §3).
 func bodiesSettled(f *decode.Flow) bool {
-	if f.Websocket {
+	if f.HasMessages {
 		return false
 	}
 	return f.BodyDone || f.Error != ""

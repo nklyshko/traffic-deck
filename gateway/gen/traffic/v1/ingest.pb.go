@@ -586,13 +586,15 @@ func (x *UploadAck) GetKeylogReceived() uint64 {
 	return 0
 }
 
-// Already-decoded flows (mitmproxy path) pushed for live view. A batch may carry flows
-// and/or WebSocket/raw-TCP messages (each message's flow_id references a pushed flow).
+// Already-decoded flows (mitmproxy path) pushed for live view. A batch may carry flows,
+// WebSocket/raw-TCP messages (each message's flow_id references a pushed flow), and/or
+// ids of flows whose underlying TCP or WebSocket connection has closed.
 type FlowBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	Flows         []*Flow                `protobuf:"bytes,2,rep,name=flows,proto3" json:"flows,omitempty"`
 	Messages      []*Message             `protobuf:"bytes,3,rep,name=messages,proto3" json:"messages,omitempty"`
+	ClosedFlowIds []string               `protobuf:"bytes,4,rep,name=closed_flow_ids,json=closedFlowIds,proto3" json:"closed_flow_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -644,6 +646,13 @@ func (x *FlowBatch) GetFlows() []*Flow {
 func (x *FlowBatch) GetMessages() []*Message {
 	if x != nil {
 		return x.Messages
+	}
+	return nil
+}
+
+func (x *FlowBatch) GetClosedFlowIds() []string {
+	if x != nil {
+		return x.ClosedFlowIds
 	}
 	return nil
 }
@@ -835,12 +844,13 @@ const file_traffic_v1_ingest_proto_rawDesc = "" +
 	"\tUploadAck\x12\x1b\n" +
 	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12#\n" +
 	"\rpcap_received\x18\x02 \x01(\x04R\fpcapReceived\x12'\n" +
-	"\x0fkeylog_received\x18\x03 \x01(\x04R\x0ekeylogReceived\"\x83\x01\n" +
+	"\x0fkeylog_received\x18\x03 \x01(\x04R\x0ekeylogReceived\"\xab\x01\n" +
 	"\tFlowBatch\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12&\n" +
 	"\x05flows\x18\x02 \x03(\v2\x10.traffic.v1.FlowR\x05flows\x12/\n" +
-	"\bmessages\x18\x03 \x03(\v2\x13.traffic.v1.MessageR\bmessages\"%\n" +
+	"\bmessages\x18\x03 \x03(\v2\x13.traffic.v1.MessageR\bmessages\x12&\n" +
+	"\x0fclosed_flow_ids\x18\x04 \x03(\tR\rclosedFlowIds\"%\n" +
 	"\aPushAck\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\rR\baccepted\"\xbc\x01\n" +
 	"\x13CloseSessionRequest\x12\x1d\n" +
