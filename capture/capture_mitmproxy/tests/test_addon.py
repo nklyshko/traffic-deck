@@ -11,7 +11,7 @@ import pytest
 from mitmproxy.test import tflow
 
 from capture_mitmproxy import addon as _addon
-from capture_mitmproxy.addon import _extra_metadata, build_flow, build_stream_flow
+from capture_mitmproxy.addon import _extra_metadata, _peer, build_flow, build_stream_flow
 
 
 def test_metadata_is_parsed_into_strings():
@@ -100,6 +100,37 @@ def test_regular_proxy_target_is_a_connect_name_not_an_ip():
     f.server_conn.sni = None
     pf = build_stream_flow(f)
     assert (pf.authority, pf.metadata["hostname.source"]) == ("mtalk.google.com:5228", "connect")
+
+
+def test_peer_brackets_ipv6_and_preserves_ipv4_and_hostnames():
+    assert _peer(None) == ""
+    assert _peer(("2001:db8::1", 443)) == "[2001:db8::1]:443"
+    assert _peer(("[2001:db8::1]", 443)) == "[2001:db8::1]:443"
+    assert _peer(("203.0.113.7", 8443)) == "203.0.113.7:8443"
+    assert _peer(("mtalk.google.com", 5228)) == "mtalk.google.com:5228"
+
+
+def test_ipv6_tcp_and_ws_flows_bracket_endpoints():
+    tcp = tflow.ttcpflow()
+    tcp.client_conn.peername = ("2001:db8::10", 51234)
+    tcp.server_conn.address = ("2001:db8::1", 443)
+    tcp.client_conn.sni = None
+    tcp.server_conn.sni = None
+    pf_tcp = build_stream_flow(tcp)
+    assert pf_tcp.src_addr == "[2001:db8::10]:51234"
+    assert pf_tcp.dst_addr == "[2001:db8::1]:443"
+    assert pf_tcp.authority == "[2001:db8::1]:443"
+
+    ws = tflow.tflow(resp=True)
+    ws.client_conn.peername = ("2001:db8::20", 51235)
+    ws.server_conn.address = ("2001:db8::1", 443)
+    ws.request.host = "2001:db8::1"
+    ws.request.headers["Host"] = "ws.example.test"
+    ws.request.path = "/socket"
+    pf_ws = build_flow(ws)
+    assert pf_ws.src_addr == "[2001:db8::20]:51235"
+    assert pf_ws.dst_addr == "[2001:db8::1]:443"
+    assert pf_ws.authority == "ws.example.test"
 
 
 def test_mitmdump_can_load_the_addon_as_a_script():

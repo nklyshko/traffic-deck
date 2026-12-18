@@ -157,8 +157,8 @@ func (h fakeInterruptDecoderHost) ListDecoders(context.Context, *trafficv1.Decod
 	return &trafficv1.DecoderList{ApiVersion: 1}, nil
 }
 
-func TestCLIDecoderInterruptHelper(t *testing.T) {
-	mode := os.Getenv("TD_CLI_INTERRUPT_MODE")
+func TestCLIDecoderHelper(t *testing.T) {
+	mode := os.Getenv("TD_CLI_HELPER_MODE")
 	switch mode {
 	case "host":
 		// Spawn a grandchild in the same detached process group so we verify the whole
@@ -190,6 +190,9 @@ func TestCLIDecoderInterruptHelper(t *testing.T) {
 		os.Exit(0)
 	case "decoders-test":
 		runDecoders([]string{"test", "--pcap", os.Getenv("TD_CLI_PCAP")})
+		os.Exit(0)
+	case "decoders-add":
+		runDecoders([]string{"add", os.Getenv("TD_CLI_ADD_SPEC")})
 		os.Exit(0)
 	}
 }
@@ -233,7 +236,7 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 			}
 			pgidFile := filepath.Join(dir, "host.pgid")
 			hostScript := filepath.Join(dir, "fake-host.sh")
-			scriptBody := fmt.Sprintf("#!/bin/sh\nTD_CLI_INTERRUPT_MODE=host exec '%s' -test.run=^TestCLIDecoderInterruptHelper$\n",
+			scriptBody := fmt.Sprintf("#!/bin/sh\nTD_CLI_HELPER_MODE=host exec '%s' -test.run=^TestCLIDecoderHelper$\n",
 				strings.ReplaceAll(exe, "'", "'\\''"))
 			if err := os.WriteFile(hostScript, []byte(scriptBody), 0o700); err != nil {
 				t.Fatal(err)
@@ -262,9 +265,9 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 				<-writerExited
 			})
 
-			cmd := exec.Command(exe, "-test.run=^TestCLIDecoderInterruptHelper$")
+			cmd := exec.Command(exe, "-test.run=^TestCLIDecoderHelper$")
 			cmd.Env = append(os.Environ(),
-				"TD_CLI_INTERRUPT_MODE="+mode,
+				"TD_CLI_HELPER_MODE="+mode,
 				"TD_CLI_PCAP="+fifoPath,
 				"TD_CLI_HOST_PGID_FILE="+pgidFile,
 				"TRAFFIC_DECK_HOME="+filepath.Join(dir, "home"),
@@ -281,7 +284,6 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 			waitCh := make(chan error, 1)
 			go func() { waitCh <- cmd.Wait() }()
 
-			// Wait for the detached host to complete the ListDecoders handshake and record its PGID + grandchild PID.
 			var pgid, childPID int
 			deadline := time.Now().Add(10 * time.Second)
 			for time.Now().Before(deadline) {
@@ -309,7 +311,6 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 			t.Cleanup(func() {
 				_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			})
-			// Give the CLI a moment to enter copy/decode on the blocking FIFO.
 			time.Sleep(100 * time.Millisecond)
 
 			if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
@@ -322,7 +323,6 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 				t.Fatalf("CLI did not exit after SIGINT\noutput:\n%s", out.String())
 			}
 
-			// Verify both the detached host process and its grandchild in the process group exited.
 			reapDeadline := time.Now().Add(3 * time.Second)
 			for {
 				if errors.Is(syscall.Kill(pgid, 0), syscall.ESRCH) && procExited(childPID) {
@@ -334,5 +334,36 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 				time.Sleep(25 * time.Millisecond)
 			}
 		})
+	}
+}
+
+func TestCLIDecodersAddSanitizesInvalidURLError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(t.TempDir(), "home")
+	const spec = "demo @ https://example.org:badport/demo.whl?api_key=SECRET"
+	cmd := exec.Command(exe, "-test.run=^TestCLIDecoderHelper$")
+	cmd.Env = append(os.Environ(),
+		"TD_CLI_HELPER_MODE=decoders-add",
+		"TD_CLI_ADD_SPEC="+spec,
+		"TRAFFIC_DECK_HOME="+home,
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("decoders add unexpectedly succeeded:\n%s", out)
+	}
+	text := string(out)
+	for _, secret := range []string{"SECRET", "api_key"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("CLI output leaked %q:\n%s", secret, text)
+		}
+	}
+	if !strings.Contains(text, `package "demo"`) || !strings.Contains(text, "invalid URL in package specification") {
+		t.Fatalf("CLI output missing sanitized package/URL context:\n%s", text)
+	}
+	if _, statErr := os.Stat(filepath.Join(home, "decoders.toml")); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected decoders add created decoders.toml: %v", statErr)
 	}
 }

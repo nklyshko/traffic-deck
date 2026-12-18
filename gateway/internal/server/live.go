@@ -72,6 +72,10 @@ func (h *liveHub) setPersistence(sink flushSink, analysisFor func(string) (strin
 }
 
 type liveSession struct {
+	// Concurrent push streams must not mutate a decoder between snapshot and acknowledgement.
+	pushBatchMu  sync.Mutex
+	closingFlows map[string]bool // a retried tcp_end/websocket_end must not replace a final body with an empty one
+
 	pw   *io.PipeWriter // feeds the in-process Go decode pipeline (nil for a pushed session)
 	done chan struct{}  // closed when the decode goroutine exits
 
@@ -86,6 +90,7 @@ type liveSession struct {
 	subs      map[int]*flowSub
 	nextID    int
 	closed    bool
+	endStatus atomic.Int32 // terminal status written by stopWithStatus before closing sub.ch
 
 	// WebSocket frames decoded so far and not yet written, plus their subscribers. Frames
 	// are immutable once decoded, so this is append-only until the flusher trims what it
@@ -110,7 +115,9 @@ type liveSession struct {
 	pending  map[string]struct{}
 	stored   map[string]storedBody
 	inBundle map[string]struct{} // guarded by mu; see markInBundle
-	flushErr error
+	stopOnce      sync.Once
+	stopFlushOnce sync.Once
+	flushErr      error
 }
 
 func (h *liveHub) get(sessionID string) *liveSession {
@@ -135,7 +142,12 @@ func (h *liveHub) liveFlowCount(sessionID string) (int, bool) {
 // whole capture — reassembling TCP/QUIC, decrypting TLS from the growing key-log, and
 // framing HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and custom raw-TCP protocols, plaintext or
 // TLS — with no tshark. Its flows are persisted as they settle and on close.
-func (h *liveHub) start(sessionID, keylogPath string, isolated bool) {
+func (h *liveHub) start(sessionID, keylogPath string, isolated bool) bool {
+	h.mu.Lock()
+	if h.sessions[sessionID] != nil {
+		h.mu.Unlock()
+		return false
+	}
 	pr, pw := io.Pipe()
 	ls := &liveSession{
 		pw:        pw,
@@ -153,7 +165,6 @@ func (h *liveHub) start(sessionID, keylogPath string, isolated bool) {
 		stopFlush: make(chan struct{}),
 		flushDone: make(chan struct{}),
 	}
-	h.mu.Lock()
 	sink, analysisFor, onFlushErr := h.sink, h.analysisFor, h.onFlushErr
 	h.sessions[sessionID] = ls
 	h.mu.Unlock()
@@ -190,6 +201,7 @@ func (h *liveHub) start(sessionID, keylogPath string, isolated bool) {
 		_ = decode.LiveDecode(pr, keylogPath, decode.Sinks{
 			OnFlow: ls.onFlow, OnMsg: ls.onMessage, OnUndecoded: ls.onUndecoded})
 	}()
+	return true
 }
 
 // startPassive registers a decode-less live session for a *pushed* source
@@ -203,6 +215,7 @@ func (h *liveHub) startPassive(sessionID string) *liveSession {
 	}
 	ls := &liveSession{
 		flows:   map[string]*trafficv1.Flow{},
+		dflows:  map[string]*decode.Flow{},
 		subs:    map[int]*flowSub{},
 		msgSubs: map[int]chan *trafficv1.Message{},
 	}
@@ -216,42 +229,77 @@ func (h *liveHub) write(sessionID string, b []byte) {
 	}
 }
 
-// stop ends a session's live decode: close the pipe (EOF to the decoder), wait for all
-// flows to be emitted, publish a closed session_event, and close subscribers. It
-// returns the finalized session (or nil) so the caller can persist its flows; the
-// accumulated flows/messages stay readable after close.
-func (h *liveHub) stop(sessionID string) *liveSession {
-	h.mu.Lock()
-	ls := h.sessions[sessionID]
-	delete(h.sessions, sessionID)
-	h.mu.Unlock()
+// drain stops live decode and periodic flushing without closing subscribers yet, so
+// callers can persist first and announce the real outcome via finish.
+func (h *liveHub) drain(sessionID string) *liveSession {
+	if h == nil {
+		return nil
+	}
+	ls := h.get(sessionID)
 	if ls == nil {
 		return nil
 	}
-	if ls.pw != nil { // decode-fed session: close the pipe (EOF) and wait for decode to drain
-		_ = ls.pw.Close()
-		<-ls.done
-	}
-	// End the flush loop before the caller runs the final flush, so the two can't race
-	// over the dirty set.
-	ls.stopFlusher()
-
-	ls.mu.Lock()
-	closedEv := &trafficv1.FlowEvent{Event: &trafficv1.FlowEvent_SessionEvent{
-		SessionEvent: &trafficv1.SessionEvent{SessionId: sessionID, Status: trafficv1.SessionStatus_SESSION_STATUS_CLOSED},
-	}}
-	for _, sub := range ls.subs {
-		sub.send(closedEv)
-		close(sub.ch)
-	}
-	for _, ch := range ls.msgSubs {
-		close(ch) // closing the channel signals end-of-stream to message followers
-	}
-	ls.closed = true
-	ls.subs = nil
-	ls.msgSubs = nil
-	ls.mu.Unlock()
+	ls.stopDecode()
 	return ls
+}
+
+func (ls *liveSession) stopDecode() {
+	ls.stopOnce.Do(func() {
+		if ls.pw != nil {
+			_ = ls.pw.Close()
+			<-ls.done
+		}
+		ls.stopFlusher()
+	})
+}
+
+// Subscribers belong to the drained instance, even if the ID has since been reused.
+func (h *liveHub) finish(sessionID string, ls *liveSession, st trafficv1.SessionStatus) {
+	if ls == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.sessions[sessionID] == ls {
+		delete(h.sessions, sessionID)
+	}
+	h.mu.Unlock()
+	ls.mu.Lock()
+	if !ls.closed {
+		ls.endStatus.Store(int32(st))
+		closedEv := &trafficv1.FlowEvent{Event: &trafficv1.FlowEvent_SessionEvent{
+			SessionEvent: &trafficv1.SessionEvent{SessionId: sessionID, Status: st},
+		}}
+		for _, sub := range ls.subs {
+			sub.send(closedEv)
+			close(sub.ch)
+		}
+		for _, ch := range ls.msgSubs {
+			close(ch)
+		}
+		ls.closed = true
+		ls.subs = nil
+		ls.msgSubs = nil
+	}
+	ls.mu.Unlock()
+}
+
+// stop ends a session's live decode, publishes a closed session_event, and closes
+// subscribers. Callers with a persistence step after drain should use drain + finish.
+func (h *liveHub) stop(sessionID string) *liveSession {
+	return h.stopWithStatus(sessionID, trafficv1.SessionStatus_SESSION_STATUS_CLOSED)
+}
+
+func (h *liveHub) stopWithStatus(sessionID string, st trafficv1.SessionStatus) *liveSession {
+	ls := h.drain(sessionID)
+	if ls == nil {
+		return nil
+	}
+	h.finish(sessionID, ls, st)
+	return ls
+}
+
+func (ls *liveSession) finalStatus() trafficv1.SessionStatus {
+	return trafficv1.SessionStatus(ls.endStatus.Load())
 }
 
 // snapshotForRecord returns the final full-body decode flows (in arrival order) and the
@@ -538,12 +586,15 @@ func (ls *liveSession) publishMessage(pm *trafficv1.Message) {
 	}
 	// Keep the parent flow's live ⇅ count current so the flow row reflects the messages
 	// (the decode paths bump this on the Flow; the pushed path publishes messages
-	// separately, so bump it here) and re-publish the flow as an update.
+	// separately, so bump it here) and re-publish a cloned flow so earlier events and
+	// concurrent StreamFlows readers never race with an in-place mutation.
 	if f := ls.flows[pm.GetFlowId()]; f != nil {
-		f.HasMessages = true
-		f.MessageCount++
+		updated := proto.Clone(f).(*trafficv1.Flow)
+		updated.HasMessages = true
+		updated.MessageCount++
+		ls.flows[pm.GetFlowId()] = updated
 		ls.markDirtyLocked(pm.GetFlowId())
-		ev := &trafficv1.FlowEvent{Event: &trafficv1.FlowEvent_FlowUpdated{FlowUpdated: f}}
+		ev := &trafficv1.FlowEvent{Event: &trafficv1.FlowEvent_FlowUpdated{FlowUpdated: updated}}
 		for _, sub := range ls.subs {
 			sub.send(ev)
 		}

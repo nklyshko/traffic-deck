@@ -13,6 +13,8 @@ import (
 	"log"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
@@ -73,8 +75,14 @@ func (ls *liveSession) stopFlusher() {
 	if ls.sink == nil {
 		return
 	}
-	close(ls.stopFlush)
+	ls.stopFlushOnce.Do(func() { close(ls.stopFlush) })
 	<-ls.flushDone
+}
+
+func (ls *liveSession) flushError() error {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return ls.flushErr
 }
 
 // markDirtyLocked records that a flow changed and nudges the flusher once enough have.
@@ -258,10 +266,18 @@ func (ls *liveSession) releaseBodiesLocked(id string) {
 	if df := ls.dflows[id]; df != nil {
 		df.RequestBody, df.ResponseBody = nil, nil
 	}
-	if pf := ls.flows[id]; pf != nil {
-		clearInline(pf.GetRequestBody())
-		clearInline(pf.GetResponseBody())
+	if pf := ls.flows[id]; pf != nil && (hasInline(pf.GetRequestBody()) || hasInline(pf.GetResponseBody())) {
+		// Clone before clearing inline bytes: pf may still be queued or serialized by a
+		// StreamFlows subscriber outside ls.mu.
+		cleared := proto.Clone(pf).(*trafficv1.Flow)
+		clearInline(cleared.GetRequestBody())
+		clearInline(cleared.GetResponseBody())
+		ls.flows[id] = cleared
 	}
+}
+
+func hasInline(b *trafficv1.Body) bool {
+	return b != nil && b.Content != nil
 }
 
 func clearInline(b *trafficv1.Body) {

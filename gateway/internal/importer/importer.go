@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -28,6 +29,14 @@ type Options struct {
 	// Go pipeline; decode.EngineTshark (deprecated for capture/import) orchestrates tshark.
 	// "" means native.
 	Engine string
+}
+
+type FinalizeOptions struct {
+	SessionID  string
+	PcapPath   string
+	KeylogPath string // optional
+	TsharkPath string
+	Engine     string // "" means decode.EngineNative
 }
 
 type Result struct {
@@ -71,65 +80,82 @@ func Import(ctx context.Context, st *store.Store, obj objstore.Store, opts Optio
 	if hasKeylog {
 		keylogLocal = localOr(obj, keylogKey, opts.KeylogPath)
 	}
-	return Finalize(ctx, st, opts.Engine, opts.TsharkPath, sessionID, pcapLocal, keylogLocal)
+	return Finalize(ctx, st, FinalizeOptions{
+		SessionID:  sessionID,
+		PcapPath:   pcapLocal,
+		KeylogPath: keylogLocal,
+		TsharkPath: opts.TsharkPath,
+		Engine:     opts.Engine,
+	})
+}
+
+const finalizeCleanupTimeout = 10 * time.Second
+
+func failFinalize(ctx context.Context, st *store.Store, sessionID, step string, flowCount int, cause error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeCleanupTimeout)
+	defer cancel()
+	if ferr := st.FinishSession(cleanupCtx, sessionID, trafficv1.SessionStatus_SESSION_STATUS_ERROR, flowCount); ferr != nil {
+		return fmt.Errorf("%s: %w (mark session error: %w)", step, cause, ferr)
+	}
+	return fmt.Errorf("%s: %w", step, cause)
 }
 
 // Finalize batch-decodes a session's already-stored pcap (+ optional key.log) with the
 // named engine (decode.EngineNative or deprecated decode.EngineTshark; "" = native),
 // persists the analysis + flows, and marks the session closed. Shared by the `import`
 // CLI and IngestService.CloseSession.
-func Finalize(ctx context.Context, st *store.Store, engine, tsharkPath, sessionID, pcapPath, keylogPath string) (*Result, error) {
-	ds, err := decodeBatch(ctx, engine, tsharkPath, pcapPath, keylogPath)
+func Finalize(ctx context.Context, st *store.Store, opts FinalizeOptions) (*Result, error) {
+	ds, err := decodeBatch(ctx, opts)
 	if err != nil {
-		_ = st.FinishSession(ctx, sessionID, trafficv1.SessionStatus_SESSION_STATUS_ERROR, 0)
-		return nil, fmt.Errorf("decode: %w", err)
+		return nil, failFinalize(ctx, st, opts.SessionID, "decode", 0, err)
 	}
 
 	analysisID := uuid.NewString()
 	if err := st.CreateAnalysis(ctx, store.NewAnalysis{
 		ID:            analysisID,
-		SessionID:     sessionID,
+		SessionID:     opts.SessionID,
 		Engine:        ds.Engine,
 		TLSKeyLogUsed: ds.TLSKeyLogUsed,
 	}); err != nil {
-		return nil, fmt.Errorf("create analysis: %w", err)
+		return nil, failFinalize(ctx, st, opts.SessionID, "create analysis", 0, err)
 	}
 
-	n, err := st.InsertFlows(ctx, sessionID, analysisID, ds.Flows)
+	n, err := st.InsertFlows(ctx, opts.SessionID, analysisID, ds.Flows)
 	if err != nil {
-		_ = st.FinishSession(ctx, sessionID, trafficv1.SessionStatus_SESSION_STATUS_ERROR, 0)
-		return nil, fmt.Errorf("insert flows: %w", err)
+		return nil, failFinalize(ctx, st, opts.SessionID, "insert flows", 0, err)
 	}
 
-	if _, err := st.InsertMessages(ctx, sessionID, ds.Messages); err != nil {
-		_ = st.FinishSession(ctx, sessionID, trafficv1.SessionStatus_SESSION_STATUS_ERROR, 0)
-		return nil, fmt.Errorf("insert ws messages: %w", err)
+	if _, err := st.InsertMessages(ctx, opts.SessionID, ds.Messages); err != nil {
+		return nil, failFinalize(ctx, st, opts.SessionID, "insert ws messages", n, err)
 	}
 	// Evidence, not the record: an index that could not be kept costs the import nothing.
 	// Only the native engine builds a complete index; tshark only records undecoded or
 	// failed custom streams it inspected, so an empty tshark slice is not a zero count.
 	if ds.Engine == decode.EngineNative || len(ds.Undecoded) > 0 {
-		if err := st.RecordUndecoded(ctx, sessionID, ds.Undecoded); err != nil {
-			log.Printf("session %s: undecoded connections not recorded: %v", sessionID, err)
+		if err := st.RecordUndecoded(ctx, opts.SessionID, ds.Undecoded); err != nil {
+			log.Printf("session %s: undecoded connections not recorded: %v", opts.SessionID, err)
 		}
 	}
 
-	if err := st.FinishSession(ctx, sessionID, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, n); err != nil {
-		return nil, err
+	if err := st.FinishSession(ctx, opts.SessionID, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, n); err != nil {
+		return nil, failFinalize(ctx, st, opts.SessionID, "finish session", n, err)
 	}
-	return &Result{SessionID: sessionID, FlowCount: n}, nil
+	return &Result{SessionID: opts.SessionID, FlowCount: n}, nil
 }
 
-// decodeBatch runs a whole-pcap decode with the selected engine. tsharkPath is used only
+// decodeBatch runs a whole-pcap decode with the selected engine. TsharkPath is used only
 // by the tshark engine; native reads the file entirely in-process.
-func decodeBatch(ctx context.Context, engine, tsharkPath, pcapPath, keylogPath string) (*decode.Dataset, error) {
-	switch engine {
+func decodeBatch(ctx context.Context, opts FinalizeOptions) (*decode.Dataset, error) {
+	switch opts.Engine {
 	case decode.EngineNative, "":
-		return decode.DecodeNative(ctx, pcapPath, keylogPath)
+		return decode.DecodeNative(ctx, opts.PcapPath, opts.KeylogPath)
 	case decode.EngineTshark:
-		return decode.Decode(ctx, tsharkPath, pcapPath, keylogPath)
+		return decode.Decode(ctx, opts.TsharkPath, opts.PcapPath, opts.KeylogPath)
 	default:
-		return nil, fmt.Errorf("unknown decode engine %q (want %q or %q)", engine, decode.EngineNative, decode.EngineTshark)
+		return nil, fmt.Errorf("unknown decode engine %q (want %q or %q)", opts.Engine, decode.EngineNative, decode.EngineTshark)
 	}
 }
 

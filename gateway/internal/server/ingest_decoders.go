@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
@@ -39,18 +40,17 @@ type pushFlowKey struct {
 	flowID string
 }
 
-// Matching waits for the byte peek: a name-only provisional claim could disagree
-// with an RPC matcher and leave a decoder without a session.
 type tcpPushState struct {
-	dec                    *decoders.Decoder
-	sess                   decoders.Session
-	meta                   decoders.ConnMeta
-	flow                   *decode.Flow
-	decided, closed, dirty bool
-	pending                []*decode.Message
-	pendingBytes           int
-	peek                   []byte
-	err                    error
+	dec          *decoders.Decoder
+	sess         decoders.Session
+	meta         decoders.ConnMeta
+	flow         *decode.Flow
+	decided      bool
+	dirty        bool
+	pending      []*decode.Message
+	pendingBytes int
+	peek         []byte
+	err          error
 }
 
 // WebSocket frames arrive across separate PushFlows RPCs, so each flow retains
@@ -229,47 +229,157 @@ func (st *wsPushState) emitResults(results []decode.WSFrameResult) []*decode.Mes
 }
 
 func (i *Ingest) decodePushedMessage(sessionID string, pm *decode.Message) []*decode.Message {
+	if pm.ID == "" {
+		pm.ID = uuid.NewString()
+	}
 	key := pushFlowKey{sid: sessionID, flowID: pm.FlowID}
+	// Map locks protect map access only; per-session pushBatchMu (under the session gate)
+	// serializes state mutations and remote decoder calls for a given session.
 	i.tcpDecMu.Lock()
-	if st := i.tcpStates[key]; st != nil {
-		st.dirty = true
-		st.flow.AppendBody(pm.FromClient, pm.Payload)
-		st.pending = append(st.pending, pm)
-		st.pendingBytes += len(pm.Payload)
-		if !st.decided && pm.FromClient {
-			n := min(len(pm.Payload), decoders.MaxPeek-len(st.peek))
-			st.peek = append(st.peek, pm.Payload[:n]...)
+	tcpSt := i.tcpStates[key]
+	i.tcpDecMu.Unlock()
+	if tcpSt != nil {
+		tcpSt.dirty = true
+		tcpSt.flow.AppendBody(pm.FromClient, pm.Payload)
+		tcpSt.pending = append(tcpSt.pending, pm)
+		tcpSt.pendingBytes += len(pm.Payload)
+		if !tcpSt.decided && pm.FromClient {
+			n := min(len(pm.Payload), decoders.MaxPeek-len(tcpSt.peek))
+			tcpSt.peek = append(tcpSt.peek, pm.Payload[:n]...)
 		}
 		var out []*decode.Message
-		waitForServerFirst := !pm.FromClient && len(st.peek) == 0 &&
-			decoders.NeedsClientBytes(st.meta) &&
-			len(st.pending) <= tcpPendingFrameLimit &&
-			st.pendingBytes <= tcpPendingByteLimit
-		needMoreClient := pm.FromClient &&
-			len(st.peek) < decode.PeekBytes() &&
-			len(st.pending) <= tcpPendingFrameLimit &&
-			st.pendingBytes <= tcpPendingByteLimit
-		if st.decided || (!waitForServerFirst && !needMoreClient) {
-			out = st.release()
+		withinBudget := len(tcpSt.pending) <= tcpPendingFrameLimit &&
+			tcpSt.pendingBytes <= tcpPendingByteLimit
+		waitForServerFirst := withinBudget && !pm.FromClient && len(tcpSt.peek) == 0 &&
+			decoders.NeedsClientBytes(tcpSt.meta)
+		needMoreClient := withinBudget && pm.FromClient && len(tcpSt.peek) < decode.PeekBytes()
+		if tcpSt.decided || (!waitForServerFirst && !needMoreClient) {
+			out = tcpSt.release()
 		}
-		i.tcpDecMu.Unlock()
 		return out
+	}
+	i.wsDecMu.Lock()
+	wsSt := i.wsStates[key]
+	i.wsDecMu.Unlock()
+	if wsSt == nil {
+		return []*decode.Message{pm}
+	}
+	results := wsSt.state.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, pm.Opcode, decode.WSFrameTag{Original: pm})
+	return wsSt.emitResults(results)
+}
+
+func (i *Ingest) dropPushState(sid string) {
+	gate := i.acquirePushGate(sid, true)
+	if gate != nil {
+		gate.mu.Lock()
+	}
+	i.pushMu.Lock()
+	if i.closedPush == nil {
+		i.closedPush = map[string]bool{}
+	}
+	i.closedPush[sid] = true
+	delete(i.pushAnalyses, sid)
+	i.pushMu.Unlock()
+	tcpItems, wsItems := i.detachPushedDecoders(sid)
+	if gate != nil {
+		gate.mu.Unlock()
+		i.releasePushGate(sid, gate)
+	}
+	for _, item := range tcpItems {
+		if item.st.sess != nil {
+			_ = item.st.sess.Close()
+			item.st.sess = nil
+		}
+	}
+	for _, item := range wsItems {
+		_, _ = item.st.state.Close()
+	}
+}
+
+func collectBatchFlowIDs(flows []*trafficv1.Flow, msgs []*trafficv1.Message, closingFlows map[string]bool, closedIDs []string) []string {
+	n := len(flows) + len(msgs) + len(closedIDs)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		switch {
+		case len(flows) == 1:
+			return []string{flows[0].GetId()}
+		case len(msgs) == 1:
+			if closingFlows[msgs[0].GetFlowId()] {
+				return nil
+			}
+			return []string{msgs[0].GetFlowId()}
+		default:
+			return []string{closedIDs[0]}
+		}
+	}
+	seen := make(map[string]struct{}, n)
+	out := make([]string, 0, n)
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, pf := range flows {
+		add(pf.GetId())
+	}
+	for _, pm := range msgs {
+		if !closingFlows[pm.GetFlowId()] {
+			add(pm.GetFlowId())
+		}
+	}
+	for _, id := range closedIDs {
+		add(id)
+	}
+	return out
+}
+
+type tcpPersistWork struct {
+	key     pushFlowKey
+	st      *tcpPushState
+	closing bool
+}
+
+type wsPersistWork struct {
+	key     pushFlowKey
+	st      *wsPushState
+	closing bool
+}
+
+func (i *Ingest) detachPushedDecoders(sid string) ([]tcpPersistWork, []wsPersistWork) {
+	var tcpItems []tcpPersistWork
+	var wsItems []wsPersistWork
+	i.tcpDecMu.Lock()
+	for key, st := range i.tcpStates {
+		if key.sid == sid {
+			tcpItems = append(tcpItems, tcpPersistWork{key: key, st: st, closing: true})
+			delete(i.tcpStates, key)
+		}
 	}
 	i.tcpDecMu.Unlock()
 	i.wsDecMu.Lock()
-	defer i.wsDecMu.Unlock()
-	st := i.wsStates[key]
-	if st == nil {
-		return []*decode.Message{pm}
+	for key, st := range i.wsStates {
+		if key.sid == sid {
+			wsItems = append(wsItems, wsPersistWork{key: key, st: st, closing: true})
+			delete(i.wsStates, key)
+		}
 	}
-	results := st.state.Feed(decoders.Turn{FromClient: pm.FromClient, Data: pm.Payload, TSUnixMicros: pm.TSUnixMicros}, pm.Opcode, decode.WSFrameTag{Original: pm})
-	return st.emitResults(results)
+	i.wsDecMu.Unlock()
+	return tcpItems, wsItems
 }
 
 // A push RPC is often only one frame long. Decoder sessions outlive individual push
 // batches, close immediately when the capture source reports their flow id in
-// closedFlowIDs, and fall back to closeAll=true when the capture session is finalized.
-func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls *liveSession, closeAll bool, closedFlowIDs []string) error {
+// closedFlowIDs, and are detached on session finalization via detachPushedDecoders.
+func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls *liveSession, touchedFlowIDs, closedFlowIDs []string, extraMsgs ...*decode.Message) error {
+	var tcpItems []tcpPersistWork
+	var wsItems []wsPersistWork
 	var closed map[string]bool
 	if len(closedFlowIDs) > 0 {
 		closed = make(map[string]bool, len(closedFlowIDs))
@@ -277,20 +387,69 @@ func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls 
 			closed[id] = true
 		}
 	}
-	selectState := func(key pushFlowKey, dirty bool) (persist, closing bool) {
-		closing = closeAll || closed[key.flowID]
-		return key.sid == sid && (dirty || closing), closing
+	lookupIDs := touchedFlowIDs
+	if len(lookupIDs) == 0 {
+		lookupIDs = closedFlowIDs
 	}
-	var writes []store.FlowWrite
-	var msgs []*decode.Message
-	var failures []*decode.UndecodedConn
-	i.tcpDecMu.Lock()
-	for key, st := range i.tcpStates {
-		persist, closing := selectState(key, st.dirty)
-		if !persist {
-			continue
+	if len(lookupIDs) > 0 {
+		i.tcpDecMu.Lock()
+		for _, flowID := range lookupIDs {
+			key := pushFlowKey{sid: sid, flowID: flowID}
+			if st := i.tcpStates[key]; st != nil {
+				closing := closed[flowID]
+				tcpItems = append(tcpItems, tcpPersistWork{key: key, st: st, closing: closing})
+				if closing {
+					delete(i.tcpStates, key)
+				}
+			}
 		}
-		if closing && !st.closed {
+		i.tcpDecMu.Unlock()
+		i.wsDecMu.Lock()
+		for _, flowID := range lookupIDs {
+			key := pushFlowKey{sid: sid, flowID: flowID}
+			if st := i.wsStates[key]; st != nil {
+				closing := closed[flowID]
+				wsItems = append(wsItems, wsPersistWork{key: key, st: st, closing: closing})
+				if closing {
+					delete(i.wsStates, key)
+				}
+			}
+		}
+		i.wsDecMu.Unlock()
+	}
+	return i.persistPushedItems(ctx, sid, aid, ls, tcpItems, wsItems, extraMsgs...)
+}
+
+func (i *Ingest) persistPushedItems(ctx context.Context, sid, aid string, ls *liveSession, tcpItems []tcpPersistWork, wsItems []wsPersistWork, extraMsgs ...*decode.Message) error {
+	var writes []store.FlowWrite
+	msgs := slices.Clone(extraMsgs)
+	var failures []*decode.UndecodedConn
+	collect := func(key pushFlowKey, f *decode.Flow, dirty *bool, closing bool) {
+		bodies := store.BodiesPending
+		if closing {
+			bodies = store.BodiesFinal
+			if ls != nil {
+				if ls.closingFlows == nil {
+					ls.closingFlows = make(map[string]bool)
+				}
+				ls.closingFlows[key.flowID] = true
+			}
+		}
+		if *dirty || closing {
+			snapshot := copyFlow(f)
+			snapshot.Metadata = maps.Clone(f.Metadata)
+			writes = append(writes, store.FlowWrite{Flow: snapshot, Bodies: bodies})
+			*dirty = false
+		}
+	}
+	// Intentional trade-off: runtime decoder failures are logged immediately by the Python
+	// host, while flow.Error and TCP UndecodedConn rows are attached once on connection close
+	// so they compose cleanly with any final source error without duplicating across updates.
+	processTCP := func(key pushFlowKey, st *tcpPushState, closing bool) {
+		if !st.dirty && !closing {
+			return
+		}
+		if closing {
 			msgs = append(msgs, st.release()...)
 			if st.sess != nil {
 				if err := st.sess.Close(); err != nil && st.err == nil {
@@ -298,64 +457,55 @@ func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls 
 				}
 				st.sess = nil
 			}
-			st.closed = true
+			if st.err != nil {
+				u := decode.DecoderFailure(st.flow, st.dec.Name(), st.err)
+				u.SNI = st.meta.SNI()
+				failures = append(failures, u)
+			}
 		}
-		if st.err != nil {
-			u := decode.DecoderFailure(st.flow, st.dec.Name(), st.err)
-			u.SNI = st.meta.SNI()
-			failures = append(failures, u)
-		}
-		f := *st.flow
-		f.Metadata = maps.Clone(f.Metadata)
-		bodies := store.BodiesPending
-		if closing {
-			bodies = store.BodiesFinal
-		}
-		writes = append(writes, store.FlowWrite{Flow: &f, Bodies: bodies})
-		st.dirty = false
-		if closing {
-			delete(i.tcpStates, key)
-		}
+		collect(key, st.flow, &st.dirty, closing)
 	}
-	i.tcpDecMu.Unlock()
-	i.wsDecMu.Lock()
-	for key, st := range i.wsStates {
-		persist, closing := selectState(key, st.dirty)
-		if !persist {
-			continue
+	processWS := func(key pushFlowKey, st *wsPushState, closing bool) {
+		if !st.dirty && !closing {
+			return
 		}
 		if closing {
-			results, _ := st.state.Close()
+			results, err := st.state.Close()
 			msgs = append(msgs, st.emitResults(results)...)
+			if err != nil {
+				decode.SetDecoderError(st.flow, st.state.Dec.Name(), err)
+			}
 		}
-		if st.state.Err != nil {
-			decode.SetDecoderError(st.flow, st.state.Dec.Name(), st.state.Err)
-		}
-		f := *st.flow
-		f.Metadata = maps.Clone(f.Metadata)
-		bodies := store.BodiesPending
-		if closing {
-			bodies = store.BodiesFinal
-		}
-		writes = append(writes, store.FlowWrite{Flow: &f, Bodies: bodies})
-		st.dirty = false
-		if closing {
-			delete(i.wsStates, key)
-		}
+		collect(key, st.flow, &st.dirty, closing)
 	}
-	i.wsDecMu.Unlock()
+	for _, item := range tcpItems {
+		processTCP(item.key, item.st, item.closing)
+	}
+	for _, item := range wsItems {
+		processWS(item.key, item.st, item.closing)
+	}
+	pctx, cancel := pushPersistContext(ctx)
+	defer cancel()
 	if len(writes) > 0 {
-		if _, err := i.st.InsertFlowWrites(ctx, sid, aid, writes); err != nil {
+		if _, err := i.st.InsertFlowWrites(pctx, sid, aid, writes); err != nil {
 			return err
 		}
 		for _, w := range writes {
-			if ls != nil {
-				ls.publish(flowToProto(w.Flow), false)
+			if ls == nil {
+				continue
 			}
+			if w.Bodies == store.BodiesPending {
+				ls.onFlow(w.Flow, false)
+				continue
+			}
+			ls.publish(flowToProto(w.Flow), false)
+			ls.mu.Lock()
+			delete(ls.dflows, w.Flow.ID)
+			ls.mu.Unlock()
 		}
 	}
 	if len(msgs) > 0 {
-		if _, err := i.st.InsertMessages(ctx, sid, msgs); err != nil {
+		if _, err := i.st.InsertMessages(pctx, sid, msgs); err != nil {
 			return err
 		}
 		for _, m := range msgs {
@@ -365,7 +515,9 @@ func (i *Ingest) persistPushedDecoders(ctx context.Context, sid, aid string, ls 
 		}
 	}
 	if len(failures) > 0 {
-		return i.st.RecordUndecoded(ctx, sid, failures)
+		if err := i.st.RecordUndecoded(pctx, sid, failures); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
 	"github.com/nklyshko/traffic-deck/gateway/internal/filter"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
@@ -61,6 +62,7 @@ func (v *Viewer) ListSessions(ctx context.Context, req *trafficv1.ListSessionsRe
 }
 
 func (v *Viewer) GetFlow(ctx context.Context, req *trafficv1.GetFlowRequest) (*trafficv1.Flow, error) {
+	pending := v.pendingPush(req.GetSessionId(), req.GetFlowId())
 	f, err := v.st.GetFlow(ctx, req.GetSessionId(), req.GetFlowId())
 	if errors.Is(err, store.ErrNotFound) {
 		// A live native-decode flow isn't persisted to the store until the session closes,
@@ -74,6 +76,14 @@ func (v *Viewer) GetFlow(ctx context.Context, req *trafficv1.GetFlowRequest) (*t
 	}
 	if err != nil {
 		return nil, storeStatus(err, "get flow")
+	}
+	if pending != nil {
+		if f.RequestBody == nil {
+			f.RequestBody = liveBody(pending.RequestBody, contentType(pending.RequestHeaders), pending.RequestBodyEncoding)
+		}
+		if f.ResponseBody == nil {
+			f.ResponseBody = liveBody(pending.ResponseBody, contentType(pending.ResponseHeaders), pending.ResponseBodyEncoding)
+		}
 	}
 	return f, nil
 }
@@ -177,6 +187,9 @@ func (v *Viewer) StreamFlows(req *trafficv1.StreamFlowsRequest, srv grpc.ServerS
 	}
 	_, sub, cancel := ls.subscribe()
 	defer cancel()
+	if sub == nil {
+		return srv.Send(endedEvent(ls.finalStatus()))
+	}
 	// Tell the viewer its subscription is live. Without a marker it cannot know when the
 	// gap closes: a flow published between its QueryFlows and this subscribe is in neither
 	// result, and the only fix available to it — query again — has to happen *after* this
@@ -207,9 +220,13 @@ func (v *Viewer) StreamFlows(req *trafficv1.StreamFlowsRequest, srv grpc.ServerS
 			return nil
 		case ev, ok := <-sub.ch:
 			if !ok {
-				// The hub closed the live session: the capture has ended, and saying so
-				// is what stops the viewer resubscribing to a session that is over.
-				return srv.Send(endedEvent(trafficv1.SessionStatus_SESSION_STATUS_CLOSED))
+				// The hub closed the live session (and its queued terminal event was
+				// dropped on a full buffer): send the authoritative terminal status once
+				// so the viewer knows whether the capture ended cleanly or errored.
+				return srv.Send(endedEvent(ls.finalStatus()))
+			}
+			if se := ev.GetSessionEvent(); se != nil && finalized(se.GetStatus()) {
+				return srv.Send(endedEvent(se.GetStatus()))
 			}
 			if err := send(ev); err != nil {
 				return err
@@ -260,7 +277,28 @@ func (v *Viewer) waitForLive(ctx context.Context, sessionID string) *liveSession
 	}
 }
 
+// Pin the immutable snapshot before checking storage: a close can commit and
+// release it between a store miss and a subsequent hub lookup.
+func (v *Viewer) pendingPush(sid, id string) *decode.Flow {
+	ls := v.hub.get(sid)
+	if ls == nil || ls.pw != nil {
+		return nil
+	}
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return ls.dflows[id]
+}
+
 func (v *Viewer) GetBody(req *trafficv1.GetBodyRequest, srv grpc.ServerStreamingServer[trafficv1.BodyChunk]) error {
+	if f := v.pendingPush(req.GetSessionId(), req.GetFlowId()); f != nil {
+		data := f.RequestBody
+		if req.GetResponse() {
+			data = f.ResponseBody
+		}
+		if len(data) > 0 {
+			return streamBytes(srv, data)
+		}
+	}
 	body, _, err := v.st.GetBodyBytes(srv.Context(), req.GetSessionId(), req.GetFlowId(), req.GetResponse())
 	if errors.Is(err, store.ErrNotFound) {
 		// Like GetFlow: an unpersisted live flow's body is served from the hub.

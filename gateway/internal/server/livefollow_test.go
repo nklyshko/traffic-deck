@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
@@ -16,6 +20,152 @@ import (
 // come from QueryFlows and its updates from here (ADR-0012 §4). So the ways this stream
 // can end, and the events that say which happened, are what a live pane's correctness
 // rests on — a stream that ends quietly reads as a capture with no traffic.
+
+func TestLiveUploadOwnership(t *testing.T) {
+	ctx := context.Background()
+	env := newPushErrorTestEnv(t)
+	handle, err := env.ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := handle.GetSessionId()
+	begin := func() error {
+		return env.ing.UploadCapture(&fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{
+			{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{
+				SessionId: sid, Mode: trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE,
+			}}},
+		}})
+	}
+	defer env.hub.stop(sid)
+	if err := begin(); err != nil {
+		t.Fatal(err)
+	}
+	original := env.hub.get(sid)
+	defer original.stopDecode()
+	_, sub, cancel := original.subscribe()
+	defer cancel()
+	if err := begin(); status.Code(err) != codes.AlreadyExists || env.hub.get(sid) != original {
+		t.Fatalf("duplicate upload: %v, want AlreadyExists and original session", err)
+	}
+	batch := &trafficv1.CaptureChunk{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{SessionId: sid}}}
+	if err := env.ing.UploadCapture(&fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{batch, batch}}); status.Code(err) != codes.InvalidArgument || env.hub.get(sid) != original {
+		t.Fatalf("malformed batch upload: %v, want InvalidArgument and original session", err)
+	}
+	env.ing.beginFinalize(sid)
+	env.hub.drain(sid)
+	err = begin()
+	env.ing.endFinalize(sid)
+	if status.Code(err) != codes.Aborted || env.hub.get(sid) != original {
+		t.Fatalf("upload during close: %v, want Aborted and original session", err)
+	}
+	if _, err := env.ing.finalizeSession(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-sub.ch:
+		if ev.GetSessionEvent().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+			t.Fatalf("unexpected terminal event: %v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("original subscriber never notified")
+	}
+	if _, ok := <-sub.ch; ok {
+		t.Fatal("extra event after close")
+	}
+	if err := begin(); status.Code(err) != codes.FailedPrecondition || env.hub.get(sid) != nil {
+		t.Fatalf("upload after close: %v, want FailedPrecondition and no session", err)
+	}
+}
+
+type brokenUpload struct {
+	*fakeUploadStream
+	disconnect chan struct{}
+}
+
+func (s *brokenUpload) Recv() (*trafficv1.CaptureChunk, error) {
+	if s.pos == 0 {
+		return s.fakeUploadStream.Recv()
+	}
+	<-s.disconnect
+	return nil, context.Canceled
+}
+
+func TestLiveUploadRecovery(t *testing.T) {
+	for _, scenario := range []string{"duplicate", "close", "second Begin"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			env := newPushErrorTestEnv(t)
+			handle, err := env.ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := handle.GetSessionId()
+			begin := &trafficv1.CaptureChunk{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{
+				SessionId: sid, Mode: trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE,
+			}}}
+			synctest.Test(t, func(t *testing.T) {
+				defer env.hub.stop(sid)
+				owner := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{begin}}
+				if scenario == "second Begin" {
+					owner.chunks = append(owner.chunks, begin)
+					if err := env.ing.UploadCapture(owner); status.Code(err) != codes.InvalidArgument {
+						t.Errorf("second Begin = %v, want InvalidArgument", err)
+					}
+				} else {
+					disconnect := make(chan struct{})
+					done := make(chan error, 1)
+					go func() { done <- env.ing.UploadCapture(&brokenUpload{owner, disconnect}) }()
+					synctest.Wait()
+					// Break the owner while the competing RPC holds the guard for its catalog lookup.
+					lookup := cancelOnLookupContext{ctx, sync.OnceFunc(func() {
+						close(disconnect)
+						synctest.Wait()
+					})}
+					if scenario == "duplicate" {
+						err := env.ing.UploadCapture(&fakeUploadStream{ctx: lookup, chunks: []*trafficv1.CaptureChunk{begin}})
+						if status.Code(err) != codes.AlreadyExists {
+							t.Fatalf("duplicate = %v, want AlreadyExists", err)
+						}
+					} else if _, err := env.ing.finalizeSession(lookup, sid); err != nil {
+						t.Fatal(err)
+					}
+					if err := <-done; err != context.Canceled {
+						t.Fatalf("owner = %v, want canceled", err)
+					}
+				}
+				sess, err := env.st.GetSession(ctx, sid)
+				if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || env.hub.get(sid) != nil {
+					t.Fatalf("want CLOSED and removed from hub, got %v, %v", sess, err)
+				}
+			})
+		})
+	}
+}
+
+func TestFinishNotifiesOnlyDrainedInstance(t *testing.T) {
+	const sid = "reused"
+	hub := newLiveHub()
+	original := hub.startPassive(sid)
+	_, sub, cancel := original.subscribe()
+	defer cancel()
+	drained := hub.drain(sid)
+	// Simulate ID reuse even though normal upload registration now rejects it.
+	delete(hub.sessions, sid)
+	replacement := hub.startPassive(sid)
+	defer hub.stop(sid)
+	hub.finish(sid, drained, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+	if hub.get(sid) != replacement || replacement.closed {
+		t.Fatal("finish affected replacement")
+	}
+	select {
+	case ev := <-sub.ch:
+		if ev.GetSessionEvent().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+			t.Fatalf("unexpected terminal event: %v", ev)
+		}
+	default:
+		t.Fatal("drained subscriber never notified")
+	}
+}
 
 // openSession returns a store holding one session with the given status, and a hub with
 // nothing registered for it — the state between `capture start` and the source's first
@@ -226,5 +376,83 @@ func TestFollowAsksAViewerToResyncAfterDroppedEvents(t *testing.T) {
 	})
 	if s.flowCount() >= liveEventBuffer+64 {
 		t.Fatal("nothing was dropped; this test no longer exercises a slow subscriber")
+	}
+}
+
+func TestFollowDeliversSingleAuthoritativeTerminalStatus(t *testing.T) {
+	cases := []struct {
+		name      string
+		stopSt    trafficv1.SessionStatus
+		fillQueue bool
+		wantEnd   trafficv1.SessionStatus
+	}{
+		{name: "normal_non_full", stopSt: trafficv1.SessionStatus_SESSION_STATUS_CLOSED, wantEnd: trafficv1.SessionStatus_SESSION_STATUS_CLOSED},
+		{name: "errored_non_full", stopSt: trafficv1.SessionStatus_SESSION_STATUS_ERROR, wantEnd: trafficv1.SessionStatus_SESSION_STATUS_ERROR},
+		{name: "normal_full_queue", stopSt: trafficv1.SessionStatus_SESSION_STATUS_CLOSED, fillQueue: true, wantEnd: trafficv1.SessionStatus_SESSION_STATUS_CLOSED},
+		{name: "errored_full_queue", stopSt: trafficv1.SessionStatus_SESSION_STATUS_ERROR, fillQueue: true, wantEnd: trafficv1.SessionStatus_SESSION_STATUS_ERROR},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			st, hub, sid := openSession(t, trafficv1.SessionStatus_SESSION_STATUS_OPEN)
+			ls := hub.startPassive(sid)
+			v := NewViewer(st, hub)
+
+			var got []trafficv1.SessionStatus
+			done := make(chan struct{})
+			if tc.fillQueue {
+				s := &gatedStream{collectStream: collectStream{ctx: ctx}, gate: make(chan struct{})}
+				go func() {
+					defer close(done)
+					if err := v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Follow: true}, s); err != nil {
+						t.Errorf("StreamFlows: %v", err)
+					}
+				}()
+				waitForSubscriber(t, ls)
+				for i := 0; i < liveEventBuffer+8; i++ {
+					ls.publish(&trafficv1.Flow{Id: uuid.NewString(), Method: "GET", Authority: "a.example.com"}, true)
+				}
+				hub.stopWithStatus(sid, tc.stopSt)
+				close(s.gate)
+				<-done
+				got = sessionStatuses(&s.collectStream)
+			} else {
+				s := &collectStream{ctx: ctx}
+				go func() {
+					defer close(done)
+					if err := v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Follow: true}, s); err != nil {
+						t.Errorf("StreamFlows: %v", err)
+					}
+				}()
+				waitForSubscriber(t, ls)
+				ls.publish(&trafficv1.Flow{Id: "f1", Method: "GET", Authority: "a.example.com"}, true)
+				hub.stopWithStatus(sid, tc.stopSt)
+				<-done
+				got = sessionStatuses(s)
+				want := []trafficv1.SessionStatus{trafficv1.SessionStatus_SESSION_STATUS_OPEN, tc.wantEnd}
+				if !slices.Equal(got, want) {
+					t.Fatalf("session statuses = %v, want %v", got, want)
+				}
+				return
+			}
+
+			if len(got) < 2 || got[0] != trafficv1.SessionStatus_SESSION_STATUS_OPEN {
+				t.Fatalf("session statuses = %v, want OPEN first", got)
+			}
+			if last := got[len(got)-1]; last != tc.wantEnd {
+				t.Fatalf("session statuses = %v, want last %v", got, tc.wantEnd)
+			}
+			var terminalCount int
+			for _, status := range got {
+				if finalized(status) {
+					terminalCount++
+				}
+			}
+			if terminalCount != 1 {
+				t.Fatalf("session statuses = %v, want exactly 1 terminal event, got %d", got, terminalCount)
+			}
+		})
 	}
 }

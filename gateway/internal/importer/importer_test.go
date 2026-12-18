@@ -3,10 +3,12 @@ package importer
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -284,4 +286,241 @@ func TestImportDefaultsToNativeEngine(t *testing.T) {
 	if len(undecoded) != 1 || undecoded[0].Reason != decode.UndecodedUnparsed {
 		t.Fatalf("undecoded = %+v, want 1 unparsed record from native default", undecoded)
 	}
+}
+
+type cancelOnFeedSession struct {
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnFeedSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	s.cancel()
+	return nil, nil
+}
+
+func (s *cancelOnFeedSession) Close() error { return nil }
+
+func TestImportCancelAfterSessionCreationMarksError(t *testing.T) {
+	freshCtx := context.Background()
+
+	t.Run("cancel_during_import_decode_marks_error", func(t *testing.T) {
+		st, err := store.Open(freshCtx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		obj, err := objstore.NewFSStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		magic := []byte{0x01, 0x02, 'C', 'A', 'N', 'C', 'E', 'L'}
+		p := newTestPcap(t)
+		cli, srv := net.IPv4(10, 0, 0, 1), net.IPv4(10, 0, 0, 2)
+		p.tcp(t, cli, srv, 42000, 9000, 100, magic)
+		p.tcp(t, srv, cli, 9000, 42000, 200, []byte("ACK"))
+		pcapPath := filepath.Join(t.TempDir(), "cancel.pcap")
+		if err := os.WriteFile(pcapPath, p.buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		importCtx, cancel := context.WithCancel(freshCtx)
+		defer cancel()
+
+		t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+		if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+			Descriptor: &trafficv1.DecoderDescriptor{
+				Name:      "canceler",
+				Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+				Match:     []*trafficv1.DecoderMatchRules{{Prefix: []*trafficv1.DecoderPrefix{{Magic: magic}}}},
+			},
+			NewSession: func(decoders.ConnMeta) decoders.Session { return &cancelOnFeedSession{cancel: cancel} },
+		}}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := Import(importCtx, st, obj, Options{PcapPath: pcapPath, Label: "canceled-import", Engine: decode.EngineNative}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Import() err = %v, want context.Canceled", err)
+		}
+
+		sessions, err := st.ListSessions(freshCtx, 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sessions) != 1 {
+			t.Fatalf("sessions count = %d, want 1", len(sessions))
+		}
+		if got := sessions[0].GetStatus(); got != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+			t.Fatalf("session status = %s, want SESSION_STATUS_ERROR", got)
+		}
+	})
+
+	t.Run("finalize_with_canceled_ctx_marks_error", func(t *testing.T) {
+		st, err := store.Open(freshCtx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		const sid = "decoding-sess"
+		if err := st.CreateSession(freshCtx, store.NewSession{
+			ID:     sid,
+			Label:  "stuck",
+			Source: "import",
+			Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(freshCtx)
+		cancel()
+		if _, err := Finalize(canceledCtx, st, FinalizeOptions{
+			SessionID: sid,
+			PcapPath:  filepath.Join(t.TempDir(), "unused.pcap"),
+			Engine:    decode.EngineNative,
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Finalize() err = %v, want context.Canceled", err)
+		}
+
+		sess, err := st.GetSession(freshCtx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sess.GetStatus(); got != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+			t.Fatalf("session status = %s, want SESSION_STATUS_ERROR", got)
+		}
+	})
+
+	t.Run("surfaces_cleanup_failure", func(t *testing.T) {
+		st, err := store.Open(freshCtx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const sid = "closed-store-sess"
+		if err := st.CreateSession(freshCtx, store.NewSession{
+			ID:     sid,
+			Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+
+		canceledCtx, cancel := context.WithCancel(freshCtx)
+		cancel()
+		_, err = Finalize(canceledCtx, st, FinalizeOptions{
+			SessionID: sid,
+			PcapPath:  filepath.Join(t.TempDir(), "unused.pcap"),
+			Engine:    decode.EngineNative,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Finalize() err = %v, want wrapped context.Canceled", err)
+		}
+		if !strings.Contains(err.Error(), "mark session error:") {
+			t.Fatalf("Finalize() err = %q, want surfaced cleanup failure", err.Error())
+		}
+	})
+
+	t.Run("preserves_committed_flow_count_when_post_insert_step_fails", func(t *testing.T) {
+		root := t.TempDir()
+		st, err := store.Open(freshCtx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		const sid = "post-insert-fail"
+		if err := st.CreateSession(freshCtx, store.NewSession{
+			ID:     sid,
+			Source: "import",
+			Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Materialize the session bundle schema so we can attach a trigger that aborts
+		// InsertMessages right after InsertFlows commits.
+		if _, err := st.CountFlows(freshCtx, sid); err != nil {
+			t.Fatal(err)
+		}
+		bundleDB, err := sql.Open("sqlite", filepath.Join(root, "sessions", sid, "flows.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bundleDB.Close()
+		if _, err := bundleDB.ExecContext(freshCtx, `CREATE TRIGGER fail_msg_insert BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'injected message failure'); END;`); err != nil {
+			t.Fatal(err)
+		}
+
+		p := newTestPcap(t)
+		cli, srv := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+		wsReq := "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+		wsResp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+		p.tcp(t, cli, srv, 41001, 80, 1000, []byte(wsReq))
+		p.tcp(t, srv, cli, 80, 41001, 2000, []byte(wsResp))
+		p.tcp(t, cli, srv, 41001, 80, 1000+uint32(len(wsReq)), wsBinaryFrame([]byte("hi"), true))
+		pcapPath := filepath.Join(t.TempDir(), "ws.pcap")
+		if err := os.WriteFile(pcapPath, p.buf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = Finalize(freshCtx, st, FinalizeOptions{
+			SessionID: sid,
+			PcapPath:  pcapPath,
+			Engine:    decode.EngineNative,
+		})
+		if err == nil || !strings.Contains(err.Error(), "injected message failure") {
+			t.Fatalf("Finalize() err = %v, want injected message failure", err)
+		}
+		sess, err := st.GetSession(freshCtx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+			t.Fatalf("status = %s, want SESSION_STATUS_ERROR", sess.GetStatus())
+		}
+		flows, err := st.ListFlows(freshCtx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int(sess.GetFlowCount()) != len(flows) || len(flows) != 1 {
+			t.Fatalf("catalog flow_count=%d, stored flows=%d, want 1", sess.GetFlowCount(), len(flows))
+		}
+	})
+
+	t.Run("preserves_committed_flow_count_on_canceled_ctx", func(t *testing.T) {
+		st, err := store.Open(freshCtx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		const sid = "canceled-after-flows"
+		if err := st.CreateSession(freshCtx, store.NewSession{
+			ID:     sid,
+			Source: "import",
+			Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateAnalysis(freshCtx, store.NewAnalysis{ID: "a1", SessionID: sid, Engine: decode.EngineNative}); err != nil {
+			t.Fatal(err)
+		}
+		n, err := st.InsertFlows(freshCtx, sid, "a1", []*decode.Flow{
+			{ID: "f1", Method: "GET", Authority: "example.com", Path: "/1"},
+			{ID: "f2", Method: "GET", Authority: "example.com", Path: "/2"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		canceledCtx, cancel := context.WithCancel(freshCtx)
+		cancel()
+		if err := failFinalize(canceledCtx, st, sid, "finish session", n, context.Canceled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("failFinalize() err = %v, want context.Canceled", err)
+		}
+		sess, err := st.GetSession(freshCtx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR || sess.GetFlowCount() != 2 {
+			t.Fatalf("session = (%s, count=%d), want (ERROR, count=2)", sess.GetStatus(), sess.GetFlowCount())
+		}
+	})
 }

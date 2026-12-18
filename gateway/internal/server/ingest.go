@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -25,6 +26,18 @@ import (
 )
 
 const maxChunkBytes = 1 << 20 // advertised upload chunk size
+
+// pushPersistTimeout bounds SQLite persistence for an accepted PushFlows batch
+// independently of client RPC cancellation so a slow decoder cannot turn a client
+// push deadline into a terminal session failure (ADR-0016 §8).
+const pushPersistTimeout = 30 * time.Second
+
+func pushPersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), pushPersistTimeout)
+}
 
 // maxSessionFileBytes bounds where a client may write within a session's pcap or key.log.
 // The write offset arrives on the wire, so this is what stops a crafted offset from
@@ -62,24 +75,30 @@ type Ingest struct {
 	// its many PushFlows streams — the addon opens one stream per flow/message.
 	// liveAnalyses is the live-decode counterpart, created at session start because rows
 	// reference it throughout the capture now, not only at close (ADR-0011 §7).
-	// pushGate serializes PushFlows batches (RLock) against CloseSession's final
-	// decoder teardown (Lock) so a late tcp_end push cannot overwrite a decoded flow.
-	pushGate     sync.RWMutex
+	// pushGates serializes PushFlows batches (RLock) against CloseSession's and
+	// dropPushState's teardown (Lock) per session, and serializes first-push catalog
+	// lookup without holding pushMu across I/O. Entries are ref-counted under pushMu.
+	pushGates    map[string]*pushGate
 	pushMu       sync.Mutex
 	pushAnalyses map[string]string // sessionID -> analysisID
 	closedPush   map[string]bool   // sessionID -> finalized; reject late PushFlows
+	failedPush   map[string]struct{} // sessionIDs with a terminal push error; blocks close overwrite
 	liveAnalyses map[string]string // sessionID -> analysisID
 
 	// stopCapture ends the capture feeding a session, for when its flush fails and the
 	// session can no longer be recorded (ADR-0011 §5). Set by Register; nil in tests.
 	stopCapture func(ctx context.Context, sessionID string) error
 
-	// finalizing holds the sessions a finalizeSession call is working on. A close can race
+	// Test-only synchronization hooks so concurrent push races can be reproduced without sleeps.
+	beforePushLookup    func(ctx context.Context, sessionID string)
+	beforePushBatchLock func(sessionID string)
+
+	// finalizing serializes live startup and finalization. A close can race
 	// an upload stream that breaks right after it (the client cancels the stream once it
 	// has closed the session), and a second finalize of a session the first one closed
 	// would run a whole tshark batch decode and store a second analysis.
 	finalizeMu sync.Mutex
-	finalizing map[string]bool
+	finalizing map[string]chan struct{}
 
 	// wsStates runs protocol WebSocket decoders over pushed binary frames (the push path
 	// bypasses the tshark/Go decoders), keyed by (sessionID, flowID).
@@ -123,56 +142,220 @@ func (i *Ingest) liveAnalysis(sid string) (string, error) {
 	return aid, nil
 }
 
+const ingestErrorKey = "ingest.error"
+
 // onFlushError ends a session whose incremental flush failed. Its record is no longer
-// being written, so the capture must not keep running: mark the session errored and stop
-// the source. Everything flushed before the failure stays readable in the bundle, which
-// is what makes stopping the recoverable choice (ADR-0011 §5).
+// being written, so the capture must not keep running: drain decode/flusher, mark the
+// session errored, stop the source, and close live subscribers with ERROR (ADR-0011 §5).
 func (i *Ingest) onFlushError(sid string, ferr error) {
+	busy := i.beginFinalize(sid)
+	// The current owner may be waiting for this flusher to exit, or may fail before drain.
+	go func() {
+		for busy != nil {
+			<-busy
+			busy = i.beginFinalize(sid)
+		}
+		defer i.endFinalize(sid)
+		if sess, err := i.st.GetSession(context.Background(), sid); err == nil && finalized(sess.GetStatus()) {
+			i.hub.stopWithStatus(sid, sess.GetStatus())
+			return
+		}
+		ls := i.hub.drain(sid)
+		i.finishSessionErrored(sid, ferr)
+		i.hub.finish(sid, ls, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+	}()
+}
+
+func (i *Ingest) failPushSession(sid string, cause error) {
+	i.dropPushState(sid)
+	if i.hub != nil {
+		i.hub.stopWithStatus(sid, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+	}
+	i.finishSessionErrored(sid, cause)
+}
+
+func (i *Ingest) finishSessionErrored(sid string, cause error) {
 	ctx := context.Background()
+	log.Printf("session %s: ingest failed, closing session: %v", sid, cause)
+	if cause != nil {
+		if err := i.st.SetSessionMetadata(ctx, sid, map[string]string{ingestErrorKey: cause.Error()}); err != nil {
+			log.Printf("session %s: recording ingest error metadata: %v", sid, err)
+		}
+	}
 	n, err := i.st.CountFlows(ctx, sid)
 	if err != nil {
-		log.Printf("session %s: counting flows after flush failure: %v", sid, err)
+		log.Printf("session %s: counting flows after ingest failure: %v", sid, err)
 	}
 	if err := i.st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_ERROR, n); err != nil {
-		log.Printf("session %s: marking errored after flush failure: %v", sid, err)
+		log.Printf("session %s: marking errored after ingest failure: %v", sid, err)
 	}
-	if i.stopCapture != nil {
-		if err := i.stopCapture(ctx, sid); err != nil {
-			log.Printf("session %s: stopping capture after flush failure: %v", sid, err)
-		}
+	if stop := i.stopCapture; stop != nil {
+		// A stalled source must not delay terminal events or hold the finalization guard.
+		go func() {
+			stopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := stop(stopCtx, sid); err != nil {
+				log.Printf("session %s: stopping capture after ingest failure: %v", sid, err)
+			}
+		}()
 	}
 }
 
 var errPushClosed = status.Error(codes.FailedPrecondition, "session is closed")
 
-// pushAnalysis returns the session's push analysis id, creating it once. Shared across the
-// addon's many concurrent PushFlows streams so they don't each create an analysis.
-// Rejects finalized sessions (both in-memory closedPush and catalog status after restart).
-func (i *Ingest) pushAnalysis(ctx context.Context, sid string) (string, error) {
+type pushGate struct {
+	mu     sync.RWMutex
+	init   chan struct{} // waiters must be able to abandon initialization without blocking close
+	refs   int        // active holders under pushMu; deleted when refs drops to 0
+}
+
+func (i *Ingest) acquirePushGate(sid string, allowClosed bool) *pushGate {
 	i.pushMu.Lock()
 	defer i.pushMu.Unlock()
+	if g := i.pushGates[sid]; g != nil {
+		if !allowClosed && i.closedPush[sid] {
+			return nil
+		}
+		g.refs++
+		return g
+	}
 	if i.closedPush[sid] {
-		return "", errPushClosed
+		return nil
+	}
+	if i.pushGates == nil {
+		i.pushGates = map[string]*pushGate{}
+	}
+	g := &pushGate{refs: 1, init: make(chan struct{}, 1)}
+	i.pushGates[sid] = g
+	return g
+}
+
+func (i *Ingest) releasePushGate(sid string, g *pushGate) {
+	if g == nil {
+		return
+	}
+	i.pushMu.Lock()
+	g.refs--
+	if g.refs == 0 && i.pushGates[sid] == g {
+		delete(i.pushGates, sid)
+	}
+	i.pushMu.Unlock()
+}
+
+func (i *Ingest) isPushClosed(sid string) bool {
+	i.pushMu.Lock()
+	defer i.pushMu.Unlock()
+	return i.closedPush[sid]
+}
+
+// markPushFailed publishes terminal failure under pushMu before releasing the batch mutex
+// so queued pushes and concurrent closes cannot write rows or mark the session CLOSED
+// while exclusive teardown waits for the session gate Lock. Returns true only for the first failure.
+func (i *Ingest) markPushFailed(sid string) bool {
+	i.pushMu.Lock()
+	defer i.pushMu.Unlock()
+	return i.markPushFailedLocked(sid)
+}
+
+func (i *Ingest) markPushFailedLocked(sid string) bool {
+	if i.closedPush == nil {
+		i.closedPush = map[string]bool{}
+	}
+	i.closedPush[sid] = true
+	if i.failedPush == nil {
+		i.failedPush = map[string]struct{}{}
+	}
+	if _, already := i.failedPush[sid]; already {
+		return false
+	}
+	i.failedPush[sid] = struct{}{}
+	return true
+}
+
+// pushAnalysis returns the session's push analysis id, creating it once. Shared across the
+// addon's many concurrent PushFlows streams so they don't each create an analysis.
+// Rejects missing, unreadable, and finalized sessions before creating any per-session DB.
+func (i *Ingest) pushAnalysis(ctx context.Context, sid string, gate *pushGate) (aid string, persistErr error, rpcErr error) {
+	i.pushMu.Lock()
+	if i.closedPush[sid] {
+		i.pushMu.Unlock()
+		return "", nil, errPushClosed
 	}
 	if aid, ok := i.pushAnalyses[sid]; ok {
-		return aid, nil
+		i.pushMu.Unlock()
+		return aid, nil, nil
 	}
-	if sess, err := i.st.GetSession(ctx, sid); err == nil && finalized(sess.GetStatus()) {
+	i.pushMu.Unlock()
+
+	// Queue time counts against the lookup budget: each waiter holds a read lock against close.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, pushPersistTimeout)
+	defer cancelLookup()
+	select {
+	case gate.init <- struct{}{}:
+		defer func() { <-gate.init }()
+	case <-lookupCtx.Done():
+		return "", nil, status.FromContextError(lookupCtx.Err()).Err()
+	}
+	// Both cases can be ready when cancellation races the previous initializer.
+	if err := lookupCtx.Err(); err != nil {
+		return "", nil, status.FromContextError(err).Err()
+	}
+
+	i.pushMu.Lock()
+	if i.closedPush[sid] {
+		i.pushMu.Unlock()
+		return "", nil, errPushClosed
+	}
+	if aid, ok := i.pushAnalyses[sid]; ok {
+		i.pushMu.Unlock()
+		return aid, nil, nil
+	}
+	i.pushMu.Unlock()
+
+	if i.beforePushLookup != nil {
+		i.beforePushLookup(lookupCtx, sid)
+	}
+	sess, err := i.st.GetSession(lookupCtx, sid)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return "", nil, status.Error(codes.NotFound, "session not found")
+		case errors.Is(err, context.Canceled):
+			return "", nil, status.Error(codes.Canceled, err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			return "", nil, status.Error(codes.DeadlineExceeded, err.Error())
+		default:
+			return "", nil, status.Errorf(codes.Internal, "get session: %v", err)
+		}
+	}
+	if finalized(sess.GetStatus()) {
+		i.pushMu.Lock()
 		if i.closedPush == nil {
 			i.closedPush = map[string]bool{}
 		}
 		i.closedPush[sid] = true
-		return "", errPushClosed
+		i.pushMu.Unlock()
+		return "", nil, errPushClosed
 	}
+	pctx, cancel := pushPersistContext(ctx)
+	defer cancel()
+	aid = uuid.NewString()
+	if err := i.st.CreateAnalysis(pctx, store.NewAnalysis{ID: aid, SessionID: sid, Engine: "mitmproxy"}); err != nil {
+		i.pushMu.Lock()
+		i.markPushFailedLocked(sid)
+		i.pushMu.Unlock()
+		return "", err, status.Errorf(codes.Internal, "create analysis: %v", err)
+	}
+	i.pushMu.Lock()
 	if i.pushAnalyses == nil {
 		i.pushAnalyses = map[string]string{}
 	}
-	aid := uuid.NewString()
-	if err := i.st.CreateAnalysis(ctx, store.NewAnalysis{ID: aid, SessionID: sid, Engine: "mitmproxy"}); err != nil {
-		return "", err
-	}
 	i.pushAnalyses[sid] = aid
-	return aid, nil
+	i.pushMu.Unlock()
+	return aid, nil, nil
 }
 
 func pcapKey(sid string) string   { return path.Join("sessions", sid, "capture.pcap") }
@@ -198,6 +381,68 @@ func (i *Ingest) OpenSession(ctx context.Context, req *trafficv1.OpenSessionRequ
 	return &trafficv1.SessionHandle{SessionId: sid, MaxChunkBytes: maxChunkBytes}, nil
 }
 
+func (i *Ingest) unfinalizedSession(ctx context.Context, sid string) (*trafficv1.Session, error) {
+	sess, err := i.st.GetSession(ctx, sid)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return nil, status.Error(codes.NotFound, "session not found")
+		case errors.Is(err, context.Canceled):
+			return nil, status.Error(codes.Canceled, err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, status.Error(codes.DeadlineExceeded, err.Error())
+		default:
+			return nil, status.Errorf(codes.Internal, "get session: %v", err)
+		}
+	}
+	if finalized(sess.GetStatus()) {
+		return nil, status.Errorf(codes.FailedPrecondition, "session already finalized (%s)", sess.GetStatus())
+	}
+	return sess, nil
+}
+
+func (i *Ingest) startLiveUpload(ctx context.Context, sid string) error {
+	// Keep close from draining between the catalog check and decoder registration.
+	if i.beginFinalize(sid) != nil {
+		return errFinalizing
+	}
+	defer i.endFinalize(sid)
+	sess, err := i.unfinalizedSession(ctx, sid)
+	if err != nil {
+		return err
+	}
+	if err := i.obj.WriteAt(keylogKey(sid), nil, 0); err != nil {
+		return status.Errorf(codes.Internal, "create key log: %v", err)
+	}
+	keylogLocal, _ := i.obj.LocalPath(keylogKey(sid))
+	if !i.hub.start(sid, keylogLocal, sess.GetMetadata()[captureIsolatedKey] == "true") {
+		return status.Error(codes.AlreadyExists, "live upload already started")
+	}
+	return nil
+}
+
+// A competing startup can reject a duplicate without closing the abandoned session.
+func (i *Ingest) recoverUpload(sid string, live bool, cause error) error {
+	if sid == "" {
+		return cause
+	}
+	for busy := i.beginFinalize(sid); busy != nil; busy = i.beginFinalize(sid) {
+		<-busy
+	}
+	defer i.endFinalize(sid)
+	if !live && i.hub.get(sid) != nil {
+		return cause // A batch upload does not own another stream's live decoder.
+	}
+	// Capture clients do not resume, and the stream context may already be canceled.
+	_, err := i.finalizeOwned(context.Background(), sid, true)
+	if err == nil {
+		log.Printf("upload %s broke (%v); finalized what was captured", sid, cause)
+	} else if status.Code(err) != codes.FailedPrecondition && !errors.Is(err, errFinalizing) {
+		log.Printf("upload %s broke (%v); auto-finalize failed too: %v", sid, cause, err)
+	}
+	return cause
+}
+
 // UploadCapture streams pcap + key.log chunks into the session bundle, writing
 // each at its byte offset (ordered, resumable). A live-decoded upload is also teed to the
 // live decoder; otherwise decode happens on CloseSession.
@@ -212,43 +457,21 @@ func (i *Ingest) UploadCapture(stream grpc.ClientStreamingServer[trafficv1.Captu
 			break
 		}
 		if err != nil {
-			// The upload stream broke before the client finished it — the source process
-			// died, or the connection dropped — and the CloseSession that normally
-			// finalizes the capture will never arrive. Left alone the session stays OPEN
-			// forever and, for a live capture, its decode goroutine and reassembly buffers
-			// leak until the gateway restarts (the manual escape hatch is ForceCloseSession).
-			// Reclaim it: finalize what was captured, on a fresh context since the stream's
-			// is already cancelled. The real capture clients do not resume a dropped upload,
-			// so there is nothing being truncated here. A client that closed the session and
-			// then dropped the stream lands here too; finalizeSession refuses that one.
-			if sid != "" {
-				_, ferr := i.finalizeSession(context.Background(), sid)
-				switch {
-				case ferr == nil:
-					log.Printf("upload %s broke (%v); finalized what was captured", sid, err)
-				case errors.Is(ferr, errFinalizing), status.Code(ferr) == codes.FailedPrecondition:
-					// Closed, or being closed, by CloseSession: nothing to reclaim.
-				default:
-					log.Printf("upload %s broke (%v); auto-finalize failed too: %v", sid, err, ferr)
-				}
-			}
-			return err
+			return i.recoverUpload(sid, live, err)
 		}
 		switch m := msg.GetMsg().(type) {
 		case *trafficv1.CaptureChunk_Begin:
+			if sid != "" {
+				return i.recoverUpload(sid, live, status.Error(codes.InvalidArgument, "UploadBegin must be the first frame"))
+			}
+			if m.Begin.GetMode() == trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE && i.liveDecode {
+				if err := i.startLiveUpload(stream.Context(), m.Begin.GetSessionId()); err != nil {
+					return err
+				}
+				live = true
+			}
 			sid = m.Begin.GetSessionId()
 			uploadID = m.Begin.GetUploadId()
-			if m.Begin.GetMode() == trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE && i.liveDecode {
-				live = true
-				// Ensure the key.log exists so the in-process decoder can tail it, then start live decode.
-				_ = i.obj.WriteAt(keylogKey(sid), nil, 0)
-				keylogLocal, _ := i.obj.LocalPath(keylogKey(sid))
-				isolated := false
-				if sess, err := i.st.GetSession(stream.Context(), sid); err == nil {
-					isolated = sess.GetMetadata()[captureIsolatedKey] == "true"
-				}
-				i.hub.start(sid, keylogLocal, isolated)
-			}
 		case *trafficv1.CaptureChunk_Data:
 			if sid == "" {
 				return status.Error(codes.InvalidArgument, "UploadBegin must precede data chunks")
@@ -311,28 +534,60 @@ func (i *Ingest) pushBatch(ctx context.Context, batch *trafficv1.FlowBatch) (uin
 	if sid == "" {
 		return 0, status.Error(codes.InvalidArgument, "FlowBatch.session_id required")
 	}
-	i.pushGate.RLock()
-	defer i.pushGate.RUnlock()
-	aid, err := i.pushAnalysis(ctx, sid) // one analysis per session, across all streams
-	if err != nil {
-		if errors.Is(err, errPushClosed) {
-			return 0, err
-		}
-		return 0, status.Errorf(codes.Internal, "create analysis: %v", err)
+	n, persistErr, rpcErr := i.pushBatchLocked(ctx, sid, batch)
+	if persistErr != nil {
+		i.failPushSession(sid, persistErr)
+	}
+	return n, rpcErr
+}
+
+func (i *Ingest) pushBatchLocked(ctx context.Context, sid string, batch *trafficv1.FlowBatch) (count uint32, persistErr error, rpcErr error) {
+	gate := i.acquirePushGate(sid, false)
+	if gate == nil {
+		return 0, nil, errPushClosed
+	}
+	gate.mu.RLock()
+	defer func() {
+		gate.mu.RUnlock()
+		i.releasePushGate(sid, gate)
+	}()
+	aid, persistErr, rpcErr := i.pushAnalysis(ctx, sid, gate) // one analysis per session, across all streams
+	if rpcErr != nil {
+		return 0, persistErr, rpcErr
 	}
 	ls := i.hub.startPassive(sid)
+	if i.beforePushBatchLock != nil {
+		i.beforePushBatchLock(sid)
+	}
+	ls.pushBatchMu.Lock()
+	defer ls.pushBatchMu.Unlock()
+	// Recheck after acquiring pushBatchMu: a sibling batch can fail and mark the session
+	// terminal while this goroutine already holds gate.RLock and blocks teardown.
+	if i.isPushClosed(sid) {
+		return 0, nil, errPushClosed
+	}
 
-	flows := batch.GetFlows()
-	dflows := make([]*decode.Flow, 0, len(flows))
-	for _, pf := range flows {
+	var flows []*trafficv1.Flow
+	dflows := make([]*decode.Flow, 0, len(batch.GetFlows()))
+	for _, pf := range batch.GetFlows() {
+		if ls.closingFlows[pf.GetId()] {
+			continue
+		}
+		flows = append(flows, pf)
 		if pf.GetId() == "" {
 			pf.Id = uuid.NewString() // keep persisted + live ids in sync
 		}
 		i.claimPushedTCP(pf, sid)
 		dflows = append(dflows, protoToDecodeFlow(pf))
 	}
-	if _, err := i.st.InsertFlows(ctx, sid, aid, dflows); err != nil {
-		return 0, status.Errorf(codes.Internal, "insert flows: %v", err)
+	insertCtx, cancelInsert := pushPersistContext(ctx)
+	_, insertErr := i.st.InsertFlows(insertCtx, sid, aid, dflows)
+	cancelInsert()
+	if insertErr != nil {
+		if i.markPushFailed(sid) {
+			persistErr = insertErr
+		}
+		return 0, persistErr, status.Errorf(codes.Internal, "insert flows: %v", insertErr)
 	}
 	for _, pf := range flows {
 		ls.markInBundle(pf.GetId())
@@ -345,29 +600,21 @@ func (i *Ingest) pushBatch(ctx context.Context, batch *trafficv1.FlowBatch) (uin
 	// decoder host session reframes data frames into protocol messages (carrying the original
 	// bytes in Raw); unclaimed frames are stored as-is.
 	msgs := batch.GetMessages()
-	var store []*decode.Message
-	var pub []*trafficv1.Message
+	var decoded []*decode.Message
 	for _, pm := range msgs {
-		if pm.GetId() == "" {
-			pm.Id = uuid.NewString()
+		if ls.closingFlows[pm.GetFlowId()] {
+			continue
 		}
-		for _, dm := range i.decodePushedMessage(sid, protoToDecodeMessage(pm)) {
-			store = append(store, dm)
-			pub = append(pub, wsMsgToProto(dm))
-		}
+		decoded = append(decoded, i.decodePushedMessage(sid, protoToDecodeMessage(pm))...)
 	}
-	if len(store) > 0 {
-		if _, err := i.st.InsertMessages(ctx, sid, store); err != nil {
-			return 0, status.Errorf(codes.Internal, "insert ws messages: %v", err)
+	touchedFlowIDs := collectBatchFlowIDs(flows, msgs, ls.closingFlows, batch.GetClosedFlowIds())
+	if err := i.persistPushedDecoders(ctx, sid, aid, ls, touchedFlowIDs, batch.GetClosedFlowIds(), decoded...); err != nil {
+		if i.markPushFailed(sid) {
+			persistErr = err
 		}
-		for _, pm := range pub {
-			ls.publishMessage(pm)
-		}
+		return 0, persistErr, status.Errorf(codes.Internal, "persist pushed decoders: %v", err)
 	}
-	if err := i.persistPushedDecoders(ctx, sid, aid, ls, false, batch.GetClosedFlowIds()); err != nil {
-		return 0, status.Errorf(codes.Internal, "persist pushed decoders: %v", err)
-	}
-	return uint32(len(flows)) + uint32(len(msgs)), nil
+	return uint32(len(batch.GetFlows())) + uint32(len(msgs)), nil, nil
 }
 
 // protoToDecodeFlow converts a pushed proto Flow to the decode.Flow the store
@@ -447,31 +694,35 @@ func (i *Ingest) CloseSession(ctx context.Context, req *trafficv1.CloseSessionRe
 // (decode/persist whatever was captured) and marks it closed, refusing a session that's
 // already terminal.
 func (i *Ingest) ForceCloseSession(ctx context.Context, req *trafficv1.CloseSessionRequest) (*trafficv1.SessionSummary, error) {
-	sid := req.GetSessionId()
+	return i.finalize(ctx, req.GetSessionId(), false)
+}
+
+// A stale bundle may be unreadable, but the importer may also have committed rows and recorded ERROR.
+func (i *Ingest) forceCloseDrained(ctx context.Context, sid string, ls *liveSession, rpcErr error) (*trafficv1.SessionSummary, error) {
+	ctx, cancel := pushPersistContext(ctx)
+	defer cancel()
 	sess, err := i.st.GetSession(ctx, sid)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, status.Error(codes.NotFound, "force close: session not found")
-	}
 	if err != nil {
+		i.hub.finish(sid, ls, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
 		return nil, status.Errorf(codes.Internal, "force close: %v", err)
 	}
-	if s := sess.GetStatus(); finalized(s) {
-		return nil, status.Errorf(codes.FailedPrecondition, "session already finalized (%s)", s)
+	if finalized(sess.GetStatus()) {
+		i.hub.finish(sid, ls, sess.GetStatus())
+		return nil, rpcErr
 	}
-
-	// Try the normal finalization (decode/persist whatever was captured). If it fails —
-	// e.g. the bundle has an outdated schema (an old stale session), or a partial/corrupt
-	// pcap — force-close must still unstick the session, so fall back to marking it closed
-	// in the catalog only (which doesn't touch the bundle DB). Live decode was already
-	// stopped inside finalizeSession. Not when another call is finalizing it right now:
-	// marking it closed under that call would cut its persist short.
-	summary, err := i.finalizeSession(ctx, sid)
-	if err == nil || errors.Is(err, errFinalizing) {
-		return summary, err
+	outcome := trafficv1.SessionStatus_SESSION_STATUS_ERROR
+	if sess.GetStatus() == trafficv1.SessionStatus_SESSION_STATUS_OPEN {
+		outcome = trafficv1.SessionStatus_SESSION_STATUS_CLOSED
 	}
-	log.Printf("force close %s: finalize failed (%v); marking closed in the catalog", sid, err)
-	if err := i.st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, int(sess.GetFlowCount())); err != nil {
-		return nil, status.Errorf(codes.Internal, "force close: mark closed: %v", err)
+	log.Printf("force close %s: finalize failed (%v); marking %s in the catalog", sid, rpcErr, outcome)
+	if err := i.st.FinishSession(ctx, sid, outcome, int(sess.GetFlowCount())); err != nil {
+		i.hub.finish(sid, ls, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+		return nil, status.Errorf(codes.Internal, "force close: mark %s: %v", outcome, err)
+	}
+	i.dropPushState(sid)
+	i.hub.finish(sid, ls, outcome)
+	if outcome == trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		return nil, rpcErr
 	}
 	closed, err := i.st.GetSession(ctx, sid)
 	if err != nil {
@@ -487,44 +738,116 @@ func finalized(s trafficv1.SessionStatus) bool {
 	return s == trafficv1.SessionStatus_SESSION_STATUS_CLOSED || s == trafficv1.SessionStatus_SESSION_STATUS_ERROR
 }
 
-func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.SessionSummary, error) {
+// A non-nil channel means another finalizer owns the session until the channel closes.
+func (i *Ingest) beginFinalize(sid string) <-chan struct{} {
 	i.finalizeMu.Lock()
-	if i.finalizing[sid] {
-		i.finalizeMu.Unlock()
-		return nil, errFinalizing
+	defer i.finalizeMu.Unlock()
+	if busy := i.finalizing[sid]; busy != nil {
+		return busy
 	}
 	if i.finalizing == nil {
-		i.finalizing = map[string]bool{}
+		i.finalizing = map[string]chan struct{}{}
 	}
-	i.finalizing[sid] = true
+	i.finalizing[sid] = make(chan struct{})
+	return nil
+}
+
+func (i *Ingest) endFinalize(sid string) {
+	i.finalizeMu.Lock()
+	close(i.finalizing[sid])
+	delete(i.finalizing, sid)
 	i.finalizeMu.Unlock()
-	defer func() {
-		i.finalizeMu.Lock()
-		delete(i.finalizing, sid)
-		i.finalizeMu.Unlock()
-	}()
-	if sess, err := i.st.GetSession(ctx, sid); err == nil && finalized(sess.GetStatus()) {
-		return nil, status.Errorf(codes.FailedPrecondition, "session already finalized (%s)", sess.GetStatus())
+}
+
+func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.SessionSummary, error) {
+	return i.finalize(ctx, sid, true)
+}
+
+func (i *Ingest) finalize(ctx context.Context, sid string, markErrorOnFail bool) (*trafficv1.SessionSummary, error) {
+	if i.beginFinalize(sid) != nil {
+		return nil, errFinalizing
+	}
+	defer i.endFinalize(sid)
+	return i.finalizeOwned(ctx, sid, markErrorOnFail)
+}
+
+func (i *Ingest) finalizeOwned(ctx context.Context, sid string, markErrorOnFail bool) (*trafficv1.SessionSummary, error) {
+	sess, err := i.unfinalizedSession(ctx, sid)
+	if err != nil {
+		return nil, err
 	}
 
-	// Stop live decode (if any); ls holds the live flows not yet persisted.
-	ls := i.hub.stop(sid)
-	i.pushGate.Lock()
+	gate := i.acquirePushGate(sid, true)
+	if gate != nil {
+		gate.mu.Lock()
+	}
 	i.pushMu.Lock()
+	if _, failed := i.failedPush[sid]; failed {
+		i.pushMu.Unlock()
+		if gate != nil {
+			gate.mu.Unlock()
+			i.releasePushGate(sid, gate)
+		}
+		if sess, err := i.st.GetSession(ctx, sid); err == nil && finalized(sess.GetStatus()) {
+			return nil, status.Errorf(codes.FailedPrecondition, "session already finalized (%s)", sess.GetStatus())
+		}
+		return nil, errFinalizing
+	}
 	if i.closedPush == nil {
 		i.closedPush = map[string]bool{}
 	}
 	i.closedPush[sid] = true
 	pushAID := i.pushAnalyses[sid]
-	delete(i.pushAnalyses, sid)
 	i.pushMu.Unlock()
-	var closeErr error
+	var tcpItems []tcpPersistWork
+	var wsItems []wsPersistWork
 	if pushAID != "" {
-		closeErr = i.persistPushedDecoders(ctx, sid, pushAID, nil, true, nil)
+		tcpItems, wsItems = i.detachPushedDecoders(sid)
 	}
-	i.pushGate.Unlock()
+	if gate != nil {
+		gate.mu.Unlock()
+		i.releasePushGate(sid, gate)
+	}
+	var closeErr error
+	var ownsFail bool
+	if pushAID != "" {
+		closeErr = i.persistPushedItems(ctx, sid, pushAID, i.hub.get(sid), tcpItems, wsItems)
+		if closeErr == nil {
+			i.pushMu.Lock()
+			delete(i.pushAnalyses, sid)
+			i.pushMu.Unlock()
+		} else {
+			ownsFail = i.markPushFailed(sid)
+		}
+	}
 	if closeErr != nil {
+		if ownsFail {
+			i.failPushSession(sid, closeErr)
+		}
 		return nil, status.Errorf(codes.Internal, "close pushed decoders: %v", closeErr)
+	}
+
+	ls := i.hub.drain(sid)
+	fail := func(cause, rpcErr error) (*trafficv1.SessionSummary, error) {
+		if !markErrorOnFail && ls == nil {
+			return i.forceCloseDrained(ctx, sid, ls, rpcErr)
+		}
+		i.finishSessionErrored(sid, cause)
+		i.hub.finish(sid, ls, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+		return nil, rpcErr
+	}
+	if ls != nil {
+		if ferr := ls.flushError(); ferr != nil {
+			return fail(ferr, status.Errorf(codes.Internal, "periodic flush failed: %v", ferr))
+		}
+	}
+
+	// After drain, a retry cannot recover the live decoder's unwritten tail.
+	pruneCtx := ctx
+	if ls != nil {
+		var cancelPrune context.CancelFunc
+		pruneCtx, cancelPrune = pushPersistContext(ctx)
+		defer cancelPrune()
 	}
 
 	// Narrow a per-process capture to the browser that was launched. This runs before the
@@ -534,7 +857,7 @@ func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.Se
 	// foreign is the connections it proved belonged to another process. The batch path
 	// needs nothing further — tshark decodes the pruned pcap — but the live decode ran
 	// while the capture did, so its flows are narrowed separately below.
-	foreign := i.pruneToCapturePIDs(ctx, sid)
+	foreign := i.pruneToCapturePIDs(pruneCtx, sid)
 
 	var pcapBytes, keylogBytes int64
 	if fi, err := i.obj.Stat(pcapKey(sid)); err == nil {
@@ -545,43 +868,56 @@ func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.Se
 		keylogBytes = fi.Size
 		keylogLocal, _ = i.obj.LocalPath(keylogKey(sid))
 	}
-	if err := i.st.SetSessionBytes(ctx, sid, pcapBytes, keylogBytes); err != nil {
-		return nil, status.Errorf(codes.Internal, "set sizes: %v", err)
+	// Drained live and pushed sessions cannot retry. File work must not consume their write budget.
+	catalogCtx := ctx
+	if ls != nil || pcapBytes == 0 {
+		var cancelClose context.CancelFunc
+		catalogCtx, cancelClose = pushPersistContext(ctx)
+		defer cancelClose()
+	}
+	if err := i.st.SetSessionBytes(catalogCtx, sid, pcapBytes, keylogBytes); err != nil {
+		return fail(err, status.Errorf(codes.Internal, "set sizes: %v", err))
 	}
 
 	switch {
 	case ls != nil && pcapBytes > 0:
 		// LIVE: persist the flows the live decoder already produced; it is authoritative,
 		// so no batch re-decode runs (ADR-0009).
-		if err := i.persistLive(ctx, sid, ls, foreign); err != nil {
-			return nil, status.Errorf(codes.Internal, "persist live: %v", err)
-		}
-		if i.tsharkVerify {
-			// Diagnostic tshark decode (not persisted) to check the recorded live flows.
-			i.verifyRecordedLive(ctx, sid, ls, keylogLocal)
+		if err := i.persistLive(catalogCtx, sid, ls, foreign); err != nil {
+			return fail(err, status.Errorf(codes.Internal, "persist live: %v", err))
 		}
 	case pcapBytes > 0:
 		// PACKET source with live decode off (GATEWAY_LIVE_DECODE=false): the batch decode
 		// over the finalized pcap is the only one.
 		pcapLocal, _ := i.obj.LocalPath(pcapKey(sid))
-		if _, err := importer.Finalize(ctx, i.st, decode.EngineNative, i.tshark, sid, pcapLocal, keylogLocal); err != nil {
-			return nil, status.Errorf(codes.Internal, "finalize: %v", err)
+		if _, err := importer.Finalize(ctx, i.st, importer.FinalizeOptions{
+			SessionID:  sid,
+			PcapPath:   pcapLocal,
+			KeylogPath: keylogLocal,
+			TsharkPath: i.tshark,
+			Engine:     decode.EngineNative,
+		}); err != nil {
+			return fail(err, status.Errorf(codes.Internal, "finalize: %v", err))
 		}
 	default:
 		// Supplied/pushed source (PushFlows): flows were persisted incrementally;
 		// there's nothing to decode — just mark the session closed with its count.
-		n, err := i.st.CountFlows(ctx, sid)
+		n, err := i.st.CountFlows(catalogCtx, sid)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "count flows: %v", err)
+			return fail(err, status.Errorf(codes.Internal, "count flows: %v", err))
 		}
-		if err := i.st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, n); err != nil {
-			return nil, status.Errorf(codes.Internal, "finish session: %v", err)
+		if err := i.st.FinishSession(catalogCtx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, n); err != nil {
+			return fail(err, status.Errorf(codes.Internal, "finish session: %v", err))
 		}
 	}
+	i.hub.finish(sid, ls, trafficv1.SessionStatus_SESSION_STATUS_CLOSED)
 
-	sess, err := i.st.GetSession(ctx, sid)
+	sess, err = i.st.GetSession(catalogCtx, sid)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "get session: %v", err)
+	}
+	if ls != nil && pcapBytes > 0 && i.tsharkVerify {
+		i.verifyRecordedLive(ctx, sid, ls, keylogLocal)
 	}
 	return &trafficv1.SessionSummary{Session: sess}, nil
 }

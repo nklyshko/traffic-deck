@@ -41,19 +41,27 @@ from capture_sdk.proto import common_pb2 as cp
 from capture_sdk.proto import ingest_pb2 as ip
 from capture_sdk.proto import ingest_pb2_grpc as ig
 
-# Bound each push so a slow/unreachable gateway can't wedge a hook — and, importantly,
-# can't block mitmproxy's shutdown on the first Ctrl+C.
-PUSH_TIMEOUT = 5.0
+# Bound each push so a slow/unreachable gateway can't wedge a hook or shutdown,
+# while staying above the gateway's 10s default per-RPC decoder timeout across
+# multiple decoder RPCs in one batch (match/open, feed, close) plus persistence.
+PUSH_TIMEOUT = 35.0
 
 def _s(v) -> str:
     return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+
+
+def _host_port(host, port) -> str:
+    h = str(host)
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]:{port}"
+    return f"{h}:{port}"
 
 
 def _peer(addr) -> str:
     if not addr:
         return ""
     host, port = addr[0], addr[1]
-    return f"{host}:{port}"
+    return _host_port(host, port)
 
 
 def _norm_proto(v: str) -> str:
@@ -323,7 +331,7 @@ def _named_authority(hostname: Hostname, addr) -> str:
     # A stream with no name keeps its port: "ip:port" says more than a bare IP does about
     # what a raw stream might be.
     if hostname.source in ("ip", "connect") and addr:
-        return f"{hostname.name}:{addr[1]}"
+        return _host_port(hostname.name, addr[1])
     return hostname.name
 
 
@@ -749,7 +757,7 @@ class GatewayPusher:
         try:
             with grpc.insecure_channel(self.addr) as ch:
                 ig.IngestServiceStub(ch).CloseSession(
-                    ip.CloseSessionRequest(session_id=sid), timeout=10
+                    ip.CloseSessionRequest(session_id=sid), timeout=PUSH_TIMEOUT
                 )
         except Exception:  # noqa: BLE001
             pass

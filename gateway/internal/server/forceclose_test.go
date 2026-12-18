@@ -44,10 +44,17 @@ func TestForceCloseSessionGuards(t *testing.T) {
 	}
 }
 
-// TestForceCloseSessionToleratesOldBundle is the stale-session case: a session left OPEN
-// whose on-disk bundle has an outdated schema must still force-close (finalization fails,
-// so it falls back to marking the session closed in the catalog).
 func TestForceCloseSessionToleratesOldBundle(t *testing.T) {
+	t.Run("open", func(t *testing.T) {
+		testForceCloseOldBundle(t, trafficv1.SessionStatus_SESSION_STATUS_OPEN, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, codes.OK)
+	})
+	t.Run("decoding", func(t *testing.T) {
+		testForceCloseOldBundle(t, trafficv1.SessionStatus_SESSION_STATUS_DECODING, trafficv1.SessionStatus_SESSION_STATUS_ERROR, codes.Internal)
+	})
+}
+
+func testForceCloseOldBundle(t *testing.T, initial, want trafficv1.SessionStatus, wantCode codes.Code) {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	sid := uuid.NewString()
@@ -56,7 +63,7 @@ func TestForceCloseSessionToleratesOldBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st1.CreateSession(ctx, store.NewSession{ID: sid, Source: "mitmproxy", Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN}); err != nil {
+	if err := st1.CreateSession(ctx, store.NewSession{ID: sid, Source: "mitmproxy", Status: initial}); err != nil {
 		t.Fatal(err)
 	}
 	st1.Close()
@@ -73,15 +80,79 @@ func TestForceCloseSessionToleratesOldBundle(t *testing.T) {
 	}
 	ing := &Ingest{st: st2, obj: obj, hub: newLiveHub()}
 
-	if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
-		t.Fatalf("force close should tolerate an outdated bundle, got: %v", err)
+	if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != wantCode {
+		t.Fatalf("force close = %v, want %v", err, wantCode)
 	}
 	got, err := st2.GetSession(ctx, sid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
-		t.Errorf("status = %v, want CLOSED", got.GetStatus())
+	if got.GetStatus() != want {
+		t.Errorf("status = %v, want %v", got.GetStatus(), want)
+	}
+}
+
+func TestForceClosePreservesPartialImport(t *testing.T) {
+	ctx := context.Background()
+	const sid = "partial-import"
+	env := newPushErrorTestEnv(t)
+	if err := env.st.CreateSession(ctx, store.NewSession{ID: sid, Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN}); err != nil {
+		t.Fatal(err)
+	}
+	for key, name := range map[string]string{pcapKey(sid): "sample.pcap", keylogKey(sid): "sample.key.log"} {
+		f, err := os.Open(filepath.Join("..", "decode", "testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := env.ing.obj.Put(key, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Fail only the importer's successful close, leaving its ERROR write and a stale zero-count fallback possible.
+	db, err := sql.Open("sqlite", filepath.Join(env.root, "catalog.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_close BEFORE UPDATE OF status ON sessions
+		WHEN NEW.status = 'SESSION_STATUS_CLOSED' AND NEW.flow_count > 0
+		BEGIN SELECT RAISE(ABORT, 'injected close failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Internal {
+		t.Fatalf("force close = %v, want import error", err)
+	}
+	n, err := env.st.CountFlows(ctx, sid)
+	if err != nil || n == 0 {
+		t.Fatalf("expected committed flows, got %d: %v", n, err)
+	}
+	sess, err := env.st.GetSession(ctx, sid)
+	if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR || int(sess.GetFlowCount()) != n {
+		t.Fatalf("session = %v, err = %v, want ERROR with %d flows", sess, err, n)
+	}
+}
+
+func TestForceCloseCanceledLookupLeavesLiveSessionRunning(t *testing.T) {
+	const sid = "cancel-force-close"
+	env := newPushErrorTestEnv(t)
+	ls := newFlushSession(t, env.st, sid)
+	env.hub.sessions[sid] = ls
+	ls.startFlusher()
+	defer ls.stopDecode()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lookup := cancelOnLookupContext{ctx, cancel}
+	if _, err := env.ing.ForceCloseSession(lookup, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Canceled {
+		t.Fatalf("force close = %v, want Canceled", err)
+	}
+	if env.hub.get(sid) != ls {
+		t.Fatal("undrained session removed")
+	}
+	select {
+	case <-ls.stopFlush:
+		t.Fatal("flusher stopped before successful lookup")
+	default:
 	}
 }
 
@@ -119,7 +190,8 @@ func TestASessionIsFinalizedOnce(t *testing.T) {
 	}
 
 	busy := open()
-	ing.finalizing = map[string]bool{busy: true} // a finalize of it is in progress
+	ing.beginFinalize(busy)
+	defer ing.endFinalize(busy)
 	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: busy}); err != errFinalizing {
 		t.Fatalf("close during a finalize: %v, want errFinalizing", err)
 	}

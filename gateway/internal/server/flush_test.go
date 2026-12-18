@@ -6,10 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
+	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 )
 
@@ -18,7 +26,7 @@ import (
 func newFlushSession(t *testing.T, st *store.Store, sid string) *liveSession {
 	t.Helper()
 	ctx := context.Background()
-	if err := st.CreateSession(ctx, store.NewSession{ID: sid}); err != nil {
+	if err := st.CreateSession(ctx, store.NewSession{ID: sid, Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN}); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	if err := st.CreateAnalysis(ctx, store.NewAnalysis{ID: "a1", SessionID: sid, Engine: "live"}); err != nil {
@@ -474,5 +482,339 @@ func TestFlushRewritesABodyThatChangedAfterItWasStored(t *testing.T) {
 	got, _, err := st.GetBodyBytes(ctx, "s1", "f1", true)
 	if err != nil || string(got) != "start, and more, and the end" {
 		t.Fatalf("stored body = %q err=%v, want the final one", got, err)
+	}
+}
+
+func assertTerminalErrorStream(t *testing.T, s *collectStream, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("StreamFlows returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StreamFlows to terminate")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var terminal []trafficv1.SessionStatus
+	for _, ev := range s.events {
+		if se := ev.GetSessionEvent(); se != nil && se.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_OPEN {
+			terminal = append(terminal, se.GetStatus())
+		}
+	}
+	if len(terminal) != 1 || terminal[0] != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		t.Fatalf("terminal session events = %v, want [SESSION_STATUS_ERROR]", terminal)
+	}
+}
+
+func TestPeriodicFlushFailureClosesSubscribersAndHub(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	obj, err := objstore.NewFSStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sid = "s-periodic-fail"
+	hub := newLiveHub()
+	stopping := make(chan string, 1)
+	release := make(chan struct{})
+	defer close(release)
+	ing := &Ingest{
+		st: st, obj: obj, hub: hub,
+		stopCapture: func(ctx context.Context, id string) error {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("stopCapture has no deadline")
+			}
+			stopping <- id
+			<-release
+			return nil
+		},
+	}
+	v := &Viewer{st: st, hub: hub}
+
+	ls := newFlushSession(t, st, sid)
+	ls.sink = failingSink{}
+	ls.onFlushErr = ing.onFlushError
+	hub.sessions[sid] = ls
+	ls.startFlusher()
+
+	stream := &collectStream{ctx: ctx}
+	done := make(chan error, 1)
+	go func() {
+		done <- v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Follow: true}, stream)
+	}()
+	waitForSubscriber(t, ls)
+
+	ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com"}, true)
+	select {
+	case ls.wake <- struct{}{}:
+	default:
+	}
+
+	assertTerminalErrorStream(t, stream, done)
+	sess, err := st.GetSession(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		t.Fatalf("catalog status = %s, want SESSION_STATUS_ERROR", sess.GetStatus())
+	}
+	if !strings.Contains(sess.GetMetadata()[ingestErrorKey], errSinkFull.Error()) {
+		t.Fatalf("ingest.error = %q, want %q", sess.GetMetadata()[ingestErrorKey], errSinkFull.Error())
+	}
+	if hub.get(sid) != nil {
+		t.Fatal("session remained in hub after periodic flush failure")
+	}
+	select {
+	case got := <-stopping:
+		if got != sid {
+			t.Fatalf("stopCapture(%q), want %q", got, sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stopCapture was not called")
+	}
+	waitFor(t, func() bool { return ing.beginFinalize(sid) == nil })
+	ing.endFinalize(sid)
+}
+
+type cancelOnLookupContext struct {
+	context.Context
+	onLookup func()
+}
+
+func (c cancelOnLookupContext) Done() <-chan struct{} {
+	c.onLookup()
+	return c.Context.Done()
+}
+
+func TestFlushFailureDuringCanceledCloseLookup(t *testing.T) {
+	testFlushFailureDuringCloseLookup(t, false)
+}
+
+func TestFlushFailureDuringForceCloseLookup(t *testing.T) {
+	testFlushFailureDuringCloseLookup(t, true)
+}
+
+func testFlushFailureDuringCloseLookup(t *testing.T, force bool) {
+	t.Helper()
+	const sid = "s-close-race"
+	env := newPushErrorTestEnv(t)
+	ls := newFlushSession(t, env.st, sid)
+	env.hub.sessions[sid] = ls
+	ls.onFlushErr = env.ing.onFlushError
+	var stops atomic.Int32
+	env.ing.stopCapture = func(context.Context, string) error {
+		stops.Add(1)
+		return nil
+	}
+	ctx := context.Background()
+	v := &Viewer{st: env.st, hub: env.hub}
+	stream := &collectStream{ctx: ctx}
+	done := make(chan error, 1)
+	go func() {
+		done <- v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Follow: true}, stream)
+	}()
+	waitForSubscriber(t, ls)
+
+	// database/sql checks Done during the initial lookup, while close owns the guard.
+	// Join the competing flush handler before the test store closes.
+	synctest.Test(t, func(t *testing.T) {
+		caller, cancel := context.WithCancel(ctx)
+		defer cancel()
+		lookup := cancelOnLookupContext{caller, sync.OnceFunc(func() {
+			ls.failFlush(errSinkFull)
+			close(ls.flushDone)
+			if !force {
+				cancel()
+			}
+		})}
+		if force {
+			if _, err := env.ing.ForceCloseSession(lookup, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Internal {
+				t.Fatalf("force close = %v, want Internal", err)
+			}
+		} else if _, err := env.ing.finalizeSession(lookup, sid); status.Code(err) != codes.Canceled {
+			t.Fatalf("close = %v, want Canceled", err)
+		}
+	})
+	assertTerminalErrorStream(t, stream, done)
+	sess, err := env.st.GetSession(ctx, sid)
+	if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		t.Fatalf("session = %v, err = %v, want ERROR", sess, err)
+	}
+	if env.hub.get(sid) != nil || stops.Load() != 1 {
+		t.Fatalf("live session retained or unexpected stop count: %d", stops.Load())
+	}
+}
+
+func TestFlushFailurePreservesCompetingTerminalResult(t *testing.T) {
+	const sid = "s-close-won"
+	env := newPushErrorTestEnv(t)
+	ls := newFlushSession(t, env.st, sid)
+	env.hub.sessions[sid] = ls
+	close(ls.flushDone)
+	env.ing.beginFinalize(sid)
+	env.ing.onFlushError(sid, errSinkFull)
+	env.hub.drain(sid)
+	ctx := context.Background()
+	if err := env.st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, 0); err != nil {
+		t.Fatal(err)
+	}
+	env.ing.endFinalize(sid)
+	waitFor(t, func() bool { return env.hub.get(sid) == nil })
+	sess, err := env.st.GetSession(ctx, sid)
+	if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+		t.Fatalf("session = %v, err = %v, want CLOSED", sess, err)
+	}
+}
+
+type cancelOnStatStore struct {
+	objstore.Store
+	cancel context.CancelFunc
+}
+
+func (s cancelOnStatStore) Stat(key string) (objstore.FileInfo, error) {
+	s.cancel()
+	return s.Store.Stat(key)
+}
+
+func TestLiveClosePersistsDirtyFlowAfterCallerCancellation(t *testing.T) {
+	const sid = "s-live-cancel"
+	env := newPushErrorTestEnv(t)
+	ls := newFlushSession(t, env.st, sid)
+	env.hub.sessions[sid] = ls
+	// No periodic writer: only the final flush can persist this flow.
+	close(ls.flushDone)
+	ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com"}, true)
+	if _, err := env.ing.obj.Put(pcapKey(sid), bytes.NewReader([]byte("pcap"))); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	env.ing.obj = cancelOnStatStore{env.ing.obj, cancel}
+	summary, err := env.ing.finalizeSession(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("caller was not canceled")
+	}
+	if sess := summary.GetSession(); sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || sess.GetFlowCount() != 1 {
+		t.Fatalf("want CLOSED with one flow, got %v", sess)
+	}
+	if _, err := env.st.GetFlow(context.Background(), sid, "f1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type slowLocalPathStore struct {
+	objstore.Store
+}
+
+func (s slowLocalPathStore) LocalPath(string) (string, bool) {
+	time.Sleep(pushPersistTimeout + time.Second)
+	return "", false
+}
+
+func TestLiveCloseExcludesSlowFileWorkFromPersistenceDeadline(t *testing.T) {
+	for _, phase := range []string{"pruning", "verification"} {
+		t.Run(phase, func(t *testing.T) {
+			const sid = "slow-close"
+			ctx := context.Background()
+			env := newPushErrorTestEnv(t)
+			ls := newFlushSession(t, env.st, sid)
+			env.hub.sessions[sid] = ls
+			close(ls.flushDone)
+			ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com"}, true)
+			if _, err := env.ing.obj.Put(pcapKey(sid), bytes.NewReader([]byte("pcap"))); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "pruning" {
+				if err := env.st.SetSessionMetadata(ctx, sid, map[string]string{pidsCaptureKey: "42"}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				env.ing.tsharkVerify = true
+			}
+			env.ing.obj = slowLocalPathStore{env.ing.obj}
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				summary, err := env.ing.finalizeSession(ctx, sid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if time.Since(start) <= pushPersistTimeout {
+					t.Fatalf("did not exercise slow %s", phase)
+				}
+				if sess := summary.GetSession(); sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || sess.GetFlowCount() != 1 {
+					t.Fatalf("want CLOSED with one flow, got %v", sess)
+				}
+			})
+			if _, err := env.st.GetFlow(ctx, sid, "f1"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFinalFlushFailureNotifiesErrorNotClosed(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	obj, err := objstore.NewFSStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sid = "s-final-fail"
+	hub := newLiveHub()
+	ing := &Ingest{st: st, obj: obj, hub: hub}
+	v := &Viewer{st: st, hub: hub}
+
+	ls := newFlushSession(t, st, sid)
+	ls.sink = failingSink{}
+	ls.onFlushErr = ing.onFlushError
+	hub.sessions[sid] = ls
+	ls.startFlusher()
+
+	if _, err := obj.Put(pcapKey(sid), bytes.NewReader([]byte("non-empty-pcap"))); err != nil {
+		t.Fatal(err)
+	}
+
+	stream := &collectStream{ctx: ctx}
+	done := make(chan error, 1)
+	go func() {
+		done <- v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Follow: true}, stream)
+	}()
+	waitForSubscriber(t, ls)
+
+	ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com", Status: 200, BodyDone: true}, true)
+
+	_, closeErr := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid})
+	if closeErr == nil || !strings.Contains(closeErr.Error(), errSinkFull.Error()) {
+		t.Fatalf("CloseSession err = %v, want %q", closeErr, errSinkFull.Error())
+	}
+
+	assertTerminalErrorStream(t, stream, done)
+	sess, err := st.GetSession(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		t.Fatalf("catalog status = %s, want SESSION_STATUS_ERROR", sess.GetStatus())
+	}
+	if hub.get(sid) != nil {
+		t.Fatal("session remained in hub after final flush failure")
 	}
 }

@@ -237,7 +237,9 @@ unrelated or encrypted bytes. The SDK does not supply application-level encrypti
 exceeded a limit/timeout, or lost its host. A matched WebSocket decoder failure is recorded
 directly on the WebSocket flow (`flow.error`) rather than in `undecoded_connections`, because
 the WebSocket connection itself is natively decoded; remaining frames fall back to raw
-WebSocket messages. Completed messages and available raw bytes remain available.
+WebSocket messages. Runtime decoder failures are logged immediately by the Python host, while
+flow-level `flow.error` annotations and TCP `undecoded_connections` rows are intentionally
+recorded once when the connection closes. Completed messages and available raw bytes remain available.
 An unavailable host's cached declarative claims still identify failed connections. Code-only
 claims cannot be evaluated while it is down. Input chunks are capped at 15 MiB
 (`MAX_CHUNK_BYTES` in the SDK), and a serialized decoder response is limited to 16 MiB
