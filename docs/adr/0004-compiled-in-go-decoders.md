@@ -1,6 +1,8 @@
 # 0004 — Custom protocols as compiled-in Go decoder modules
 
-Status: accepted
+Status: superseded by [0016](0016-python-decoder-host.md) — protocol decoders are now
+Python packages loaded by a gateway-managed decoder host rather than compiled-in Go
+modules. The reasoning below is what held when the decision was made.
 
 ## Context
 

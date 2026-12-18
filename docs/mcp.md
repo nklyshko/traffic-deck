@@ -28,7 +28,9 @@ MCP_TRANSPORT=stdio mcp/run.sh
 
 ## Tools
 
-`gateway_status` (is it up, and how much does it hold), `list_sessions` +
+`gateway_status` (is it up, and how much does it hold), `list_decoders` (inspect active
+protocol decoder registrations, diagnostics, host status, and version without installing
+packages or starting the host), `list_sessions` +
 `list_session_groups`, `network_timeline` (the request sequence, like
 the DevTools Network tab), `search` (structured, combined domain/method/content-type/
 status/… in one query), `filter_flows` (the [filter DSL](filters.md)), `get_flow`,
@@ -48,9 +50,13 @@ protocol no decoder handled). Session args accept an id prefix.
 
 It runs **read-only by default**: only the inspection tools above are exposed. Set
 `MCP_READONLY=0` to additionally expose the mutating tools — `rename_session` and
-`set_session_group` (relabel / regroup a recorded session), and the four capture-control
-tools below, which start real processes on this machine. In read-only mode they are not
-registered at all, so they never appear in the tool list.
+`set_session_group` (relabel / regroup a recorded session), `reload_decoders` (re-scan
+for new decoder registrations; `restart=True` restarts the decoder host — failing active
+decoder connections and selecting the active prepared environment for this TrafficDeck
+version without syncing dependencies — and `activate=True` verifies `version` and
+activates an already prepared environment), and the four capture-control tools below,
+which start real processes on this machine. In read-only mode they are not registered at
+all, so they never appear in the tool list.
 
 ### Naming conventions
 
@@ -89,8 +95,8 @@ registered at all, so they never appear in the tool list.
   it today; a flow without it from a pcap capture took its hostname from the request
   headers, else the SNI, else the address. `body.truncated` (`request`, `response`)
   means that body was cut at a size cap and `get_body` returns only its beginning; on a
-  message (`list_messages` `fields`) it reads `payload`, and `max.limit` marks a MAX frame
-  kept raw because it ran into a size or nesting bound.
+  message (`list_messages` `fields`) it reads `payload`, alongside any decoder-emitted
+  header fields.
 
 ## Driving a capture
 
@@ -222,7 +228,7 @@ The one to reach for on a large capture. Criteria are ANDed in a single query:
 - `since`/`until` — ISO-8601, a clock time today like `06:08`, a relative `-15m`, or a
   unix epoch number. Bare times are local, for lining up with an application log.
 - `domain` / `method` / `content_type` / `path_contains` / `url_contains`
-- `websocket` / `has_response` — tri-state; omit for either
+- `has_messages` / `has_response` — tri-state; omit for either
 - content search over what was actually sent: `request_header_contains`,
   `response_header_contains`, `request_body_contains`, `response_body_contains` — so a
   `Set-Cookie` name or a marker string in HTML is found without fetching each flow.
@@ -270,8 +276,7 @@ criteria read a body:
 
 Match on headers or the URL for those, or re-capture. Decoding happens when a body is
 stored, so a session recorded by an older gateway keeps whatever it kept. If it still has
-its pcap, `trafficdeck import --pcap … --keylog …` decodes it again into a new session;
-`redecode` will not, as it replaces only custom-protocol flows.
+its pcap, `trafficdeck import --pcap … --keylog …` decodes it again into a new session.
 
 ## Live sessions
 

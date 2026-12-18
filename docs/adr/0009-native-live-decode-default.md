@@ -3,7 +3,10 @@
 Status: accepted. Supersedes much of [0002](0002-tshark-for-dissection.md); generalizes
 [0006](0006-in-process-tls-decryption.md). Revised 2026-10-26: the
 `GATEWAY_RECORD_LIVE=off` alternative it first kept is gone — see
-[Removing the batch alternative](#removing-the-batch-alternative).
+[Removing the batch alternative](#removing-the-batch-alternative). Revised 2026-12-12:
+native decoding is now the default for capture, import, and batch finalization; `tshark`
+is deprecated as an opt-in fallback (`--engine tshark`) and retained as the diagnostic
+verification oracle (`GATEWAY_TSHARK_VERIFY`).
 
 ## Context
 
@@ -36,12 +39,10 @@ Decode natively in Go, in-process, for everything; keep tshark as a secondary pa
   plaintext or TLS.
 - It is **authoritative**: a capture decoded live is recorded as the live decode
   produced it, and no batch pass re-decodes it on close.
-- `tshark` remains where the live decoder cannot be asked to do the job: pcap import
-  (including a closed session's own capture, imported as a new session), `trafficdeck
-  redecode --engine tshark` of a session's custom-protocol flows, a capture with
-  `GATEWAY_LIVE_DECODE=false` (no live decode at all), and `GATEWAY_TSHARK_VERIFY`
-  (decode both ways on close and log the differences; the tshark side is never
-  persisted).
+- `tshark` is deprecated for import — retained as an explicit opt-in fallback
+  (`--engine tshark`) and as a diagnostic verification oracle (`GATEWAY_TSHARK_VERIFY`:
+  decode both ways on close and log differences; the tshark side is never persisted).
+  Pcap import and `GATEWAY_LIVE_DECODE=false` batch finalization both default to `native`.
 
 ## Consequences
 
@@ -59,13 +60,14 @@ Decode natively in Go, in-process, for everything; keep tshark as a secondary pa
 - Keeping tshark on the import and verify paths is what makes that affordable:
   `GATEWAY_TSHARK_VERIFY` cross-checks the native decoder against Wireshark's dissectors
   on a real capture, so the two can't silently diverge.
-- Wireshark is no longer required to decode a live capture — only to import a pcap or
-  run the batch/verify passes (`dumpcap` is still what the Chrome tool captures with).
+- Wireshark is no longer required to decode a live capture or import a pcap — only to
+  opt into `--engine tshark` or run `GATEWAY_TSHARK_VERIFY` (`dumpcap` is still what
+  the Chrome tool captures with).
 - A connection the live decoder skips is missing from the session. If tshark can decode
   it — an unsupported version, suite or link type, not a missing key-log secret, which
   tshark needs as much — importing the session's `capture.pcap` and `key.log` with
-  `trafficdeck import --decoder tshark` recovers it into a new session; the skip
-  diagnostic says so. `redecode` does not: it replaces only custom-protocol flows.
+  `trafficdeck import --engine tshark` recovers it into a new session; the skip
+  diagnostic says so.
 
 ## Removing the batch alternative
 
@@ -87,7 +89,7 @@ handle and label — `truncated` on the wire, `partial` in MCP, "live preview" i
 TUI — and a body search during capture could say nothing true about a preview, since
 neither "contains" nor "lacks" holds on a body's first 256 KiB.
 
-The setting is now ignored, with a log line naming `trafficdeck import --decoder tshark`
+The setting is now ignored, with a log line naming `trafficdeck import --engine tshark`
 as the way to decode a capture with tshark. The live
 body cap went with it: the live decoders keep every body whole, so nothing marks a body
 as a preview and no reader handles one. `Body.truncated` and `BodyChunk.truncated` stay

@@ -18,7 +18,7 @@ traffic unless you want one.
 ## Features
 
 - **Protocols** — HTTP/1.1, HTTP/2, HTTP/3 + QUIC, WebSocket, and custom binary protocols
-  over TLS ([compiled-in Go decoders](docs/decoders.md); first decoder: **MAX** /
+  over TCP/TLS and WebSocket ([loadable Python decoders](docs/decoders.md); external decoder: **MAX** /
   `ru.oneme`).
 - **Fingerprinting** — what a client's stack looks like on the wire, from the raw frames:
   **JA3/JA4** with a [**named client**](docs/fingerprints.md) (`Chrome 150`,
@@ -58,8 +58,9 @@ traffic unless you want one.
 ## Install
 
 Needs [**mise**](https://mise.jdx.dev) (provisions go, python, uv, buf) and the
-**Wireshark CLI** (`dumpcap` for live capture, `tshark` for pcap import — the default live
-decode needs neither).
+**Wireshark CLI** (`dumpcap` for live capture; `tshark` is optional and only needed for
+deprecated `--engine tshark` fallback or `GATEWAY_TSHARK_VERIFY` — default live decode
+and pcap import need neither).
 
 ```sh
 git clone <this repo> traffic-deck && cd traffic-deck
@@ -78,15 +79,21 @@ Wireshark's ChmodBPF helper.
 `make install` again; `make build && ./trafficdeck` stays the dev build of its own worktree.
 
 - It refuses uncommitted changes; `ALLOW_DIRTY=1` installs them and records that it did.
+  A dirty build's [decoder environment](docs/decoders.md) is disposable. Give it a separate
+  `TRAFFIC_DECK_HOME` if you also sync decoders with another build, even a clean one.
 - `VIEWER=web` makes bare `trafficdeck` open the web viewer; reinstalls keep the choice.
 - `PREFIX`, `BINDIR` and `COMPONENTS` narrow where and what. To uninstall, delete the prefix and
   the link.
 - On macOS, after `make install-pktap`, `trafficdeck pktap` starts the per-process Chrome source
   (it asks for sudo).
 - The install brings its own Python, and every Frida version Android captures can use.
-- Both copies share `~/.traffic-deck` and keep separate data. Running both at once needs a different
-  `GATEWAY_ADDR` and `MCP_PORT` on one of them. Going back to an older install after a newer one has
-  migrated your data isn't supported. See [ADR-0017](docs/adr/0017-frozen-install.md).
+- After installation, it syncs protocol decoders for the new runtime without restarting running
+  gateways. Sync may download dependencies. A failure leaves the application installed and prints
+  a warning with the command to retry.
+- Installed copies use `~/.traffic-deck` and dev builds use an untracked `<checkout>/.traffic-deck`
+  (and `<checkout>/data`), so dev and installed state stay isolated. Running both at once still
+  needs a different `GATEWAY_ADDR` and `MCP_PORT` on one of them. Going back to an older install
+  after a newer one has migrated your data isn't supported. See [ADR-0017](docs/adr/0017-frozen-install.md).
 
 ## Quick start
 
@@ -116,7 +123,8 @@ tui/run.sh     # the TUI, GATEWAY_ADDR overridable
 | [Filter syntax](docs/filters.md) | the filter DSL: terms, cost, RE2 |
 | [MCP server](docs/mcp.md) | tools, paging, running it |
 | [Configuration](docs/configuration.md) | every environment variable |
-| [Custom decoders](docs/decoders.md) | decoding a non-HTTP binary protocol |
+| [Protocol decoders](docs/decoders.md) | decoding a non-HTTP binary protocol |
+| [Decoder tutorial](docs/decoder-tutorial.md) | scaffold, test, and enroll a Python decoder package |
 | [Sharing sessions](docs/sessions.md) | export/import a session bundle |
 | [TLS fingerprint names](docs/fingerprints.md) | naming clients from JA3/JA4 |
 | [Third-party modules](docs/modules.md) | plugging in your own capture source or viewer |

@@ -11,15 +11,15 @@ A single underlying transport channel (TCP or QUIC) within a **Session** that on
 _Avoid_: Socket, TCP stream, tunnel
 
 **Flow**:
-A top-level traffic entry in a **Session** — an HTTP or DNS exchange, a message-carrying **Connection** (WebSocket or custom protocol), or a captured transport stream (including raw TCP or a recorded undecoded attempt).
-_Avoid_: Request, transaction, entry, synthetic flow
+A top-level traffic entry in a **Session** — an HTTP or DNS exchange, a message-carrying **Connection** (WebSocket or one decoded by a **Protocol Decoder**), or a captured transport stream (including raw TCP or a recorded undecoded attempt).
+_Avoid_: Request, transaction, entry, synthetic flow, decoder flow, custom flow
 
 **Hidden Flow**:
 A **Flow** excluded from default views until revealed — such as a DNS lookup, a `CONNECT` proxy tunnel, or a recorded undecoded connection attempt.
 _Avoid_: Filtered flow, noise flow, background flow
 
 **Message**:
-A single decoded directional payload (client-to-server or server-to-client) belonging to a **Flow**, such as a WebSocket message or a custom-protocol payload.
+A single directional payload (client-to-server or server-to-client) belonging to a **Flow**, such as a WebSocket payload or a payload decoded by a **Protocol Decoder**.
 _Avoid_: Frame, message record, WS message
 
 **Record**:
@@ -81,12 +81,20 @@ _Avoid_: Module, addon, adapter
 ### Decoding
 
 **Decode Engine**:
-The top-level pipeline that turns a packet-shaped **Session**'s raw packets and TLS keys into **Flows** and **Messages** (the default live engine or the batch engine).
+The top-level pipeline that turns a packet-shaped **Session**'s raw packets and TLS keys into **Flows** and **Messages**.
 _Avoid_: Decoder, dissector
 
 **Protocol Decoder**:
-A protocol-specific framer (such as MAX) that turns a non-HTTP **Connection**'s decrypted byte stream into **Messages**.
+A protocol-specific framer that turns a **Connection**'s TCP byte stream or WebSocket payloads into **Messages**.
 _Avoid_: Custom decoder, decoder module, plugin
+
+**Decoder Registration**:
+A named **Protocol Decoder** for one carrier, identified by its name and transport together. Registrations with the same name on TCP and WebSocket are distinct even when they share an implementation.
+_Avoid_: Entry-point name as registration identity
+
+**Decoder Session**:
+The framing state for one **Connection** claimed by a **Decoder Registration**, separate from the capture **Session** that groups recorded traffic.
+_Avoid_: Capture session when referring to connection-local decoder state
 
 ### Annotations
 

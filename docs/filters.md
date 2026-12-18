@@ -85,9 +85,9 @@ an opcode and a direction — no method, status, URL or headers — so it has it
 | `~mark <re>` / `~tag <re>` / `~group <re>` / `~comment <re>` | annotations, as for flows |
 | `~fav` | favorited (no argument) |
 
-`~meta` reaches what a custom decoder pulled out of the frame's own header — MAX emits
-`max.cmd`, `max.seq`, `max.opcode`. The keys are the decoder's, not the gateway's, so
-`~meta max.cmd=Response` filters a protocol the language has never heard of. The TUI shows
+`~meta` reaches what a protocol decoder pulled out of the frame's own header — for example,
+`bip.cmd`, `bip.seq`, `bip.opcode`. The keys are the decoder's, not the gateway's, so
+`~meta bip.cmd=Response` filters a protocol the language has never heard of. The TUI shows
 the same fields as columns (see [the TUI guide](tui.md#decoder-fields-are-columns)).
 
 `~op` stays the **transport's** opcode — `binary`/`text`/`ping`/`pong` for a WebSocket, the
@@ -109,8 +109,8 @@ over are precisely the ones that would match nothing and read as an empty timeli
 ~op text ~b subscribe            the subscribe frames
 ~from client ~b heartbeat        what the client sends as keepalive
 !~op ping !~op pong              the timeline minus the keepalives
-~meta max.cmd=Response           MAX responses, by the decoder's own header field
-~meta max.seq=^17$ ~from client  the request half of one MAX exchange
+~meta bip.cmd=Response           responses, by the decoder's own header field
+~meta bip.seq=^17$ ~from client  the request half of one decoded exchange
 ```
 
 Backfill and live arrivals go through the one predicate, so a filtered timeline stays

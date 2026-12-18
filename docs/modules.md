@@ -13,17 +13,17 @@ speaks `CaptureSourceService` registers the module as a capture source the gatew
 
 ```toml
 name = "acme"
-source_dir  = "/home/you/src/acme"          # optional: the module's git checkout (see below)
-update_hint = "run ~/src/acme/update.sh"    # optional: what to run to update it
+source_dir  = "/path/to/acme"          # optional: the module's git checkout (see below)
+update_hint = "run /path/to/acme/update.sh"    # optional: what to run to update it
 
 [[process]]
 name    = "adapter"
-cwd     = "/home/you/src/acme/adapter"
+cwd     = "/path/to/acme/adapter"
 command = ["uv", "run", "acme-adapter", "--listen", "127.0.0.1:7070"]
 
 [[process]]
 name    = "web"
-cwd     = "/home/you/src/acme/web"
+cwd     = "/path/to/acme/web"
 command = ["npm", "run", "dev"]
 env     = { VITE_ADAPTER_URL = "http://127.0.0.1:7070" }
 url     = "http://127.0.0.1:5173"   # optional: where this process is reachable once up

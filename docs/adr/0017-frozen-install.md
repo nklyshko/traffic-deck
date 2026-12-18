@@ -1,6 +1,9 @@
 # 0017 — A frozen install lives in a self-contained prefix; the running binary picks its code
 
-Status: accepted
+Status: accepted — wheel/install versioning (§1) and dev home isolation (§3) amended by
+[0016](0016-python-decoder-host.md) (first-party wheels preserve semantic base versions with
+`+g<commit>` build metadata and the repo tracks an explicit `VERSION`, and dev builds default
+`TRAFFIC_DECK_HOME` to `<checkout>/.traffic-deck` instead of sharing `~/.traffic-deck`).
 
 ## Context
 

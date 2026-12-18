@@ -57,7 +57,9 @@ func New(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration) (*Cl
 	c := &Client{rpc: trafficv1.NewDecoderServiceClient(conn), ctx: lifetime, cancel: cancel, timeout: timeout, queue: make(chan *trafficv1.DecodeRequest, QueueSize), pending: map[key]chan *trafficv1.DecodeResponse{}, sessions: map[string]*session{}}
 	call, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
-	list, err := c.rpc.ListDecoders(call, &trafficv1.DecoderEmpty{}, grpc.MaxCallRecvMsgSize(MaxMessageBytes))
+	// DecoderList is capped at 2 MiB by the host (MAX_LIST_BYTES, docs/decoders.md),
+	// well under gRPC's 4 MiB default; only Decode carries 16 MiB payloads.
+	list, err := c.rpc.ListDecoders(call, &trafficv1.DecoderEmpty{})
 	if err == nil {
 		err = validateList(list)
 	}
@@ -103,7 +105,7 @@ func (c *Client) Reload(ctx context.Context) (*trafficv1.DecoderReloadResponse, 
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	result, err := c.rpc.Reload(ctx, &trafficv1.DecoderEmpty{}, grpc.MaxCallRecvMsgSize(MaxMessageBytes))
+	result, err := c.rpc.Reload(ctx, &trafficv1.DecoderEmpty{})
 	if err != nil {
 		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			c.fail(ErrTimeout)
@@ -175,7 +177,7 @@ func (c *Client) match(name string, m decoders.ConnMeta) bool {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
-	res, err := c.rpc.Match(ctx, &trafficv1.DecoderMatchRequest{Decoder: name, Conn: toProto(m)}, grpc.MaxCallRecvMsgSize(MaxMessageBytes))
+	res, err := c.rpc.Match(ctx, &trafficv1.DecoderMatchRequest{Decoder: name, Conn: toProto(m)})
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		c.fail(ErrTimeout)
 	}

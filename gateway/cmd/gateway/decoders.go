@@ -198,6 +198,9 @@ func decoderControl(parent context.Context, f func(context.Context, trafficv1.Co
 func decoderControlAddr(parent context.Context, addr string, f func(context.Context, trafficv1.ControlServiceClient) (*trafficv1.DecoderList, error)) (*trafficv1.DecoderList, error) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
+	// Default 4 MiB gRPC receive limit is intentional: the decoder host caps aggregate
+	// DecoderList/Reload responses at 2 MiB (MAX_LIST_BYTES, docs/decoders.md) so control
+	// clients need no custom limit; 16 MiB applies only to the Decode data stream.
 	cc, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, err

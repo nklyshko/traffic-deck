@@ -21,18 +21,22 @@ project.
 
 ```sh
 mise exec -- go -C gateway run ./cmd/gateway import \
-    --pcap capture.pcap --keylog key.log --label demo [--decoder tshark|native]
+    --pcap capture.pcap --keylog key.log --label demo [--engine native|tshark]
 ```
 
 The `key.log` is an NSS keylog (e.g. from `SSLKEYLOGFILE`); without it HTTPS can't be
 decrypted. The pcapng-with-embedded-secrets case works too — pass just `--pcap`.
 
-`--decoder` picks the batch decoder: `tshark` (default) orchestrates tshark, while
-`native` runs the same in-process Go pipeline as live capture (no tshark needed). Both
-decoders read classic pcap and pcapng.
+`--engine` picks the batch decode engine: `native` (default) runs the same in-process Go
+pipeline as live capture (no tshark needed), while `tshark` (deprecated) orchestrates
+tshark as an opt-in fallback. Both engines read classic pcap and pcapng. Because the
+legacy `tshark` fallback filters PDML to dissected application/TLS protocols, undecoded
+connection timestamp bounds do not track TCP-only trailing segments (for example, an
+incomplete TLS record arriving more than 2 s after the last dissected frame may fall
+outside raw connection byte retrieval).
 
 You can also import from the TUI: press `I` on the sessions screen to pick a pcap, an
-optional key.log, and the decoder. The paths resolve on the gateway host (the local host
+optional key.log, and the decode engine. The paths resolve on the gateway host (the local host
 under one-command mode).
 
 ## B) Live-capture Chrome
@@ -174,7 +178,20 @@ uv run --project capture/capture_mitmproxy trafficdeck-capture-mitmproxy --mode 
 
 Flows appear live in the TUI as they complete; stop mitmdump (`q`/Ctrl-C) to close the
 session. Args after `--` pass through to `mitmdump`. Flags: `--mode` (regular |
-wireguard | transparent | …), `--label`, `--listen-port` (default `8888`), `--gateway ADDR`.
+wireguard | transparent | …), `--label`, `--listen-port` (default `8888`), `--gateway ADDR`,
+`--ssl-insecure` / `--no-ssl-insecure`, and `--upstream-ca PEM`. Choices are remembered
+across captures.
+
+**Accepted risk: upstream TLS verification is off by default.** Both the CLI and the
+capture source intentionally skip certificate verification so apps using self-signed
+certificates or private CAs can be captured without first installing a CA bundle.
+The proxy still encrypts the upstream connection but does not authenticate the server.
+An attacker on that network path could impersonate the server, read or modify traffic,
+and make altered responses appear genuine in the capture.
+
+To verify the server, pass `--no-ssl-insecure` or set `ssl_insecure=false` in the
+capture source. For a private CA, also supply `--upstream-ca PEM` or set `upstream_ca`.
+Session metadata records whether verification was skipped in `mitmproxy.ssl_insecure`.
 
 Because mitmproxy terminates the connection there is no pcap for these sessions, so
 `W` (open in Wireshark) has nothing to open and the `Conn`/`Stream` columns stay empty —

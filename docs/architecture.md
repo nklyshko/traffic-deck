@@ -63,29 +63,30 @@ See [ADR-0001](adr/0001-embedded-per-session-sqlite.md).
 
 ## Decode pipeline
 
-There are two decoders, and the **native one is the default**: a streaming capture is
-decoded live, fully in-process in Go, with no `tshark`. `tshark` drives the *batch*
-decoder, which now runs only for pcap import and when the live decode is turned off or
-being verified. See [ADR-0009](adr/0009-native-live-decode-default.md), which supersedes
-much of [ADR-0002](adr/0002-tshark-for-dissection.md).
+There are two decoders, and the **native one is the default** across live capture,
+pcap import (`--engine native`), and batch finalization (`GATEWAY_LIVE_DECODE=false`) —
+fully in-process in Go, with no `tshark`. `tshark` is retained only as an opt-in,
+deprecated fallback (`--engine tshark`) and diagnostic verifier (`GATEWAY_TSHARK_VERIFY`).
+See [ADR-0009](adr/0009-native-live-decode-default.md), which supersedes much of
+[ADR-0002](adr/0002-tshark-for-dissection.md).
 
 ```mermaid
 flowchart TD
   pcap["capture.pcap + key.log"] --> which{decoder}
 
-  which -- "live (default)" --> gopacket["gopacket: TCP + QUIC reassembly"]
+  which -- "native (live, default batch)" --> gopacket["gopacket: TCP + QUIC reassembly"]
   gopacket --> tlsdec["in-process TLS/QUIC decryption\n(SSL 3.0 – TLS 1.3, from the key-log)"]
   tlsdec --> classify{"classify the\ndecrypted stream"}
   classify --> nhttp["HTTP/1.1 · HTTP/2 · HTTP/3 flows"]
   classify --> nws["WebSocket frames\n(message records)"]
   classify --> ndec["decoder session\n→ custom-protocol frames"]
 
-  which -- "batch (import, redecode, verify)" --> tshark["tshark -T pdml"]
+  which -- "tshark fallback (--engine tshark, verify)" --> tshark["tshark -T pdml"]
   tshark --> stitch[stitcher]
   stitch --> http["HTTP/1.1 · HTTP/2 · HTTP/3 flows"]
   stitch --> ws["WebSocket frames\n(message records)"]
   stitch --> meta["per-TLS-stream metadata\n(SNI, stream index)"]
-  meta --> match{matches a\ncustom decoder?}
+  meta --> match{matches a\nprotocol decoder?}
   match -- yes --> follow["tshark -z follow,tls,raw\n(decrypted bytes)"]
   follow --> dec[decoder session]
   dec --> custom["custom-protocol frames\n(message records)"]
@@ -96,14 +97,16 @@ Both decoders produce the same model:
 - HTTP request/response pairs become `Flow`s; WebSocket and custom-protocol frames
   become **message records** bound to their flow, rendered as one directional timeline.
   See [ADR-0005](adr/0005-message-shaped-records.md).
-- Custom decoders are compiled-in Go modules that self-register; each is a stateful
-  framer fed the connection's decrypted byte stream. See
-  [ADR-0004](adr/0004-compiled-in-go-decoders.md).
+- Protocol decoders are Python modules loaded by the gateway-managed decoder host. Go
+  evaluates their declarative rules and routes claimed TCP/WS connections over one
+  multiplexed gRPC stream; each Python session frames that connection's payloads.
+  There is no compiled-in Go decoder registration API. See
+  [ADR-0016](adr/0016-python-decoder-host.md).
 - A flow records the connection it rode on (`connection_id`: a TCP stream number, or
   `quic:<n>` for HTTP/3) and, for HTTP/2 and HTTP/3, its stream within that connection
   (`stream_id`) — so multiplexed requests can be grouped back onto their connection.
 
-In the batch decoder specifically, one PDML `<proto>` element becomes one stitcher
+In the `tshark` fallback decoder specifically, one PDML `<proto>` element becomes one stitcher
 record, so multiplexed HTTP/2 frames in a single packet keep their own stream id. See
 [ADR-0003](adr/0003-per-frame-pdml-decode.md).
 
@@ -111,10 +114,10 @@ record, so multiplexed HTTP/2 frames in a single packet keep their own stream id
 
 A streaming capture is decoded **live** so flows appear while the user browses. The live
 decode is authoritative — its flows are persisted as they settle and on close, and no
-`tshark` batch pass re-decodes them
+batch pass re-decodes them
 ([ADR-0009](adr/0009-native-live-decode-default.md#removing-the-batch-alternative)). The live pipeline itself is
 toggleable (`GATEWAY_LIVE_DECODE`); when off, captures are archived and decoded only by
-the batch pass on close.
+the native batch pass on close.
 
 ```mermaid
 flowchart TD
@@ -124,23 +127,23 @@ flowchart TD
   pipe --> hub[live hub]
   hub -- "StreamFlows / StreamMessages" --> client[viewer / mcp]
   hub -. "as flows settle, and on close" .-> sqlite[(flows.sqlite)]
-  archive -. "on close (GATEWAY_LIVE_DECODE=false)" .-> batch["batch tshark decode"]
+  archive -. "on close (GATEWAY_LIVE_DECODE=false)" .-> batch["native batch decode"]
   batch --> sqlite
 ```
 
-- The live decode is **fully in-process in Go — no tshark**. A single pipeline
-  reassembles TCP and QUIC (`gopacket`, incl. the Android NFLOG link type), decrypts TLS
-  (SSL 3.0 – TLS 1.3) and QUIC from the key-log, and frames HTTP/1.1, HTTP/2, HTTP/3,
-  WebSocket and custom raw-TCP protocols — plaintext or TLS. See
+- Both live decode and default batch decode (`--engine native` import and
+  `GATEWAY_LIVE_DECODE=false` finalization) run **fully in-process in Go — no tshark**. A
+  single pipeline reassembles TCP and QUIC (`gopacket`, incl. the Android NFLOG link type),
+  decrypts TLS (SSL 3.0 – TLS 1.3) and QUIC from the key-log, and frames HTTP/1.1, HTTP/2,
+  HTTP/3, WebSocket and custom raw-TCP protocols — plaintext or TLS. See
   [ADR-0009](adr/0009-native-live-decode-default.md), which grew out of
   [ADR-0006](adr/0006-in-process-tls-decryption.md).
-- `tshark` is used only for the **batch decode**: pcap import with `--decoder tshark`
-  (which also makes a new session from a closed session's capture, the way to recover a
-  connection the live decoder skipped), `redecode --engine tshark` of a session's
-  custom-protocol flows, `GATEWAY_TSHARK_VERIFY` (diagnostic, never persisted), and
-  captures with live decode off — never for the default live capture path. Import can
-  also run the native Go decoder (`--decoder native`).
-- Only the native decoder produces the TLS/HTTP2 fingerprints (`ja3`, `ja4`,
+- `tshark` is used only when explicitly requested: pcap import with `--engine tshark`
+  (deprecated fallback — e.g. to re-import a closed session's capture into a new session
+  and recover a connection the native decode engine skipped) and `GATEWAY_TSHARK_VERIFY`
+  (diagnostic, never persisted). It is never used for live capture, default pcap import,
+  or `GATEWAY_LIVE_DECODE=false` finalization.
+- Only the native decode engine produces the TLS/HTTP2 fingerprints (`ja3`, `ja4`,
   `client_hellos`, `http2_fingerprint`), so a tshark import trades those for tshark's
   dissectors.
 
