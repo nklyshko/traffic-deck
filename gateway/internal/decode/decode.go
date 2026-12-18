@@ -149,6 +149,8 @@ type Message struct {
 	Opcode       string // text|binary|close|ping|pong|continuation
 	Payload      []byte
 	Raw          []byte // original undecoded bytes, when a custom decoder produced this message
+	// WS opcodes describe the carrier, so CLI selection needs separate decoder provenance.
+	DecoderName string `json:"-"`
 	// Header fields a custom decoder pulled out of the frame (decoders.Message.Fields):
 	// opaque key/value pairs shown as optional viewer columns. Empty for a plain
 	// WebSocket frame, which has no header beyond its opcode.
@@ -360,7 +362,7 @@ func DecodeNative(ctx context.Context, pcapPath, keylogPath string) (*Dataset, e
 		ds.Undecoded = append(ds.Undecoded, u)
 		mu.Unlock()
 	}
-	if err := LiveDecode(f, keylogPath, Sinks{OnFlow: onFlow, OnMsg: onMsg, OnUndecoded: onUndecoded}); err != nil {
+	if err := LiveDecode(f, keylogPath, Sinks{OnFlow: onFlow, OnMsg: onMsg, OnUndecoded: onUndecoded, CoarseCustom: true}); err != nil {
 		return nil, err
 	}
 	return ds, nil

@@ -32,11 +32,12 @@ type UndecodedConn struct {
 
 // Reasons an UndecodedConn carries.
 const (
-	UndecodedNoKey       = "no_key"               // handshake complete, no key-log secret for it
-	UndecodedHandshake   = "handshake_incomplete" // no ServerHello in the capture
-	UndecodedUnsupported = "unsupported"          // a TLS/QUIC version or suite the decoder lacks
-	UndecodedUnparsed    = "unparsed"             // bytes in hand, but no parser recognised them
-	UndecodedNotQUIC     = "udp"                  // UDP that is not QUIC
+	UndecodedNoKey         = "no_key"               // handshake complete, no key-log secret for it
+	UndecodedHandshake     = "handshake_incomplete" // no ServerHello in the capture
+	UndecodedUnsupported   = "unsupported"          // a TLS/QUIC version or suite the decoder lacks
+	UndecodedUnparsed      = "unparsed"             // bytes in hand, but no parser recognised them
+	UndecodedNotQUIC       = "udp"                  // UDP that is not QUIC
+	UndecodedDecoderFailed = "decoder_failed"
 )
 
 // connTally is what every tracked connection counts about itself for its UndecodedConn,

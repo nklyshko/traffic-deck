@@ -12,6 +12,7 @@ import grpc
 from traffic.v1 import (
     control_pb2,
     control_pb2_grpc,
+    decoder_pb2,
     viewer_pb2,
     viewer_pb2_grpc,
 )
@@ -21,6 +22,11 @@ from traffic.v1 import (
 #: answers fails the tool call instead of hanging the agent. Above QuerySQL's 60 s ceiling.
 #: The capture-control calls below set their own; streams (wait_for_flows) set theirs.
 DEFAULT_UNARY_TIMEOUT = 90.0
+
+#: Receive ceiling for gateway responses, matching web/main.go and the gateway server's
+#: 256 MiB limit so live pushed mitmproxy flows and large ListMessages responses do not
+#: hit gRPC's 4 MiB default.
+MAX_GATEWAY_RESPONSE_BYTES = 256 * 1024 * 1024
 
 
 class _DefaultDeadline(grpc.aio.UnaryUnaryClientInterceptor):
@@ -42,7 +48,10 @@ class GatewayClient:
     def _v(self) -> viewer_pb2_grpc.ViewerServiceStub:
         if self._viewer is None:
             self._channel = grpc.aio.insecure_channel(
-                self._address, interceptors=[_DefaultDeadline()])
+                self._address,
+                options=[("grpc.max_receive_message_length", MAX_GATEWAY_RESPONSE_BYTES)],
+                interceptors=[_DefaultDeadline()],
+            )
             self._viewer = viewer_pb2_grpc.ViewerServiceStub(self._channel)
         return self._viewer
 
@@ -136,6 +145,15 @@ class GatewayClient:
             viewer_pb2.GetMessageBodyRequest(session_id=session_id, message_id=message_id, raw=raw)
         )
         return b"".join([c.payload async for c in call])
+
+    async def list_decoders(self):
+        return await self._c().ListDecoders(control_pb2.Empty())
+
+    async def reload_decoders(self, restart: bool = False, version: str = "",
+                              activate: bool = False):
+        return await self._c().ReloadDecoders(decoder_pb2.ReloadDecodersRequest(
+            restart=restart, version=version, activate=activate),
+            timeout=self.SPAWN_DEADLINE)
 
     async def list_tags(self):
         resp = await self._c().ListTags(control_pb2.ListTagsRequest())

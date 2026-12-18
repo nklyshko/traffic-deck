@@ -7,13 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeConfig points $TRAFFIC_DECK_HOME at a temp dir holding the given config.toml, and
 // clears the env vars under test so a developer who exports them doesn't see a false failure.
 func writeConfig(t *testing.T, body string) {
 	t.Helper()
-	for _, key := range []string{"GATEWAY_VIEWER", "GATEWAY_ADDR", "GATEWAY_MCP", "GATEWAY_LOG_MAX_BACKUPS", "GATEWAY_LIVE_DECODE", "GATEWAY_UPDATE_HINT", "GATEWAY_RECORD_LIVE"} {
+	for _, key := range []string{"GATEWAY_VIEWER", "GATEWAY_ADDR", "GATEWAY_MCP", "GATEWAY_DECODERS", "GATEWAY_DECODER_TIMEOUT", "GATEWAY_LOG_MAX_BACKUPS", "GATEWAY_LIVE_DECODE", "GATEWAY_UPDATE_HINT", "GATEWAY_RECORD_LIVE"} {
 		t.Setenv(key, "")
 	}
 	home := t.TempDir()
@@ -125,5 +126,36 @@ func TestFingerprintsFollowTrafficDeckHome(t *testing.T) {
 	home := os.Getenv("TRAFFIC_DECK_HOME")
 	if got, want := Load().FingerprintsDir, filepath.Join(home, "fingerprints"); got != want {
 		t.Fatalf("FingerprintsDir = %q, want %q", got, want)
+	}
+}
+
+func TestDecoderSettingsFromFileAndEnv(t *testing.T) {
+	writeConfig(t, `
+GATEWAY_DECODERS = false
+GATEWAY_DECODER_TIMEOUT = "25s"
+`)
+	cfg := Load()
+	if cfg.Decoders {
+		t.Error("Decoders = true, want false from config.toml")
+	}
+	if cfg.DecoderTimeout != 25*time.Second {
+		t.Errorf("DecoderTimeout = %v, want 25s from config.toml", cfg.DecoderTimeout)
+	}
+	t.Setenv("GATEWAY_DECODERS", "on")
+	t.Setenv("GATEWAY_DECODER_TIMEOUT", "3s")
+	cfg = Load()
+	if !cfg.Decoders {
+		t.Error("Decoders = false with env on, want env to override file")
+	}
+	if cfg.DecoderTimeout != 3*time.Second {
+		t.Errorf("DecoderTimeout = %v with env 3s, want env to override file", cfg.DecoderTimeout)
+	}
+}
+
+func TestHomeRespectsEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TRAFFIC_DECK_HOME", dir)
+	if got := Home(); got != dir {
+		t.Fatalf("Home() = %q, want %q", got, dir)
 	}
 }

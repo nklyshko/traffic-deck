@@ -13,14 +13,89 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 )
+
+// recognizeHTTP1 belongs to the native HTTP handler: recognition commits the
+// connection even if its later headers/body are malformed or no request is captured.
+func recognizeHTTP1(client, server []byte) nativeRecognition {
+	request, response := recognizeHTTP1Line(client, true), recognizeHTTP1Line(server, false)
+	if request == nativeRecognized || response == nativeRecognized {
+		return nativeRecognized
+	}
+	if request == nativeNeedMore || response == nativeNeedMore {
+		return nativeNeedMore
+	}
+	return nativeNotRecognized
+}
+
+func recognizeHTTP1Line(b []byte, request bool) nativeRecognition {
+	if len(b) == 0 {
+		return nativeNotRecognized
+	}
+	if !request {
+		for _, version := range []string{"HTTP/1.0 ", "HTTP/1.1 "} {
+			if bytes.HasPrefix(b, []byte(version)) {
+				return nativeRecognized
+			}
+			if bytes.HasPrefix([]byte(version), b) {
+				return nativeNeedMore
+			}
+		}
+		return nativeNotRecognized
+	}
+	// The HTTP/2 client preface is not an HTTP/1 request, although net/http accepts
+	// its request line. Leave its partial bytes to the HTTP/2 handler.
+	if bytes.HasPrefix(b, []byte("PRI * HTTP/2.0")) {
+		return nativeNotRecognized
+	}
+	line, _, complete := bytes.Cut(b, []byte("\n"))
+	if !complete {
+		method, _, _ := bytes.Cut(line, []byte(" "))
+		if !httpguts.ValidHeaderFieldName(string(method)) {
+			return nativeNotRecognized
+		}
+		if bytes.Contains(line, []byte(" HTTP/1.")) {
+			return nativeRecognized
+		}
+		for _, c := range line {
+			if c < 0x20 || c > 0x7e {
+				return nativeNotRecognized
+			}
+		}
+		// Methods are extensible: a token without its delimiter can still become
+		// an HTTP request in the next packet, even if it also matches a decoder.
+		return nativeNeedMore
+	}
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	head := append(append([]byte(nil), line...), []byte("\r\n\r\n")...)
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
+	if err == nil {
+		req.Body.Close()
+		if req.ProtoMajor == 1 {
+			return nativeRecognized
+		}
+	}
+	// A recognizable HTTP/1 request line with malformed contents still belongs
+	// to native HTTP; parse failure must not turn it into a hostname-based claim.
+	method, _, _ := bytes.Cut(line, []byte(" "))
+	if httpguts.ValidHeaderFieldName(string(method)) && bytes.Contains(line, []byte(" HTTP/1.")) {
+		return nativeRecognized
+	}
+	return nativeNotRecognized
+}
+
+func looksLikeHTTP1Request(b []byte) bool {
+	return recognizeHTTP1Line(b, true) == nativeRecognized
+}
 
 // byteStream is an unbounded buffer whose Write never blocks and whose Read blocks until
 // data or Close. The single reassembly loop Writes into it, so a stalled HTTP parse on
@@ -264,47 +339,59 @@ func isWSUpgrade(resp *http.Response) bool {
 // emitting a Message per frame and refreshing the flow's frame count. The two
 // goroutines share the flow under wsMu; they exit when close() shuts the byte streams.
 //
-// If a registered WebSocket binary decoder claims this Upgrade (by host/path/SNI), its
-// binary frames are reframed into protocol messages — the live counterpart of the batch
-// stitcher's decodeWSBinary. Text/ping/pong/close and unclaimed connections pass through
-// as raw frames.
+// Descriptor matching waits for client payload bytes whenever a registered WS
+// decoder depends on FirstClientBytes, buffering earlier server frames so they can
+// also be decoded. The host session only sees its declared frame types; control
+// frames and unclaimed connections pass through raw.
 func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
-	var wsSess decoders.Session
-	if m := decoders.MatchWS(decoders.WSMeta{Host: f.Authority, Path: f.Path, SNI: h.owner.conn.SNI()}); len(m) > 0 {
-		wsSess = m[0].NewSession()
-	}
-
-	emitMsg := func(opcode string, fromClient bool, payload, raw []byte, fields map[string]string) {
-		f.MessageCount++
-		h.onMsg(&Message{
-			ID:           uuid.NewString(),
-			FlowID:       f.ID,
-			TSUnixMicros: time.Now().UnixMicro(),
-			FromClient:   fromClient,
-			Opcode:       opcode,
-			Payload:      payload,
-			Raw:          raw,
-			Metadata:     fields,
+	state := &WSDecoderState{Meta: wsConnMeta(f, h.owner.conn.SNI())}
+	remaining := 2
+	emitResults := func(results []WSFrameResult) {
+		state.EmitResults(f, results, func(m *Message) {
+			f.MessageCount++
+			h.onMsg(m)
 		})
+		if len(results) > 0 {
+			h.onFlow(f, false)
+		}
 	}
 	emit := func(opcode string, fromClient bool, payload []byte) {
 		h.wsMu.Lock()
-		defer h.wsMu.Unlock()
-		if opcode == "binary" && wsSess != nil {
-			// Reframe the binary payload through the custom decoder (buffering partials),
-			// carrying the raw frame bytes so the original remains queryable.
-			for _, fr := range wsSess.Feed(fromClient, payload) {
-				// opcode, not the decoder's label: the row keeps the WebSocket frame it
-				// came in, and the protocol's own opcode stays in its fields.
-				emitMsg(opcode, fr.FromClient, fr.Payload, payload, fr.Fields)
-			}
-		} else {
-			emitMsg(opcode, fromClient, payload, nil, nil)
+		stream := h.resp
+		if fromClient {
+			stream = h.req
 		}
-		h.onFlow(f, false) // refresh the row's ⇅ count
+		ts := tsMicros(stream.LastTS())
+		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode, nil)
+		emitResults(results)
+		deferred := len(results) == 0
+		h.wsMu.Unlock()
+		if deferred {
+			// Yield outside wsMu so the client reader goroutine can deliver its
+			// initial frame rather than being starved by buffered server frames.
+			runtime.Gosched()
+		}
 	}
-	h.owner.lt.goParse(func() { readWSFrames(reqBr, true, emit) })
-	h.owner.lt.goParse(func() { readWSFrames(respBr, false, emit) })
+	read := func(br *bufio.Reader, fromClient bool) {
+		defer func() {
+			h.wsMu.Lock()
+			defer h.wsMu.Unlock()
+			remaining--
+			if remaining == 0 {
+				results, err := state.Close()
+				emitResults(results)
+				if err != nil {
+					u := DecoderFailure(f, state.Dec.Name(), err)
+					u.SNI = state.Meta.SNI()
+					h.owner.lt.reportUndecoded(u)
+				}
+				h.onFlow(f, false)
+			}
+		}()
+		readWSFrames(br, fromClient, emit)
+	}
+	h.owner.lt.goParse(func() { read(reqBr, true) })
+	h.owner.lt.goParse(func() { read(respBr, false) })
 }
 
 // readBody reads a whole request body, which also leaves the next message on a

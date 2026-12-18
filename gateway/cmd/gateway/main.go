@@ -21,7 +21,6 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,10 +39,6 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlsfp"
-
-	// Custom protocol decoders self-register via init(). Add a blank import
-	// here to compile a decoder into the gateway.
-	_ "github.com/nklyshko/traffic-deck/gateway/decoders/max"
 )
 
 // shutdownTimeout bounds the whole teardown. Quitting the viewer must not be able to hang
@@ -133,6 +128,10 @@ func main() {
 		serve()
 	case "version":
 		printVersion()
+	case "sdk":
+		runSDK(os.Args[2:])
+	case "decoders":
+		runDecoders(os.Args[2:])
 	case "pktap":
 		runPktap(os.Args[2:])
 	case "import":
@@ -154,23 +153,11 @@ func printVersion() {
 		if err != nil {
 			log.Fatalf("reading the install record: %v", err)
 		}
-		dirty := ""
-		if info.Dirty {
-			dirty = " (dirty)"
-		}
-		fmt.Printf("trafficdeck %s%s\ninstalled %s in %s from %s\n",
-			info.Commit, dirty, info.Date, prefix, info.SourceDir)
+		fmt.Printf("trafficdeck %s\ninstalled %s in %s from %s\n",
+			install.Version(), info.Date, prefix, info.SourceDir)
 		return
 	}
-	rev := "unknown"
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" {
-				rev = s.Value
-			}
-		}
-	}
-	fmt.Printf("trafficdeck %s\ndev build, checkout %s\n", rev, install.Checkout())
+	fmt.Printf("trafficdeck %s\ndev build, checkout %s\n", install.Version(), install.Checkout())
 }
 
 // runPktap runs the macOS per-process capture tool, which the gateway cannot spawn: it needs
@@ -199,7 +186,7 @@ func runPktap(args []string) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: trafficdeck [run|serve|version|pktap|import|redecode|export|import-session] [flags]")
+	fmt.Fprintln(os.Stderr, "usage: trafficdeck [run|serve|version|pktap|import|redecode|export|import-session|decoders|sdk] [flags]")
 	fmt.Fprintln(os.Stderr, "  (no command)  run the gateway and the TUI together")
 	fmt.Fprintln(os.Stderr, "                (GATEWAY_VIEWER=tui|web|<module>|<command>|none picks the foreground viewer)")
 	os.Exit(2)
@@ -270,7 +257,9 @@ func serve() {
 		log.Fatalf("listen %s: %v", cfg.GatewayAddr, err)
 	}
 	s := newGRPCServer()
-	mgr, svcs := server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck)
+	decoderHost := startDecoderHost(ctx)
+	defer decoderHost.Close()
+	mgr, svcs := server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
 	startMCP(cfg, svcs)
 	// Reap spawned capture-source and service processes (and their groups) on shutdown, so a
 	// browser, emulator, or MCP server they started doesn't linger after the gateway stops.
@@ -356,6 +345,7 @@ func runFused() {
 	var mgr *sourcemgr.Manager
 	var svcs *sourcemgr.Services
 	var stClose func()
+	var decoderHost *sourcemgr.DecoderHost
 	if lis, err := net.Listen("tcp", cfg.GatewayAddr); err != nil {
 		if v == nil {
 			// Nothing to attach and nothing to tear down: the running gateway already
@@ -368,7 +358,8 @@ func runFused() {
 		obj, st := openDeps(ctx, cfg)
 		stClose = st.Close
 		s = newGRPCServer()
-		mgr, svcs = server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck)
+		decoderHost = startDecoderHost(ctx)
+		mgr, svcs = server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
 		startMCP(cfg, svcs)
 		go func() { _ = s.Serve(lis) }()
 		log.Printf("gateway listening on %s (live decode: %v)", cfg.GatewayAddr, cfg.LiveDecode)
@@ -399,6 +390,9 @@ func runFused() {
 		cmd := exec.Command(v.argv[0], v.argv[1:]...)
 		cmd.Dir = v.cwd
 		cmd.Env = append(os.Environ(), "GATEWAY_ADDR="+cfg.GatewayAddr)
+		if home := config.Home(); home != "" {
+			cmd.Env = append(cmd.Env, "TRAFFIC_DECK_HOME="+home)
+		}
 		for k, val := range v.env {
 			cmd.Env = append(cmd.Env, k+"="+val)
 		}
@@ -428,6 +422,9 @@ func runFused() {
 		if !shutdownStep("closing client connections", deadline, s.GracefulStop) {
 			forceStop(s)
 		}
+	}
+	if decoderHost != nil {
+		shutdownStep("stopping decoder host", deadline, decoderHost.Close)
 	}
 	if stClose != nil {
 		shutdownStep("closing the store", deadline, stClose)
@@ -593,6 +590,8 @@ func importCapture(args []string) {
 	obj, st := openDeps(ctx, cfg)
 	defer st.Close()
 
+	decoderHost := startDecoderHost(ctx)
+	defer decoderHost.Close()
 	res, err := importer.Import(ctx, st, obj, importer.Options{
 		PcapPath:   *pcap,
 		KeylogPath: *keylog,
@@ -601,6 +600,7 @@ func importCapture(args []string) {
 		Engine:     *decoder,
 	})
 	if err != nil {
+		decoderHost.Close()
 		log.Fatalf("import: %v", err)
 	}
 	log.Printf("imported session %s: %d flows", res.SessionID, res.FlowCount)
@@ -636,8 +636,11 @@ func redecode(args []string) {
 		}
 	}
 
+	decoderHost := startDecoderHost(ctx)
+	defer decoderHost.Close()
 	n, err := importer.RedecodeCustom(ctx, st, *engine, cfg.TsharkPath, sid, pcapLocal, keylogLocal)
 	if err != nil {
+		decoderHost.Close()
 		log.Fatalf("redecode: %v", err)
 	}
 	log.Printf("redecoded session %s: %d custom-protocol flows", sid, n)

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/nklyshko/traffic-deck/gateway/internal/config"
 	"github.com/nklyshko/traffic-deck/gateway/internal/install"
 	"github.com/nklyshko/traffic-deck/gateway/internal/logging"
 )
@@ -203,6 +204,9 @@ func (s *Services) realSpawn(name string, spec ServiceSpec) (*exec.Cmd, error) {
 	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Cwd
 	cmd.Env = append(os.Environ(), "GATEWAY_ADDR="+s.gatewayAddr)
+	if home := config.Home(); home != "" {
+		cmd.Env = append(cmd.Env, "TRAFFIC_DECK_HOME="+home)
+	}
 	for k, v := range spec.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

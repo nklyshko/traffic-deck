@@ -8,6 +8,7 @@ package decode
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -37,22 +38,58 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			// custom protocol is still decoded — on the HTTP/1.1 upgrade flow, via the WS path.
 			continue
 		}
-		meta := decoders.StreamMeta{
-			ConnectionID: tcp,
-			ServerHost:   info.serverHost,
-			ServerPort:   info.serverPort,
-			SNI:          info.sni,
-		}
-		matched := decoders.Match(meta)
-		if len(matched) == 0 || info.tlsStreamIdx == "" {
+		meta := tcpConnMeta(info.sni, info.serverHost, info.serverPort, info.clientAddr)
+		if info.tlsStreamIdx == "" {
 			continue
 		}
 		turns, err := followTLSRaw(ctx, tsharkPath, pcapPath, keylogPath, info.tlsStreamIdx)
 		if err != nil || len(turns) == 0 {
 			continue
 		}
-		msgs := decoders.DecodeTurns(matched[0], turns)
-		if len(msgs) == 0 {
+		if nativeStreamResult(turns) != nativeNotRecognized {
+			continue
+		}
+		meta.ClientAddr = info.clientAddr
+		for _, turn := range turns {
+			if !turn.FromClient {
+				break
+			}
+			n := min(len(turn.Data), decoders.MaxPeek-len(meta.FirstClientBytes))
+			meta.FirstClientBytes = append(meta.FirstClientBytes, turn.Data[:n]...)
+			if len(meta.FirstClientBytes) >= decoders.MaxPeek {
+				break
+			}
+		}
+		matched := decoders.Match(meta)
+		if len(matched) == 0 {
+			continue
+		}
+		sess := matched[0].NewSession(meta)
+		var msgs []decoders.Message
+		var decErr error
+		if sess == nil {
+			decErr = errors.New("decoder returned nil session")
+		}
+		for _, turn := range CoalesceTurns(turns) {
+			if decErr != nil {
+				break
+			}
+			if turn.TSUnixMicros == 0 {
+				turn.TSUnixMicros = info.tsMicros
+			}
+			out, err := sess.Feed(turn, "")
+			msgs = append(msgs, out...)
+			if err != nil {
+				decErr = err
+				break
+			}
+		}
+		if sess != nil {
+			if err := sess.Close(); decErr == nil {
+				decErr = err
+			}
+		}
+		if len(msgs) == 0 && decErr == nil {
 			continue
 		}
 		f := customFlow(info, tcp, matched[0].Name())
@@ -66,6 +103,11 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 			}
 		}
 		f.RequestBytes = uint64(len(f.RequestBody))
+		if decErr != nil {
+			u := DecoderFailure(f, matched[0].Name(), decErr)
+			u.SNI = info.sni
+			st.ds.Undecoded = append(st.ds.Undecoded, u)
+		}
 		st.ds.Flows = append(st.ds.Flows, f)
 		for _, m := range msgs {
 			st.ds.Messages = append(st.ds.Messages, &Message{
@@ -74,11 +116,42 @@ func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath s
 				TSUnixMicros: m.TSUnixMicros,
 				FromClient:   m.FromClient,
 				Opcode:       matched[0].Name(),
+				DecoderName:  matched[0].Name(),
 				Payload:      m.Payload,
 				Metadata:     m.Fields,
 			})
 		}
 	}
+}
+
+// A native connection can contain only control frames and have no HTTP flow in
+// tshark's index. Ask the native handlers for their verdict, not their flow count.
+func nativeStreamResult(turns []decoders.Turn) nativeRecognition {
+	var client, server []byte
+	result := nativeNotRecognized
+	for _, turn := range turns {
+		dst := &server
+		if turn.FromClient {
+			dst = &client
+		}
+		n := min(len(turn.Data), decoders.MaxPeek-len(client)-len(server))
+		*dst = append(*dst, turn.Data[:n]...)
+		h1, h2 := recognizeHTTP1(client, server), recognizeHTTP2(client, server)
+		if h1 == nativeRecognized || h2 == nativeRecognized {
+			return nativeRecognized
+		}
+		result = nativeNotRecognized
+		if h1 == nativeNeedMore || h2 == nativeNeedMore {
+			result = nativeNeedMore
+		}
+		if result == nativeNotRecognized && (!turn.FromClient || len(client) >= max(1, decoderPeekBytes())) {
+			return result
+		}
+		if len(client)+len(server) == decoders.MaxPeek {
+			return result
+		}
+	}
+	return result
 }
 
 // httpStreamSet returns the tcp.stream ids tshark dissected as HTTP-family (HTTP/1.1 or

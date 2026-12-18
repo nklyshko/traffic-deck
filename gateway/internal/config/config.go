@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -58,6 +59,12 @@ type Config struct {
 	// Empty (home undeterminable and unset) means builtin-only.
 	FingerprintsDir string
 
+	// Decoders enables the gateway-managed Python decoder host (GATEWAY_DECODERS). Default
+	// true; set GATEWAY_DECODERS=off (or false in config.toml) to keep it down.
+	Decoders bool
+	// DecoderTimeout bounds each decoder RPC request (GATEWAY_DECODER_TIMEOUT). Default 10s.
+	DecoderTimeout time.Duration
+
 	// Logging. File logging is on by default (no env needed): logs are teed to stderr and
 	// to a size-rolling file. Set GATEWAY_LOG_FILE=off to log to stderr only.
 	LogFile       string // rolling log file path; "off" disables. Default <DataRoot>/logs/gateway.log
@@ -67,12 +74,17 @@ type Config struct {
 	LogCompress   bool   // gzip rotated files
 }
 
-// Home is $TRAFFIC_DECK_HOME (default ~/.traffic-deck), the per-user root shared with the
-// capture tools: plugin manifests, fingerprints, and config.toml live under it. "" if no
-// home can be resolved.
+// Home is $TRAFFIC_DECK_HOME if set; otherwise <checkout>/.traffic-deck for a dev build
+// (untracked in the repo, keeping dev state isolated from an installed binary) and
+// ~/.traffic-deck for an installed or standalone binary. "" if no home can be resolved.
 func Home() string {
 	if home := os.Getenv("TRAFFIC_DECK_HOME"); home != "" {
 		return home
+	}
+	if install.Prefix() == "" {
+		if root := install.Checkout(); root != "" {
+			return filepath.Join(root, ".traffic-deck")
+		}
 	}
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
 		return filepath.Join(h, ".traffic-deck")
@@ -126,9 +138,11 @@ func loadFile() source {
 	}
 	s := make(source, len(raw))
 	for k, v := range raw {
-		// A nested table is not a setting — it's someone expecting sections we don't have.
 		if _, ok := v.(map[string]any); ok {
-			log.Printf("config: ignoring [%s] in %s: settings are flat, keyed by env var name", k, path)
+			// Decoder package declarations have their own parser and sync lifecycle.
+			if k != "decoders" {
+				log.Printf("config: ignoring [%s] in %s: settings are flat, keyed by env var name", k, path)
+			}
 			continue
 		}
 		s[strings.ToUpper(k)] = fmt.Sprint(v)
@@ -160,6 +174,13 @@ func (s source) boolean(key string, def bool) bool {
 func (s source) integer(key string, def int) int {
 	if n, err := strconv.Atoi(s.str(key, "")); err == nil {
 		return n
+	}
+	return def
+}
+
+func (s source) duration(key string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(s.str(key, "")); err == nil && d > 0 {
+		return d
 	}
 	return def
 }
@@ -213,6 +234,8 @@ func Load() Config {
 		Viewer:          s.str("GATEWAY_VIEWER", viewer),
 		UpdateCheck:     s.boolean("GATEWAY_UPDATE_CHECK", true),
 		FingerprintsDir: s.str("TRAFFICDECK_FP_DIR", fpDir),
+		Decoders:        s.boolean("GATEWAY_DECODERS", true),
+		DecoderTimeout:  s.duration("GATEWAY_DECODER_TIMEOUT", 10*time.Second),
 		LogFile:         s.str("GATEWAY_LOG_FILE", logFile),
 		LogMaxSizeMB:    s.integer("GATEWAY_LOG_MAX_SIZE_MB", 50),
 		LogMaxBackups:   s.integer("GATEWAY_LOG_MAX_BACKUPS", 10),

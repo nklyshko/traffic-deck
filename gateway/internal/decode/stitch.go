@@ -56,8 +56,7 @@ type stitcher struct {
 	// matched decoder (nil = none, cached) and its stateful framing session. Binary
 	// frames on a matched connection are reframed into protocol messages instead of
 	// being stored as raw bytes — the WebSocket analog of the raw-TCP decoder path.
-	wsDec  map[string]decoders.WSDecoder
-	wsSess map[string]decoders.Session
+	wsStates map[string]*WSDecoderState
 }
 
 // tlsStream is the per-connection metadata captured from the ClientHello.
@@ -80,8 +79,7 @@ func newStitcher(ds *Dataset, onChange func(*Flow, bool)) *stitcher {
 		streamMeta:    map[string]*tlsStream{},
 		proxyByStream: map[string]*FlowProxy{},
 		onChange:      onChange,
-		wsDec:         map[string]decoders.WSDecoder{},
-		wsSess:        map[string]decoders.Session{},
+		wsStates:      map[string]*WSDecoderState{},
 	}
 }
 
@@ -93,7 +91,8 @@ func (s *stitcher) addPacket(l layers) {
 	if tcp == "" {
 		return
 	}
-	if sni := l.first(fTLSSNI); sni != "" {
+	if l.first(fTLSSNI) != "" || (l.first(fTLSStream) != "" && s.streamMeta[tcp] == nil) {
+		sni := l.first(fTLSSNI)
 		s.streamMeta[tcp] = &tlsStream{
 			tlsStreamIdx: l.first(fTLSStream),
 			sni:          sni,
@@ -160,6 +159,15 @@ func (s *stitcher) emit(f *Flow, isNew bool) {
 // what the bytes were on the wire, not who decoded them.
 func (s *stitcher) finish() {
 	for _, f := range s.ds.Flows {
+		if state := s.wsStates[f.ID]; state != nil {
+			results, err := state.Close()
+			state.EmitResults(f, results, func(m *Message) { s.emitMessage(f, m) })
+			if err != nil {
+				u := DecoderFailure(f, state.Dec.Name(), err)
+				u.SNI = state.Meta.SNI()
+				s.ds.Undecoded = append(s.ds.Undecoded, u)
+			}
+		}
 		if enc := bodyEncoding(f.RequestHeaders); enc != "" && len(f.RequestBody) > 0 {
 			f.RequestBodyEncoding = enc
 			if !f.reqBodyFinal {
@@ -282,29 +290,14 @@ func (s *stitcher) addWebsocket(l layers, tcp, opcode string) {
 	opName := wsOpcodeName(opcode)
 	payload := wsPayload(l)
 
-	// A registered WebSocket binary decoder (e.g. MAX) reframes this connection's
-	// binary payloads into protocol messages, mirroring the raw-TCP decoder path.
-	// Non-binary frames (text/ping/pong/close) and unclaimed connections fall through.
-	if opName == "binary" {
-		if frames, ok := s.decodeWSBinary(f, fromClient, payload); ok {
-			for _, fr := range frames {
-				s.emitMessage(f, &Message{
-					ID:           uuid.NewString(),
-					FlowID:       f.ID,
-					FrameNumber:  frameNum,
-					TSUnixMicros: ts,
-					FromClient:   fr.FromClient,
-					// The WebSocket opcode this protocol frame arrived in, not the
-					// protocol's own — that is in Metadata, where it cannot be confused
-					// with a control frame of the same name.
-					Opcode:   opName,
-					Payload:  fr.Payload,
-					Raw:      payload,
-					Metadata: fr.Fields,
-				})
-			}
-			return // a partial frame buffered with no output is fine — a later frame completes it
-		}
+	// A registered WebSocket decoder reframes accepted data payloads into protocol
+	// messages, mirroring the raw-TCP decoder path. Control frames and unclaimed
+	// connections fall through raw.
+	if opName == "binary" || opName == "text" {
+		state := s.wsState(f)
+		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opName, frameNum)
+		state.EmitResults(f, results, func(m *Message) { s.emitMessage(f, m) })
+		return
 	}
 
 	s.emitMessage(f, &Message{
@@ -327,27 +320,17 @@ func (s *stitcher) emitMessage(f *Flow, msg *Message) {
 	s.emit(f, false) // surface the ws flag/count change on the parent flow
 }
 
-// decodeWSBinary frames a binary WebSocket payload through the WS decoder that claims
-// this Upgrade flow, returning the completed protocol messages. ok=false means no
-// decoder handles the connection (keep the raw binary frame); ok=true with an empty
-// slice means the bytes were buffered as a partial frame.
-func (s *stitcher) decodeWSBinary(f *Flow, fromClient bool, payload []byte) ([]decoders.Message, bool) {
-	dec, seen := s.wsDec[f.ID]
-	if !seen {
-		if m := decoders.MatchWS(decoders.WSMeta{Host: f.Authority, Path: f.Path, SNI: f.Authority}); len(m) > 0 {
-			dec = m[0]
+func (s *stitcher) wsState(f *Flow) *WSDecoderState {
+	state := s.wsStates[f.ID]
+	if state == nil {
+		sni := ""
+		if info := s.streamMeta[f.ConnectionID]; info != nil {
+			sni = info.sni
 		}
-		s.wsDec[f.ID] = dec // cache the choice (may be nil)
+		state = &WSDecoderState{Meta: wsConnMeta(f, sni)}
+		s.wsStates[f.ID] = state
 	}
-	if dec == nil {
-		return nil, false
-	}
-	sess := s.wsSess[f.ID]
-	if sess == nil {
-		sess = dec.NewSession()
-		s.wsSess[f.ID] = sess
-	}
-	return sess.Feed(fromClient, payload), true
+	return state
 }
 
 // wsPayload returns a frame's application payload. With permessage-deflate

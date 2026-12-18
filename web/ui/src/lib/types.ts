@@ -66,3 +66,19 @@ export interface ComponentUpdate { name?: string; updateAvailable?: boolean; loc
 export interface UpdateStatus { components?: ComponentUpdate[]; checkedUnixMs?: Str64 }
 export interface ServiceInfo { name: string; label?: string; running?: boolean; url?: string; detail?: string }
 export interface LogInfo { name: string; label?: string; sizeBytes?: Str64; modifiedUnixMs?: Str64 }
+export type DecoderTransport = 'DECODER_TRANSPORT_TCP' | 'DECODER_TRANSPORT_WS'
+export type DecoderMatchMode = 'DECODER_MATCH_MODE_ANY' | 'DECODER_MATCH_MODE_ALL'
+export interface DecoderMatchRules {
+  combine?: DecoderMatchMode; host?: string[]; ipPrefix?: string[]; pathPrefix?: string[]
+  prefix?: { offset?: number; magic?: string; mask?: string }[]; port?: number[]
+  needsRpc?: boolean; peekBytes?: number
+}
+export interface DecoderDescriptor {
+  name?: string; transport?: DecoderTransport; match?: DecoderMatchRules[]; wsFrames?: string[]; source?: string
+}
+export interface DecoderDiagnostic { source?: string; name?: string; error?: string; transport?: DecoderTransport }
+export interface DecoderList {
+  apiVersion?: number; decoders?: DecoderDescriptor[]; diagnostics?: DecoderDiagnostic[]
+  version?: string; running?: boolean; status?: string
+}
+export interface ReloadDecodersRequest { restart?: boolean; version?: string; activate?: boolean }

@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"github.com/nklyshko/traffic-deck/gateway/internal/config"
 	"github.com/nklyshko/traffic-deck/gateway/internal/install"
 	"github.com/nklyshko/traffic-deck/gateway/internal/logging"
 )
@@ -469,6 +470,9 @@ func (m *Manager) realSpawn(ctx context.Context, name string, spec Spec) (*conn,
 	argv = append(argv, "--gateway", m.gatewayAddr, "--control", "127.0.0.1:0")
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = append(os.Environ(), "GATEWAY_ADDR="+m.gatewayAddr)
+	if home := config.Home(); home != "" {
+		cmd.Env = append(cmd.Env, "TRAFFIC_DECK_HOME="+home)
+	}
 	cmd.SysProcAttr = detachedProcAttr() // reaped by conn.close's group-kill
 	srcLog := logging.ChildLog(name)
 	cmd.Stderr = srcLog

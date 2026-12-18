@@ -32,6 +32,7 @@ type Control struct {
 	mgr      *sourcemgr.Manager  // nil disables capture control
 	svcs     *sourcemgr.Services // nil disables auxiliary services
 	upd      *updates.Checker    // nil disables update checks (GATEWAY_UPDATE_CHECK=off)
+	decoders *sourcemgr.DecoderHost
 }
 
 func NewControl(st *store.Store, obj objstore.Store, dataRoot, tshark string, mgr *sourcemgr.Manager, svcs *sourcemgr.Services, upd *updates.Checker) *Control {
@@ -136,6 +137,9 @@ func (c *Control) logCatalog() []logEntry {
 		for _, s := range c.svcs.List() {
 			out = append(out, logEntry{s.Name, orLabel(s.Label, s.Name), logging.ChildLogPath(s.Name)})
 		}
+	}
+	if c.decoders != nil {
+		out = append(out, logEntry{"decoders", "Python decoder host", logging.ChildLogPath("decoders")})
 	}
 	return out
 }

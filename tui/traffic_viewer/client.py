@@ -8,6 +8,7 @@ import grpc
 from traffic.v1 import (
     control_pb2,
     control_pb2_grpc,
+    decoder_pb2,
     ingest_pb2,
     ingest_pb2_grpc,
     viewer_pb2,
@@ -21,6 +22,11 @@ Flow = viewer_pb2
 #: connection but stops answering (wedged, or paused in a debugger) leaves the call — and
 #: the action that made it — waiting forever. Above QuerySQL's 60 s server-side ceiling.
 DEFAULT_UNARY_TIMEOUT = 90.0
+
+#: Receive ceiling for gateway responses, matching web/main.go and the gateway server's
+#: 256 MiB limit so live pushed mitmproxy flows and large ListMessages responses do not
+#: hit gRPC's 4 MiB default.
+MAX_GATEWAY_RESPONSE_BYTES = 256 * 1024 * 1024
 
 #: Unary calls that legitimately run long on the gateway — decoding a capture, launching or
 #: tearing down a capture tool or service — get no default deadline. Streams get none
@@ -61,7 +67,10 @@ class GatewayClient:
         # the running event loop.
         if self._stub is None:
             self._channel = grpc.aio.insecure_channel(
-                self._address, interceptors=[_DefaultDeadline()])
+                self._address,
+                options=[("grpc.max_receive_message_length", MAX_GATEWAY_RESPONSE_BYTES)],
+                interceptors=[_DefaultDeadline()],
+            )
             self._stub = viewer_pb2_grpc.ViewerServiceStub(self._channel)
         return self._stub
 
@@ -307,6 +316,14 @@ class GatewayClient:
         await self._ctrl().StopCapture(control_pb2.StopCaptureRequest(session_id=session_id))
 
     # --- auxiliary services (MCP, module UIs) ---------------------------
+
+    async def list_decoders(self):
+        return await self._ctrl().ListDecoders(control_pb2.Empty())
+
+    async def reload_decoders(self, restart: bool = False, version: str = "",
+                              activate: bool = False):
+        return await self._ctrl().ReloadDecoders(decoder_pb2.ReloadDecodersRequest(
+            restart=restart, version=version, activate=activate), timeout=150.0)
 
     async def list_services(self):
         """The gateway-owned auxiliary services and whether each is running."""
