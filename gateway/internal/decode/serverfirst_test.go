@@ -256,7 +256,6 @@ func TestInterleavedClientPrefixParityLiveAndBatch(t *testing.T) {
 		return &pipelineSession{}
 	})
 
-	// Live path.
 	current = &livePeek
 	var liveMsgs []*Message
 	var liveFailures []*UndecodedConn
@@ -267,7 +266,6 @@ func TestInterleavedClientPrefixParityLiveAndBatch(t *testing.T) {
 	stream.ReassemblyComplete(nil)
 	stream.lt.wg.Wait()
 
-	// Batch (tshark) path.
 	current = &batchPeek
 	ds := &Dataset{}
 	info := &tlsStream{tlsStreamIdx: "1", serverHost: "192.0.2.44", serverPort: "443", clientAddr: "192.0.2.1:1234"}

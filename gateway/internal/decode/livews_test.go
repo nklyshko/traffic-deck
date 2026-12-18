@@ -214,10 +214,8 @@ func TestLiveWebSocketFragmentedPrefixMatchesAndDecodesContinuation(t *testing.T
 	h.feed(true, []byte("GET /ws HTTP/1.1\r\nHost: e\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
 	h.feed(false, []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
 	mask := []byte{0x01, 0x02, 0x03, 0x04}
-	// First client message splits the 6-byte magic prefix across two fragments.
 	h.feed(true, wsFrameFin(false, 0x2, []byte("MAG"), mask))
 	h.feed(true, wsFrameFin(true, 0x0, []byte("IC!1"), mask))
-	// Second message is also fragmented after decoder selection.
 	h.feed(false, wsFrameFin(false, 0x2, []byte("part-a+"), nil))
 	h.feed(false, wsFrameFin(true, 0x0, []byte("part-b"), nil))
 	h.close()
@@ -388,13 +386,10 @@ func TestLiveWebSocketIncompleteFragmentsNeverTriggerMatchingOrDecoding(t *testi
 
 	t.Run("active_session_never_receives_incomplete_fragments", func(t *testing.T) {
 		msgs, matchCalls, openCalls := runStream(t, func(h *httpStream) {
-			// Complete first message selects the decoder and opens a session.
 			h.feed(true, wsFrameFin(true, 0x2, []byte("MAGIC!"), mask))
-			// Next client message hits size limit before FIN.
 			h.feed(true, wsFrameFin(false, 0x2, []byte("part"), mask))
 			h.feed(true, wsFrameFin(false, 0x0, []byte("1234"), mask))
 			h.feed(true, wsFrameFin(true, 0x0, []byte("tail"), mask))
-			// Trailing fragment interrupted by EOF.
 			h.feed(true, wsFrameFin(false, 0x2, []byte("eof"), mask))
 		})
 		if matchCalls != 1 || openCalls != 1 {

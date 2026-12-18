@@ -2147,7 +2147,6 @@ async def test_capture_wizard_clearing_prefilled_optional_fields_sends_empty_str
         await settle(pilot)
         assert app.client.describe_calls[0] == ("mitmproxy", {})
 
-        # Step 1: clear prefilled listen_host (STRING)
         inp = app.screen.query_one("#wizard-input", Input)
         assert inp.value == "192.168.0.19"
         inp.value = ""
@@ -2165,14 +2164,12 @@ async def test_capture_wizard_clearing_prefilled_optional_fields_sends_empty_str
         await pilot.press("enter")
         await settle(pilot)
 
-        # Step 2: keep prefilled ssl_insecure ("false")
         await pilot.press("enter")
         await settle(pilot)
         assert app.client.describe_calls[-1] == (
             "mitmproxy", {"listen_host": "", "ssl_insecure": "false"},
         )
 
-        # Step 3: clear prefilled upstream_ca (PATH)
         inp = app.screen.query_one("#wizard-input", Input)
         assert inp.value == "/tmp/custom-ca.pem"
         inp.value = ""
@@ -2185,7 +2182,6 @@ async def test_capture_wizard_clearing_prefilled_optional_fields_sends_empty_str
         assert "listen_host=" not in crumbs
         assert "upstream_ca=" not in crumbs
 
-        # Label step: start capture
         await pilot.press("enter")
         await settle(pilot)
         assert app.client.started == [(

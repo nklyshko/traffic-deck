@@ -492,11 +492,9 @@ func TestStitchWSServerFirstAndServerOnly(t *testing.T) {
 
 	ds := &Dataset{}
 	st := newStitcher(ds, nil)
-	// Flow 1: server frame arrives before client INIT -> both decoded with original frame numbers.
 	st.add(layers{fTCPStream: {"1"}, fFrameNum: {"1"}, fFrameTime: {"100"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fIPDst: {"10.0.0.2"}, fTCPDstPort: {"443"}, fH1Method: {"GET"}, fH1Host: {"api.oneme.ru"}, fH1URI: {"/websocket"}})
 	st.add(layers{fTCPStream: {"1"}, fFrameNum: {"2"}, fFrameTime: {"101"}, fIPSrc: {"10.0.0.2"}, fTCPSrcPort: {"443"}, fWSOpcode: {"2"}, fWSPayload: {hexOf("srv-first")}})
 	st.add(layers{fTCPStream: {"1"}, fFrameNum: {"3"}, fFrameTime: {"102"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSOpcode: {"2"}, fWSPayload: {hexOf(string(initBytes))}})
-	// Flow 2: server-only frame -> flushed raw on finish().
 	st.add(layers{fTCPStream: {"2"}, fFrameNum: {"4"}, fFrameTime: {"200"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1235"}, fIPDst: {"10.0.0.2"}, fTCPDstPort: {"443"}, fH1Method: {"GET"}, fH1Host: {"api.oneme.ru"}, fH1URI: {"/websocket"}})
 	st.add(layers{fTCPStream: {"2"}, fFrameNum: {"5"}, fFrameTime: {"201"}, fIPSrc: {"10.0.0.2"}, fTCPSrcPort: {"443"}, fWSOpcode: {"2"}, fWSPayload: {hexOf("srv-only")}})
 	st.finish()
@@ -568,7 +566,6 @@ func TestStitchWSReassemblesFragmentedMessagesBeforeDecoder(t *testing.T) {
 		st.add(layers{fTCPStream: {"1"}, fFrameNum: {"2"}, fFrameTime: {"101"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSFin: {"False"}, fWSOpcode: {"2"}, fWSPayload: {hexOf("MA")}})
 		// Interleaved control frame passes through immediately without disturbing reassembly.
 		st.add(layers{fTCPStream: {"1"}, fFrameNum: {"3"}, fFrameTime: {"102"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSFin: {"True"}, fWSOpcode: {"9"}, fWSPayload: {hexOf("hi")}})
-		// Final continuation fragment completes "MAGIC!body".
 		st.add(layers{fTCPStream: {"1"}, fFrameNum: {"4"}, fFrameTime: {"103"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSFin: {"True"}, fWSOpcode: {"0"}, fWSPayload: {hexOf("GIC!body")}})
 		// Trailing incomplete fragment must flush as raw continuation on finish(), not feed the decoder.
 		st.add(layers{fTCPStream: {"1"}, fFrameNum: {"5"}, fFrameTime: {"104"}, fIPSrc: {"10.0.0.1"}, fTCPSrcPort: {"1234"}, fWSFin: {"False"}, fWSOpcode: {"2"}, fWSPayload: {hexOf("half")}})

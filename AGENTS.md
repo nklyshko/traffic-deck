@@ -11,3 +11,9 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+## Coding standards
+
+### Comments
+
+Write only "why"-comments (non-obvious invariants, trade-offs, ADR references); never write obvious "what"-comments that restate the code.

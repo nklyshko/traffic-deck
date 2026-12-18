@@ -117,7 +117,6 @@ func TestImportReframesWSAndPersistsDecoderOutcomes(t *testing.T) {
 
 	p := newTestPcap(t)
 	cli, srv := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
-	// Connection 1: HTTP/1.1 WebSocket Upgrade to api.oneme.ru carrying MAX binary frames.
 	wsReq := "GET /websocket HTTP/1.1\r\nHost: api.oneme.ru\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
 	wsResp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
 	p.tcp(t, cli, srv, 40001, 80, 1000, []byte(wsReq))
@@ -127,7 +126,6 @@ func TestImportReframesWSAndPersistsDecoderOutcomes(t *testing.T) {
 	p.tcp(t, cli, srv, 40001, 80, 1000+uint32(len(wsReq)), cFrame)
 	p.tcp(t, srv, cli, 80, 40001, 2000+uint32(len(wsResp)), sFrame)
 
-	// Connection 2: Raw TCP MAX connection.
 	p.tcp(t, cli, srv, 40002, 4430, 3000, initPayload)
 	p.tcp(t, srv, cli, 4430, 40002, 4000, srvPayload)
 
@@ -149,7 +147,6 @@ func TestImportReframesWSAndPersistsDecoderOutcomes(t *testing.T) {
 		return out
 	}
 
-	// 1. Native import with no decoders registered: WS frames are raw, TCP is unparsed.
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 	_ = decoders.ReplaceRemote(nil)
 	res, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "no-decoders", Engine: decode.EngineNative})
@@ -168,10 +165,6 @@ func TestImportReframesWSAndPersistsDecoderOutcomes(t *testing.T) {
 		t.Fatalf("initial Messages on the WebSocket Flow should be raw: %+v err=%v", rawMsgs, err)
 	}
 
-	// 2. Register same-name TCP + WS decoders and import into a new session:
-	//    - TCP connection produces a decoded Flow
-	//    - WS Upgrade Flow has reframed Messages with raw bytes preserved
-	//    - undecoded index is empty
 	prefix := []*trafficv1.DecoderPrefix{{
 		Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06},
 		Mask:  []byte{0xff, 0xff, 0x00, 0x00, 0xff, 0xff},
@@ -237,8 +230,6 @@ func TestImportReframesWSAndPersistsDecoderOutcomes(t *testing.T) {
 		t.Fatalf("WS msg 0 not reframed: %+v", decodedMsgs[0])
 	}
 
-	// 3. Failing decoders: TCP connection records decoder_failed alongside the errored Flow,
-	//    and WS records the error on its Upgrade Flow.
 	register(true)
 	resFailed, err := Import(ctx, st, obj, Options{PcapPath: pcapPath, Label: "failing-decoders", Engine: decode.EngineNative})
 	if err != nil {
