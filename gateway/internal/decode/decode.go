@@ -95,6 +95,11 @@ type Flow struct {
 	// normally. The live decoder derives it from the pcap; pushed sources set it directly.
 	Error string
 
+	// DecoderError holds only custom decoder failures recorded via SetDecoderError (e.g.
+	// WebSocket feed/close failures), kept separate from unrelated transport errors in
+	// Error so `decoders test` can fail on broken decoders without false positives.
+	DecoderError string
+
 	// DurationMicros is the request→response elapsed time in microseconds, set once the
 	// response arrives; 0 while the request is still in flight.
 	DurationMicros uint64
@@ -171,6 +176,35 @@ type Dataset struct {
 	Warnings      []string
 	// Undecoded indexes the connections that produced no flow (native engine only).
 	Undecoded []*UndecodedConn
+}
+
+// DecoderFailures returns every custom decoder failure recorded on the dataset: raw-TCP
+// failures indexed in Undecoded and WebSocket failures recorded on their Upgrade flow
+// via DecoderError (excluding unrelated transport errors in Flow.Error).
+func (ds *Dataset) DecoderFailures() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, u := range ds.Undecoded {
+		if u.Reason == UndecodedDecoderFailed {
+			out = append(out, u.Detail)
+			if u.ConnectionID != "" {
+				seen[u.ConnectionID+"\x00"+u.Detail] = true
+			}
+		}
+	}
+	for _, f := range ds.Flows {
+		if f.DecoderError == "" {
+			continue
+		}
+		if f.ConnectionID != "" && seen[f.ConnectionID+"\x00"+f.DecoderError] {
+			continue
+		}
+		if f.ID != "" && seen[f.ID+"\x00"+f.DecoderError] {
+			continue
+		}
+		out = append(out, f.DecoderError)
+	}
+	return out
 }
 
 // metaProtos contribute packet-level fields (merged into every PDU of the packet).

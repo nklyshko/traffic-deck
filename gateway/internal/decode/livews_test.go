@@ -3,6 +3,7 @@ package decode
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
 	"sync"
 	"testing"
@@ -19,10 +20,17 @@ func wsFrame(opcode byte, payload []byte, maskKey []byte) []byte {
 }
 
 func wsFrameFin(fin bool, opcode byte, payload []byte, maskKey []byte) []byte {
+	return wsFrameRSV1(fin, false, opcode, payload, maskKey)
+}
+
+func wsFrameRSV1(fin, rsv1 bool, opcode byte, payload []byte, maskKey []byte) []byte {
 	var f []byte
 	first := opcode & 0x0f
 	if fin {
 		first |= 0x80
+	}
+	if rsv1 {
+		first |= 0x40
 	}
 	f = append(f, first)
 	masked := byte(0)
@@ -412,3 +420,360 @@ func TestLiveWebSocketIncompleteFragmentsNeverTriggerMatchingOrDecoding(t *testi
 		}
 	})
 }
+
+func wsDeflate(t *testing.T, w *flate.Writer, buf *bytes.Buffer, plain []byte) []byte {
+	t.Helper()
+	buf.Reset()
+	if _, err := w.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := bytes.TrimSuffix(buf.Bytes(), []byte{0x00, 0x00, 0xff, 0xff})
+	return append([]byte(nil), out...)
+}
+
+func TestLiveWebSocketPerMessageDeflate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		extHeader string
+		takeover  bool
+	}{
+		{name: "context_takeover", extHeader: "permessage-deflate", takeover: true},
+		{name: "no_context_takeover", extHeader: "permessage-deflate; client_no_context_takeover; server_no_context_takeover", takeover: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var msgs []*Message
+			lt := &liveTCP{
+				onFlow: func(*Flow, bool) {},
+				onMsg:  func(m *Message) { mu.Lock(); msgs = append(msgs, m); mu.Unlock() },
+			}
+			s := &tcpStream{
+				lt: lt, serverHost: "203.0.113.5", serverPort: "443", clientAddr: "198.51.100.2:51000",
+				conn: tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), nil),
+			}
+			h := newHTTPStream(s)
+			h.feed(true, []byte("GET /ws HTTP/1.1\r\nHost: e\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+			h.feed(false, []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: "+tc.extHeader+"\r\n\r\n"))
+
+			var cbuf bytes.Buffer
+			cw, err := flate.NewWriter(&cbuf, flate.DefaultCompression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compress := func(plain []byte) []byte {
+				if !tc.takeover {
+					cbuf.Reset()
+					cw.Reset(&cbuf)
+				}
+				return wsDeflate(t, cw, &cbuf, plain)
+			}
+
+			mask := []byte{0x11, 0x22, 0x33, 0x44}
+			p1 := []byte(`{"type":"hello","shared":"the quick brown fox jumps over the lazy dog repeatedly"}`)
+			p2 := []byte(`{"type":"frag","shared":"the quick brown fox jumps over the lazy dog repeatedly","part":2}`)
+			p3 := []byte(`{"type":"plain","uncompressed":true}`)
+			p4 := []byte(`{"type":"second","shared":"the quick brown fox jumps over the lazy dog repeatedly","part":4}`)
+
+			c1 := compress(p1)
+			c2 := compress(p2)
+			split := len(c2) / 2
+			c4 := compress(p4)
+
+			// 1. Single-frame compressed text
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c1, mask))
+			// 2. Fragmented compressed text (RSV1=1 on first frame, RSV1=0 on continuation) with interleaved ping
+			h.feed(true, wsFrameRSV1(false, true, 0x1, c2[:split], mask))
+			h.feed(true, wsFrameRSV1(true, false, 0x9, []byte("keepalive"), mask))
+			h.feed(true, wsFrameRSV1(true, false, 0x0, c2[split:], mask))
+			// 3. Uncompressed text on the same connection
+			h.feed(true, wsFrameRSV1(true, false, 0x1, p3, mask))
+			// 4. Subsequent compressed text reusing context takeover dictionary
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c4, mask))
+
+			h.close()
+			lt.wg.Wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+			want := []struct {
+				op   string
+				body string
+			}{
+				{"text", string(p1)},
+				{"ping", "keepalive"},
+				{"text", string(p2)},
+				{"text", string(p3)},
+				{"text", string(p4)},
+			}
+			if len(msgs) != len(want) {
+				t.Fatalf("got %d msgs, want %d: %+v", len(msgs), len(want), msgs)
+			}
+			for i, w := range want {
+				if msgs[i].Opcode != w.op || string(msgs[i].Payload) != w.body {
+					t.Fatalf("msg[%d] = (%s, %q), want (%s, %q)", i, msgs[i].Opcode, msgs[i].Payload, w.op, w.body)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveWebSocketInflateFailureBypassesDecoders(t *testing.T) {
+	oldLimit := wsMaxMessageBytes
+	wsMaxMessageBytes = 64
+	t.Cleanup(func() { wsMaxMessageBytes = oldLimit })
+
+	runStream := func(t *testing.T, extHeader string, feed func(h *httpStream)) ([]*Message, int, int, int) {
+		t.Helper()
+		var matchCalls, openCalls, feedCalls int
+		d := &trafficv1.DecoderDescriptor{
+			Name:      "deflate-ws",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+			WsFrames:  []string{"text", "binary"},
+			Match:     []*trafficv1.DecoderMatchRules{{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC:")}}, NeedsRpc: true}},
+		}
+		if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{{
+			Descriptor: d,
+			MatchRPC: func(decoders.ConnMeta) bool {
+				matchCalls++
+				return true
+			},
+			NewSession: func(decoders.ConnMeta) decoders.Session {
+				openCalls++
+				return &countingWSSession{onFeed: func() { feedCalls++ }}
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
+
+		var mu sync.Mutex
+		var msgs []*Message
+		lt := &liveTCP{
+			onFlow: func(*Flow, bool) {},
+			onMsg:  func(m *Message) { mu.Lock(); msgs = append(msgs, m); mu.Unlock() },
+		}
+		s := &tcpStream{
+			lt: lt, serverHost: "203.0.113.5", serverPort: "443", clientAddr: "198.51.100.2:51000",
+			conn: tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), nil),
+		}
+		h := newHTTPStream(s)
+		h.feed(true, []byte("GET /ws HTTP/1.1\r\nHost: e\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+		h.feed(false, []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: "+extHeader+"\r\n\r\n"))
+		feed(h)
+		h.close()
+		lt.wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		return msgs, matchCalls, openCalls, feedCalls
+	}
+
+	compressOnce := func(t *testing.T, plain []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wsDeflate(t, w, &buf, plain)
+	}
+
+	mask := []byte{0x11, 0x22, 0x33, 0x44}
+	oversizedPlain := bytes.Repeat([]byte("A"), 65)
+	oversizedComp := compressOnce(t, oversizedPlain)
+
+	for _, fragmented := range []bool{false, true} {
+		name := "single_frame_over_limit"
+		if fragmented {
+			name = "fragmented_over_limit"
+		}
+		t.Run(name, func(t *testing.T) {
+			msgs, matchCalls, openCalls, feedCalls := runStream(t, "permessage-deflate", func(h *httpStream) {
+				if fragmented {
+					split := len(oversizedComp) / 2
+					h.feed(true, wsFrameRSV1(false, true, 0x1, oversizedComp[:split], mask))
+					h.feed(true, wsFrameRSV1(true, false, 0x0, oversizedComp[split:], mask))
+				} else {
+					h.feed(true, wsFrameRSV1(true, true, 0x1, oversizedComp, mask))
+				}
+			})
+			if matchCalls != 0 || openCalls != 0 || feedCalls != 0 {
+				t.Fatalf("failed inflation triggered decoder: match=%d open=%d feed=%d", matchCalls, openCalls, feedCalls)
+			}
+			if len(msgs) != 1 || msgs[0].Opcode != "compressed" || msgs[0].DecoderName != "" || !bytes.Equal(msgs[0].Payload, oversizedComp) {
+				t.Fatalf("msgs = %+v, want 1 raw compressed message with %x", msgs, oversizedComp)
+			}
+		})
+	}
+
+	t.Run("corrupt_payload_preserves_active_decoder", func(t *testing.T) {
+		corrupt := []byte{0xff, 0xfe, 0xfd, 0xfc}
+		msgs, matchCalls, openCalls, feedCalls := runStream(t, "permessage-deflate", func(h *httpStream) {
+			h.feed(true, wsFrameRSV1(true, false, 0x1, []byte("MAGIC:one"), mask))
+			h.feed(true, wsFrameRSV1(true, true, 0x1, corrupt, mask))
+			h.feed(true, wsFrameRSV1(true, false, 0x1, []byte("MAGIC:two"), mask))
+		})
+		if matchCalls != 1 || openCalls != 1 || feedCalls != 2 {
+			t.Fatalf("match=%d open=%d feed=%d, want 1/1/2", matchCalls, openCalls, feedCalls)
+		}
+		if len(msgs) != 3 {
+			t.Fatalf("got %d msgs, want 3: %+v", len(msgs), msgs)
+		}
+		if msgs[0].DecoderName != "deflate-ws" || msgs[0].Opcode != "text" || string(msgs[0].Payload) != "D:MAGIC:one" {
+			t.Fatalf("msg[0] = %+v", msgs[0])
+		}
+		if msgs[1].DecoderName != "" || msgs[1].Opcode != "compressed" || !bytes.Equal(msgs[1].Payload, corrupt) {
+			t.Fatalf("msg[1] = %+v, want raw compressed %x", msgs[1], corrupt)
+		}
+		if msgs[2].DecoderName != "deflate-ws" || msgs[2].Opcode != "text" || string(msgs[2].Payload) != "D:MAGIC:two" {
+			t.Fatalf("msg[2] = %+v", msgs[2])
+		}
+	})
+
+	t.Run("context_takeover_invalidates_history_and_isolates_directions", func(t *testing.T) {
+		var cbuf, sbuf bytes.Buffer
+		cw, err := flate.NewWriter(&cbuf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sw, err := flate.NewWriter(&sbuf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Message 1 establishes dictionary; message 2 exceeds 64B cap and introduces unique
+		// history; message 3 references message 2's history and would silently decode to
+		// garbage if inflated against the stale dictionary from message 1.
+		p1 := []byte("MAGIC:alpha-beta-gamma-delta")
+		p2 := []byte("MAGIC:UNIQUE_HISTORY_TOKEN_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_END")
+		p3 := []byte("MAGIC:UNIQUE_HISTORY_TOKEN_0123456789")
+		p4 := []byte("MAGIC:plain-after-fail")
+		srvPlain := []byte("SERVER:ok")
+
+		c1 := wsDeflate(t, cw, &cbuf, p1)
+		c2 := wsDeflate(t, cw, &cbuf, p2)
+		c3 := wsDeflate(t, cw, &cbuf, p3)
+		srvComp := wsDeflate(t, sw, &sbuf, srvPlain)
+
+		msgs, matchCalls, openCalls, feedCalls := runStream(t, "permessage-deflate", func(h *httpStream) {
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c1, mask))
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c2, mask))
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c3, mask))
+			h.feed(true, wsFrameRSV1(true, false, 0x1, p4, mask))
+			h.feed(false, wsFrameRSV1(true, true, 0x1, srvComp, nil))
+		})
+
+		if matchCalls != 1 || openCalls != 1 || feedCalls != 3 {
+			t.Fatalf("match=%d open=%d feed=%d, want 1/1/3", matchCalls, openCalls, feedCalls)
+		}
+		var clientMsgs, serverMsgs []*Message
+		for _, m := range msgs {
+			if m.FromClient {
+				clientMsgs = append(clientMsgs, m)
+			} else {
+				serverMsgs = append(serverMsgs, m)
+			}
+		}
+		if len(clientMsgs) != 4 {
+			t.Fatalf("got %d client msgs, want 4: %+v", len(clientMsgs), clientMsgs)
+		}
+		if clientMsgs[0].Opcode != "text" || clientMsgs[0].DecoderName != "deflate-ws" || string(clientMsgs[0].Payload) != "D:"+string(p1) {
+			t.Fatalf("client[0] = %+v", clientMsgs[0])
+		}
+		if clientMsgs[1].Opcode != "compressed" || clientMsgs[1].DecoderName != "" || !bytes.Equal(clientMsgs[1].Payload, c2) {
+			t.Fatalf("client[1] = %+v, want raw compressed c2", clientMsgs[1])
+		}
+		if clientMsgs[2].Opcode != "compressed" || clientMsgs[2].DecoderName != "" || !bytes.Equal(clientMsgs[2].Payload, c3) {
+			t.Fatalf("client[2] = %+v, want raw compressed c3 (context invalidated)", clientMsgs[2])
+		}
+		if clientMsgs[3].Opcode != "text" || clientMsgs[3].DecoderName != "deflate-ws" || string(clientMsgs[3].Payload) != "D:"+string(p4) {
+			t.Fatalf("client[3] = %+v", clientMsgs[3])
+		}
+		if len(serverMsgs) != 1 || serverMsgs[0].Opcode != "text" || serverMsgs[0].DecoderName != "deflate-ws" || string(serverMsgs[0].Payload) != "D:"+string(srvPlain) {
+			t.Fatalf("serverMsgs = %+v, want decoded %q", serverMsgs, srvPlain)
+		}
+	})
+
+	t.Run("context_takeover_invalidates_after_interrupted_compressed_fragment", func(t *testing.T) {
+		var cbuf bytes.Buffer
+		cw, err := flate.NewWriter(&cbuf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p1 := []byte("MAGIC:first-message")
+		p2 := []byte("MAGIC:truncated-fragment-history")
+		p3 := []byte("MAGIC:after-truncated")
+		c1 := wsDeflate(t, cw, &cbuf, p1)
+		c2 := wsDeflate(t, cw, &cbuf, p2)
+		c3 := wsDeflate(t, cw, &cbuf, p3)
+
+		msgs, _, _, feedCalls := runStream(t, "permessage-deflate", func(h *httpStream) {
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c1, mask))
+			// Interrupted compressed fragment (FIN=0 followed by a new data frame).
+			h.feed(true, wsFrameRSV1(false, true, 0x1, c2[:len(c2)/2], mask))
+			h.feed(true, wsFrameRSV1(true, true, 0x1, c3, mask))
+		})
+		if feedCalls != 1 {
+			t.Fatalf("feedCalls = %d, want 1", feedCalls)
+		}
+		if len(msgs) != 3 {
+			t.Fatalf("got %d msgs, want 3: %+v", len(msgs), msgs)
+		}
+		if msgs[0].Opcode != "text" || msgs[0].DecoderName != "deflate-ws" {
+			t.Fatalf("msg[0] = %+v", msgs[0])
+		}
+		if msgs[1].Opcode != "continuation" || msgs[1].DecoderName != "" {
+			t.Fatalf("msg[1] = %+v, want continuation", msgs[1])
+		}
+		if msgs[2].Opcode != "compressed" || msgs[2].DecoderName != "" || !bytes.Equal(msgs[2].Payload, c3) {
+			t.Fatalf("msg[2] = %+v, want raw compressed c3", msgs[2])
+		}
+	})
+
+	t.Run("no_context_takeover_recovers_after_failure", func(t *testing.T) {
+		p1 := []byte("MAGIC:before")
+		p3 := []byte("MAGIC:recovered")
+		c1 := compressOnce(t, p1)
+		c3 := compressOnce(t, p3)
+
+		msgs, matchCalls, openCalls, feedCalls := runStream(
+			t,
+			"permessage-deflate; client_no_context_takeover; server_no_context_takeover",
+			func(h *httpStream) {
+				h.feed(true, wsFrameRSV1(true, true, 0x1, c1, mask))
+				h.feed(true, wsFrameRSV1(true, true, 0x1, oversizedComp, mask))
+				h.feed(true, wsFrameRSV1(true, true, 0x1, c3, mask))
+			},
+		)
+		if matchCalls != 1 || openCalls != 1 || feedCalls != 2 {
+			t.Fatalf("match=%d open=%d feed=%d, want 1/1/2", matchCalls, openCalls, feedCalls)
+		}
+		if len(msgs) != 3 {
+			t.Fatalf("got %d msgs, want 3: %+v", len(msgs), msgs)
+		}
+		if msgs[0].Opcode != "text" || msgs[0].DecoderName != "deflate-ws" || string(msgs[0].Payload) != "D:"+string(p1) {
+			t.Fatalf("msg[0] = %+v", msgs[0])
+		}
+		if msgs[1].Opcode != "compressed" || msgs[1].DecoderName != "" || !bytes.Equal(msgs[1].Payload, oversizedComp) {
+			t.Fatalf("msg[1] = %+v", msgs[1])
+		}
+		if msgs[2].Opcode != "text" || msgs[2].DecoderName != "deflate-ws" || string(msgs[2].Payload) != "D:"+string(p3) {
+			t.Fatalf("msg[2] = %+v", msgs[2])
+		}
+	})
+}
+
+type countingWSSession struct {
+	onFeed func()
+}
+
+func (s *countingWSSession) Feed(t decoders.Turn, _ string) ([]decoders.Message, error) {
+	if s.onFeed != nil {
+		s.onFeed()
+	}
+	return []decoders.Message{{FromClient: t.FromClient, TSUnixMicros: t.TSUnixMicros, Payload: append([]byte("D:"), t.Data...)}}, nil
+}
+
+func (s *countingWSSession) Close() error { return nil }

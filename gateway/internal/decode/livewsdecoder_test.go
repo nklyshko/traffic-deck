@@ -2,6 +2,8 @@ package decode
 
 import (
 	"bytes"
+	"compress/flate"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -220,4 +222,137 @@ func TestLiveWebSocketServerOnlyPrefixDecoderFlushesOnClose(t *testing.T) {
 	if len(msgs) != 2 || msgs[0].DecoderName != "" || string(msgs[0].Payload) != "srv-only-1" || msgs[1].DecoderName != "" || string(msgs[1].Payload) != "srv-only-2" {
 		t.Fatalf("server-only buffered frames lost on close: %+v", msgs)
 	}
+}
+
+type jsonWSSession struct{}
+
+func (jsonWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, error) {
+	var v map[string]any
+	if err := json.Unmarshal(turn.Data, &v); err != nil {
+		return nil, err
+	}
+	return []decoders.Message{{
+		FromClient:   turn.FromClient,
+		Payload:      append([]byte("JSON:"), turn.Data...),
+		TSUnixMicros: turn.TSUnixMicros,
+	}}, nil
+}
+func (jsonWSSession) Close() error { return nil }
+
+func TestLiveWebSocketCompressedDecoders(t *testing.T) {
+	t.Run("prefix_matched_decoder_sees_inflated_bytes", func(t *testing.T) {
+		installPipelineDecoder(t, &trafficv1.DecoderDescriptor{
+			Name:      "prefix-ws",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+			WsFrames:  []string{"text"},
+			Match: []*trafficv1.DecoderMatchRules{{
+				Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("MAGIC!")}},
+			}},
+		}, func(decoders.ConnMeta) decoders.Session { return fakeWSSession{} })
+
+		var mu sync.Mutex
+		var msgs []*Message
+		var lastFlow *Flow
+		lt := &liveTCP{
+			onFlow: func(f *Flow, _ bool) { mu.Lock(); cp := *f; lastFlow = &cp; mu.Unlock() },
+			onMsg:  func(m *Message) { mu.Lock(); msgs = append(msgs, m); mu.Unlock() },
+		}
+		s := &tcpStream{
+			lt: lt, serverHost: "203.0.113.5", serverPort: "443", clientAddr: "198.51.100.2:51000",
+			conn: tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), nil),
+		}
+		h := newHTTPStream(s)
+		h.feed(true, []byte("GET /ws HTTP/1.1\r\nHost: prefix.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+		h.feed(false, []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+
+		var buf bytes.Buffer
+		w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mask := []byte{1, 2, 3, 4}
+		c1 := wsDeflate(t, w, &buf, []byte("MAGIC!compressed-1"))
+		c2 := wsDeflate(t, w, &buf, []byte("MAGIC!fragmented-2"))
+		mid := len(c2) / 2
+		h.feed(true, wsFrameRSV1(true, true, 0x1, c1, mask))
+		h.feed(true, wsFrameRSV1(false, true, 0x1, c2[:mid], mask))
+		h.feed(true, wsFrameRSV1(true, false, 0x0, c2[mid:], mask))
+		h.feed(true, wsFrameRSV1(true, false, 0x1, []byte("MAGIC!plain-3"), mask))
+		h.close()
+		lt.wg.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if lastFlow == nil || lastFlow.DecoderError != "" {
+			t.Fatalf("unexpected flow error: %+v", lastFlow)
+		}
+		want := []string{"D:MAGIC!compressed-1", "D:MAGIC!fragmented-2", "D:MAGIC!plain-3"}
+		if len(msgs) != len(want) {
+			t.Fatalf("got %d msgs, want %d: %+v", len(msgs), len(want), msgs)
+		}
+		for i, w := range want {
+			if msgs[i].DecoderName != "prefix-ws" || string(msgs[i].Payload) != w {
+				t.Fatalf("msg[%d] = (dec=%q, payload=%q), want (prefix-ws, %q)", i, msgs[i].DecoderName, msgs[i].Payload, w)
+			}
+		}
+	})
+
+	t.Run("host_selected_json_decoder_sees_inflated_bytes", func(t *testing.T) {
+		installPipelineDecoder(t, &trafficv1.DecoderDescriptor{
+			Name:      "json-ws",
+			Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+			WsFrames:  []string{"text"},
+			Match: []*trafficv1.DecoderMatchRules{{
+				Host: []string{"json-ws.test"},
+			}},
+		}, func(decoders.ConnMeta) decoders.Session { return jsonWSSession{} })
+
+		var mu sync.Mutex
+		var msgs []*Message
+		var lastFlow *Flow
+		lt := &liveTCP{
+			onFlow: func(f *Flow, _ bool) { mu.Lock(); cp := *f; lastFlow = &cp; mu.Unlock() },
+			onMsg:  func(m *Message) { mu.Lock(); msgs = append(msgs, m); mu.Unlock() },
+		}
+		s := &tcpStream{
+			lt: lt, serverHost: "203.0.113.5", serverPort: "443", clientAddr: "198.51.100.2:51000",
+			conn: tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), nil),
+		}
+		h := newHTTPStream(s)
+		h.feed(true, []byte("GET /ws HTTP/1.1\r\nHost: json-ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+		h.feed(false, []byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"))
+
+		var buf bytes.Buffer
+		w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j1 := []byte(`{"n":1,"msg":"hello compressed json"}`)
+		j2 := []byte(`{"n":2,"msg":"hello fragmented compressed json"}`)
+		j3 := []byte(`{"n":3,"msg":"hello uncompressed json"}`)
+		c1 := wsDeflate(t, w, &buf, j1)
+		c2 := wsDeflate(t, w, &buf, j2)
+		mid := len(c2) / 2
+		h.feed(false, wsFrameRSV1(true, true, 0x1, c1, nil))
+		h.feed(false, wsFrameRSV1(false, true, 0x1, c2[:mid], nil))
+		h.feed(false, wsFrameRSV1(true, false, 0x0, c2[mid:], nil))
+		h.feed(false, wsFrameRSV1(true, false, 0x1, j3, nil))
+		h.close()
+		lt.wg.Wait()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if lastFlow == nil || lastFlow.DecoderError != "" || lastFlow.Error != "" {
+			t.Fatalf("unexpected flow error: %+v", lastFlow)
+		}
+		want := []string{"JSON:" + string(j1), "JSON:" + string(j2), "JSON:" + string(j3)}
+		if len(msgs) != len(want) {
+			t.Fatalf("got %d msgs, want %d: %+v", len(msgs), len(want), msgs)
+		}
+		for i, w := range want {
+			if msgs[i].DecoderName != "json-ws" || string(msgs[i].Payload) != w {
+				t.Fatalf("msg[%d] = (dec=%q, payload=%q), want (json-ws, %q)", i, msgs[i].DecoderName, msgs[i].Payload, w)
+			}
+		}
+	})
 }

@@ -318,7 +318,7 @@ func (h *httpStream) run() {
 			// the frame parsers. HTTP/1.1 can't carry more requests after the upgrade.
 			f.HasMessages = true
 			h.onFlow(f, false)
-			h.startWebSocket(f, reqBr, respBr)
+			h.startWebSocket(f, parseWSExtensions(resp.Header), reqBr, respBr)
 			return
 		}
 
@@ -372,7 +372,7 @@ func isWSUpgrade(resp *http.Response) bool {
 // decoder depends on FirstClientBytes, buffering earlier server frames so they can
 // also be decoded. The host session only sees its declared frame types; control
 // frames and unclaimed connections pass through raw.
-func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
+func (h *httpStream) startWebSocket(f *Flow, wsOpts wsDeflateConfig, reqBr, respBr *bufio.Reader) {
 	state := &WSDecoderState{Meta: packetWSConnMeta(f, h.owner.conn.SNI())}
 	remaining := 2
 	emitResults := func(results []WSFrameResult) {
@@ -415,7 +415,7 @@ func (h *httpStream) startWebSocket(f *Flow, reqBr, respBr *bufio.Reader) {
 				h.onFlow(f, false)
 			}
 		}()
-		readWSFrames(br, fromClient, emit)
+		readWSFramesWithOpts(br, fromClient, wsOpts, emit)
 	}
 	h.owner.lt.goParse(func() { read(reqBr, true) })
 	h.owner.lt.goParse(func() { read(respBr, false) })

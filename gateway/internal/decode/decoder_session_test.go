@@ -630,6 +630,27 @@ func TestSetDecoderErrorPreservesExistingSourceError(t *testing.T) {
 	if want := "connection reset by peer; proto: truncated frame"; f.Error != want {
 		t.Fatalf("flow.Error = %q, want %q", f.Error, want)
 	}
+	if f.DecoderError != detail {
+		t.Fatalf("flow.DecoderError = %q, want %q", f.DecoderError, detail)
+	}
+}
+
+func TestDatasetDecoderFailuresSeparatesTransportErrors(t *testing.T) {
+	wsFlow := &Flow{ID: "ws-1", Error: "connection reset (TCP RST)"}
+	SetDecoderError(wsFlow, "wsproto", errors.New("close failed"))
+	tcpFlow := &Flow{ID: "tcp-1", ConnectionID: "tcp:1"}
+	tcpUndec := DecoderFailure(tcpFlow, "tcpproto", errors.New("bad frame"))
+	transportOnly := &Flow{ID: "http-1", Error: "connection reset (TCP RST)"}
+
+	ds := &Dataset{
+		Flows:     []*Flow{wsFlow, tcpFlow, transportOnly},
+		Undecoded: []*UndecodedConn{tcpUndec, {ConnectionID: "other", Reason: UndecodedNoKey, Detail: "no key"}},
+	}
+	got := ds.DecoderFailures()
+	want := []string{"tcpproto: bad frame", "wsproto: close failed"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DecoderFailures() = %v, want %v", got, want)
+	}
 }
 
 func TestSessionOpeningStopsAfterFirstMatch(t *testing.T) {

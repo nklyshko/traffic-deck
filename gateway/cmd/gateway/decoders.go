@@ -283,14 +283,11 @@ func testDecoderCapture(ctx context.Context, pcap, keylog, name string) error {
 	if err := writeDecoderMessages(os.Stdout, ds.Messages, name); err != nil {
 		return err
 	}
-	failed := false
-	for _, u := range ds.Undecoded {
-		if u.Reason == "decoder_failed" {
-			failed = true
-			fmt.Fprintf(os.Stderr, "decoder failure: %s\n", u.Detail)
-		}
+	failures := ds.DecoderFailures()
+	for _, detail := range failures {
+		fmt.Fprintf(os.Stderr, "decoder failure: %s\n", detail)
 	}
-	if failed {
+	if len(failures) > 0 {
 		return errors.New("capture contains decoder failures")
 	}
 	return nil

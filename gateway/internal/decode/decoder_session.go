@@ -80,6 +80,11 @@ func decoderError(name string, err error) string {
 // stay on the WebSocket flow rather than creating an undecoded connection row.
 func SetDecoderError(f *Flow, name string, err error) string {
 	detail := decoderError(name, err)
+	if f.DecoderError == "" {
+		f.DecoderError = detail
+	} else {
+		f.DecoderError += "; " + detail
+	}
 	if f.Error == "" {
 		f.Error = detail
 	} else {
