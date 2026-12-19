@@ -35,6 +35,7 @@ _KEYLOG_SCRIPT = Path(__file__).resolve().parent / "frida_sslkeylog.js"
 # Plain-IIFE bundle of frida-java-bridge that installs globalThis.Java; see
 # frida_scripts/_bridge/. Prepended to legacy Java-global scripts on Frida >= 17.
 _JAVA_BRIDGE = Path(__file__).resolve().parent / "frida_scripts" / "_bridge" / "java-bridge.js"
+_HOOK_TEARDOWN_TIMEOUT = 2.0
 
 
 def _frida_major() -> int:
@@ -63,6 +64,24 @@ class CaptureResult:
     flow_count: int
     secrets: int
     pcap_bytes: int
+
+
+def _detach_session(session, loaded_scripts: Sequence = ()) -> None:
+    """Best-effort teardown of one Frida session: unload scripts, disable child gating,
+    and detach so attached app processes cannot leave forked children suspended."""
+    for sc in loaded_scripts:
+        try:
+            sc.unload()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        session.disable_child_gating()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        session.detach()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _tcpdump_reader(stdout, q: "queue.Queue", stop: threading.Event) -> None:
@@ -129,8 +148,35 @@ def run_capture(
     add_rules, teardown_rules = nflog_rules(uid, mark, nflog_group)
     keys = {"n": 0}
     tcpdump = rt = ut = pid = device = on_child_added = None
+    hook_cond = threading.Condition()
+    tearing_down = False
+    in_flight_hooks = 0
+    hooked: set[int] = set()
+    owned_pids: set[int] = set()
+    sessions: dict[int, tuple] = {}
     ack: dict = {}
     result: CaptureResult | None = None
+
+    def _finish_child_gating() -> None:
+        if device is None:
+            return
+        with hook_cond:
+            owned = set(owned_pids)
+        if owned:
+            try:
+                for pending in device.enumerate_pending_children():
+                    if getattr(pending, "parent_pid", None) in owned:
+                        try:
+                            device.resume(pending.pid)
+                        except Exception:  # noqa: BLE001
+                            pass
+            except Exception:  # noqa: BLE001
+                pass
+        if on_child_added is not None:
+            try:
+                device.off("child-added", on_child_added)
+            except Exception:  # noqa: BLE001
+                pass
     # Everything after the NFLOG rules go in: a try/finally so the rules + tcpdump are
     # always torn down — even if Frida fails to spawn (common on locked-down devices).
     # First Ctrl-C requests a graceful stop (the loop breaks and the session is closed);
@@ -160,46 +206,70 @@ def run_capture(
 
             # Frida: hook the app's (and its <pkg>:child processes') TLS for the key.log.
             device = frida_device(adb.serial)
-            hook_lock = threading.Lock()
-            hooked: set[int] = set()
-            sessions: list = []
 
             def on_message(message, _data):
                 if message.get("type") == "send":
                     p = message.get("payload") or {}
                     if p.get("type") == "keylog":
-                        q.put(("keylog", (p["line"] + "\n").encode()))
-                        keys["n"] += 1
+                        with hook_cond:
+                            if tearing_down:
+                                return
+                            q.put(("keylog", (p["line"] + "\n").encode()))
+                            keys["n"] += 1
                     elif p.get("type") == "log":
                         log(f"[frida] {p.get('message')}")
                 elif message.get("type") == "error":
                     log(f"[frida-error] {message.get('description')}")
 
             def hook(target_pid: int) -> None:
-                with hook_lock:
-                    if target_pid in hooked:
+                nonlocal in_flight_hooks
+                with hook_cond:
+                    if tearing_down or stop.is_set() or target_pid in hooked:
                         return
                     hooked.add(target_pid)
+                    in_flight_hooks += 1
+                s = None
+                loaded_scripts: list = []
                 try:
                     s = device.attach(target_pid)
+                    with hook_cond:
+                        if tearing_down or stop.is_set():
+                            return
+                        owned_pids.add(target_pid)
                     try:
                         s.enable_child_gating()
                     except Exception:  # noqa: BLE001
                         pass
-                    loaded = []
                     for src in scripts:
+                        with hook_cond:
+                            if tearing_down or stop.is_set():
+                                break
                         sc = s.create_script(src)
                         sc.on("message", on_message)
                         sc.load()
-                        loaded.append((s, sc))
-                    with hook_lock:
-                        sessions.extend(loaded)
-                except Exception:
-                    with hook_lock:
-                        hooked.discard(target_pid)
-                    raise
+                        loaded_scripts.append(sc)
+                    with hook_cond:
+                        # Only fully initialized sessions can transfer cleanup to teardown.
+                        if not tearing_down and not stop.is_set():
+                            sessions[target_pid] = (s, loaded_scripts)
+                            s = None
+                finally:
+                    if s is not None:
+                        _detach_session(s, loaded_scripts)
+                    with hook_cond:
+                        # Keep ownership through detach so gated children can still be resumed.
+                        if target_pid not in sessions and not tearing_down:
+                            hooked.discard(target_pid)
+                            owned_pids.discard(target_pid)
+                        in_flight_hooks -= 1
+                        hook_cond.notify_all()
 
             def on_child_added(child) -> None:
+                parent_pid = getattr(child, "parent_pid", None)
+                with hook_cond:
+                    is_owned = parent_pid is None or parent_pid in owned_pids
+                if not is_owned:
+                    return
                 # Child gating pauses forked children before their first instruction so we
                 # hook TLS before any handshake; always resume so no process is left frozen.
                 try:
@@ -245,7 +315,8 @@ def run_capture(
                     except Exception:  # noqa: BLE001
                         pass
                     stop.wait(0.5)
-            threading.Thread(target=watch_children, daemon=True).start()
+            watch_thread = threading.Thread(target=watch_children, daemon=True)
+            watch_thread.start()
 
             log(f"capturing {package}" + (f" (auto-stop in {duration:g}s)" if duration else " (Ctrl-C to stop)"))
             deadline = (time.monotonic() + duration) if duration else None
@@ -258,19 +329,29 @@ def run_capture(
         except Exception as exc:  # noqa: BLE001 — surface (don't swallow) e.g. a Frida spawn failure
             log(f"capture error: {type(exc).__name__}: {exc}")
         finally:
-            # Fast teardown first: stop frida + tcpdump and remove the NFLOG rules so
-            # nothing keeps recording, even if a second Ctrl-C aborts the drain below.
-            if device is not None and on_child_added is not None:
-                try:
-                    device.off("child-added", on_child_added)
-                except Exception:  # noqa: BLE001
-                    pass
+            stop.set()
+            with hook_cond:
+                tearing_down = True
+                retained = list(sessions.values())
+                sessions.clear()
+
+            def cleanup_sessions() -> None:
+                for session, loaded_scripts in retained:
+                    _detach_session(session, loaded_scripts)
+                # A late hook may still have gated children until its detach returns.
+                with hook_cond:
+                    hook_cond.wait_for(lambda: in_flight_hooks == 0)
+                _finish_child_gating()
+
+            # Frida can serialize even an unrelated detach behind a blocked script load.
+            cleanup = threading.Thread(target=cleanup_sessions, daemon=True)
+            cleanup.start()
+            cleanup.join(timeout=_HOOK_TEARDOWN_TIMEOUT)
             if pid is not None:
                 try:
-                    frida_device(adb.serial).kill(pid)
+                    (device or frida_device(adb.serial)).kill(pid)
                 except Exception:  # noqa: BLE001
                     pass
-            stop.set()
             if tcpdump is not None:
                 tcpdump.terminate()
             adb.sh_root("pkill tcpdump", check=False)
