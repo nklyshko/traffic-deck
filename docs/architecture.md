@@ -22,9 +22,9 @@ flowchart LR
     android[capture_android]
   end
 
-  chrome -- "UploadCapture\n(pcap + key.log)" --> gw
-  android -- "UploadCapture\n(pcap + key.log)" --> gw
-  mitm -- "PushFlows\n(decoded flows)" --> gw
+  chrome -- "Capture\n(pcap + key.log)" --> gw
+  android -- "Capture\n(pcap + key.log)" --> gw
+  mitm -- "Capture\n(decoded flows)" --> gw
 
   subgraph gw[gateway]
     ingest[IngestService]
@@ -121,7 +121,7 @@ the native batch pass on close.
 
 ```mermaid
 flowchart TD
-  up["UploadCapture chunks"] --> tee{tee}
+  up["Capture chunks"] --> tee{tee}
   tee --> archive[(append to capture.pcap)]
   tee --> pipe["Go decode pipeline"]
   pipe --> hub[live hub]
@@ -149,13 +149,33 @@ flowchart TD
 
 ## Capture sources
 
+Each bidirectional `IngestService.Capture` stream owns one session. Send
+`CaptureBegin` with the source, required shape and initial metadata. Wait for
+`opened` with the gateway-assigned session ID before starting capture.
+
+- **PCAP**: select `STREAMING_LIVE` or `BATCH_ON_CLOSE` mode. Send `CaptureData`
+  chunks for the pcap or key log in file order, respecting `opened.max_chunk_bytes`.
+- **FLOWS**: leave mode unspecified. Send `FlowBatch` frames on the same stream,
+  with parent flows before their messages and closed flow IDs. Batches carry no
+  session ID. Do not reconnect or replay after ambiguous delivery.
+
+Neither shape requires any traffic, and a stream cannot mix shapes. Send
+`CaptureEnd` with any final metadata, half-close the request stream, then read
+`closed` and the final RPC status. A disconnect triggers best-effort finalization,
+not a resumable session. `ForceCloseSession` is for administrative intervention,
+including manual recovery of sessions left open by a gateway crash.
+
+Upgrade all capture sources and the gateway together. The separate flow RPCs
+are gone, and packet sources must now specify their shape. Existing bundles
+remain readable.
+
 ```mermaid
 flowchart LR
-  subgraph pkt[packet sources → UploadCapture]
+  subgraph pkt[packet sources → Capture]
     c[Chrome: dumpcap + SSLKEYLOGFILE]
     a[Android: Frida libssl key-log + UID→NFLOG tcpdump]
   end
-  subgraph flow[flow source → PushFlows]
+  subgraph flow[flow source → Capture]
     m[mitmproxy: terminates TLS, pushes decoded flows]
   end
   c --> gw[gateway]

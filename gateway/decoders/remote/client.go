@@ -45,6 +45,7 @@ type Client struct {
 	pending   map[key]chan *trafficv1.DecodeResponse
 	sessions  map[string]*session
 	err       error
+	closed    bool
 	onFailure func(error)
 	counter   atomic.Uint64
 }
@@ -147,26 +148,31 @@ func (c *Client) Register() error {
 func (c *Client) SetFailureHandler(f func(error)) {
 	c.mu.Lock()
 	c.onFailure = f
-	err := c.err
+	err, closed := c.err, c.closed
 	c.mu.Unlock()
-	if err != nil && f != nil {
+	if err != nil && !closed && f != nil {
 		go f(err)
 	}
 }
-func (c *Client) Close() error { c.fail(ErrUnavailable); return nil }
-func (c *Client) fail(err error) {
+func (c *Client) Close() error {
+	c.terminate(ErrUnavailable, true)
+	return nil
+}
+func (c *Client) fail(err error) { c.terminate(err, false) }
+func (c *Client) terminate(err error, closed bool) {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
 		return
 	}
 	c.err = err
+	c.closed = closed
 	f := c.onFailure
 	c.pending = map[key]chan *trafficv1.DecodeResponse{}
 	c.sessions = map[string]*session{}
 	c.mu.Unlock()
 	c.cancel()
-	if f != nil {
+	if !closed && f != nil {
 		go f(err)
 	}
 }

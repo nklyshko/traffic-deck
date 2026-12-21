@@ -287,18 +287,14 @@ def test_tls_failed_server_records_hidden_outcome_without_duplicating_http_error
     assert len(_pushed(p2)) == 1
 
 
-def test_done_clears_session_id_so_late_hooks_do_not_push(monkeypatch):
-    from unittest.mock import MagicMock
-    from capture_mitmproxy import addon as addon_mod
+def test_late_hooks_do_not_push_after_shutdown():
+    async def run():
+        p = GatewayPusher()
+        p.session_id = "sid-close"
+        p._call = AsyncMock()
+        await p.done()
+        await p.tcp_end(tflow.ttcpflow())
+        assert p.session_id == "sid-close"
+        p._call.write.assert_not_awaited()
 
-    p = GatewayPusher()
-    p.session_id = "sid-close"
-    stub = MagicMock()
-    p._stub = stub
-    monkeypatch.setattr(addon_mod.grpc, "insecure_channel", MagicMock())
-    monkeypatch.setattr(addon_mod.ig, "IngestServiceStub", lambda ch: MagicMock())
-
-    p.done()
-    assert p.session_id is None
-    asyncio.run(p.tcp_end(tflow.ttcpflow()))
-    stub.PushFlows.assert_not_called()
+    asyncio.run(run())

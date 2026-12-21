@@ -2,7 +2,7 @@ package server
 
 // Incremental persistence for a live-decoded session (ADR-0011). Flows and WebSocket
 // frames are written to the session bundle *during* capture and released from memory,
-// rather than accumulating in the hub until CloseSession writes them in one transaction.
+// rather than accumulating in the hub until finalization writes them in one transaction.
 //
 // Every viewer read path already tries the store first and falls back to the hub, so
 // moving a flow's bytes to disk is invisible to readers: a body whose ref is still NULL
@@ -61,7 +61,10 @@ func (ls *liveSession) startFlusher() {
 			case <-ls.wake: // dirty set crossed flushMaxDirty
 			case <-t.C:
 			}
-			if err := ls.flush(context.Background(), false); err != nil {
+			ctx, cancel := persistenceContext(context.Background())
+			err := ls.flush(ctx, false)
+			cancel()
+			if err != nil {
 				ls.failFlush(err)
 				return
 			}
@@ -222,11 +225,8 @@ func (ls *liveSession) flush(ctx context.Context, final bool) error {
 			continue
 		}
 		id := w.Flow.ID
-		if _, touched := ls.dirty[id]; touched {
-			// The decoder changed this flow while the write was in flight, so what went
-			// to disk may already be stale. Leave it owed: the next cycle rewrites it,
-			// and until then the bytes stay in memory rather than being dropped for a
-			// body that might have grown.
+		// onFlow can replace the snapshot before publish marks it dirty (ADR-0019 §2).
+		if _, touched := ls.dirty[id]; touched || ls.dflows[id] != w.Flow {
 			continue
 		}
 		ls.stored[id] = storedBody{req: w.ReqRef, resp: w.RespRef,

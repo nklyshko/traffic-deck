@@ -9,7 +9,6 @@ watcher ends the session if the browser is closed.
 
 from __future__ import annotations
 
-import threading
 from typing import Mapping
 
 from capture_firefox import platform, profiles
@@ -19,15 +18,13 @@ from capture_sdk.proto import control_pb2 as ctl
 from capture_sdk.state import Store
 
 
-class FirefoxSource(source.CaptureSource):
+class FirefoxSource(source.BrowserSource):
     """Firefox holds no warm resource, so it is transient (keep_warm stays False)."""
 
     def __init__(self, gateway: str) -> None:
         super().__init__()
         self._gateway = gateway
         self._store = Store("firefox")
-        self._caps: dict[str, FirefoxCapture] = {}
-        self._caps_lock = threading.Lock()
 
     def describe(self, params: Mapping[str, str]) -> ctl.SourceDescriptor:
         bins = platform.firefox_binaries()
@@ -96,11 +93,7 @@ class FirefoxSource(source.CaptureSource):
         cap = FirefoxCapture(
             gateway=self._gateway, label=label or "firefox", firefox=firefox, profile=profile,
             url=params.get("url") or None, duration=duration)
-        sid = cap.start()
-        with self._caps_lock:
-            self._caps[sid] = cap
-        threading.Thread(target=self._watch, args=(sid, cap), daemon=True).start()
-        return sid
+        return self._start_browser(cap)
 
     def _resolve_profile(self, firefox: str, params: Mapping[str, str]):
         """Turn the chosen profile params into the launch form, mirroring the kinds Describe
@@ -123,23 +116,3 @@ class FirefoxSource(source.CaptureSource):
                 name = sel
             return profiles.persistent_path(firefox, name)
         return profiles.temp_profile(firefox)  # temp (the default)
-
-    def _watch(self, sid: str, cap: FirefoxCapture) -> None:
-        """Wait for the browser to close (or the duration to elapse), then finalize the
-        session so a capture the user ended in the browser doesn't linger."""
-        cap.wait()
-        with self._caps_lock:
-            still_here = self._caps.pop(sid, None) is not None
-        if still_here:
-            try:
-                cap.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self.session_ended(sid)
-
-    def stop_capture(self, session_id: str) -> None:
-        with self._caps_lock:
-            cap = self._caps.pop(session_id, None)
-        if cap is not None:
-            cap.request_stop()  # unblock the watcher's wait()
-            cap.stop()          # idempotent with the watcher

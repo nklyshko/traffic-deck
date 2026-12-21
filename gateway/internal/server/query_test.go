@@ -90,7 +90,7 @@ func queryTestStore(t *testing.T) (*store.Store, string) {
 		t.Fatal(err)
 	}
 	sid := "s1"
-	if err := st.CreateSession(ctx, store.NewSession{ID: sid}); err != nil {
+	if err := st.CreateSession(ctx, store.NewSession{ID: sid, Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CreateAnalysis(ctx, store.NewAnalysis{ID: "a1", SessionID: sid, Engine: "live"}); err != nil {
@@ -451,7 +451,7 @@ func TestQueryFlowsTailCarriesNoBodies(t *testing.T) {
 	}
 }
 
-// TestQueryFlowsCountsPushedFlowsOnce: PushFlows stores a flow before publishing it, so a
+// TestQueryFlowsCountsPushedFlowsOnce: the pushed recorder stores a flow before publishing it, so a
 // flow outside the page in hand is not tail, and must not be counted a second time.
 func TestQueryFlowsCountsPushedFlowsOnce(t *testing.T) {
 	ctx := context.Background()

@@ -1,8 +1,8 @@
 package server
 
 import (
+	"fmt"
 	"io"
-	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,35 +49,40 @@ func (s *flowSub) send(ev *trafficv1.FlowEvent) {
 // session records (ADR-0009).
 type liveHub struct {
 	mu       sync.Mutex
-	sessions map[string]*liveSession
-
-	// Incremental persistence wiring (ADR-0011), set by setPersistence once the owner
-	// that can reach the store exists. Unset means sessions accumulate until close.
-	sink        flushSink
-	analysisFor func(sessionID string) (string, error)
-	onFlushErr  func(sessionID string, err error)
+	sessions map[string]*captureSession
 }
 
-func newLiveHub() *liveHub {
-	return &liveHub{sessions: map[string]*liveSession{}}
-}
+func newLiveHub() *liveHub { return &liveHub{sessions: make(map[string]*captureSession)} }
 
-// setPersistence gives the hub what its flushers need: somewhere to write, the session's
-// analysis id, and what to do when a write fails.
-func (h *liveHub) setPersistence(sink flushSink, analysisFor func(string) (string, error),
-	onFlushErr func(string, error)) {
+func (h *liveHub) runtime(id string) *captureSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.sink, h.analysisFor, h.onFlushErr = sink, analysisFor, onFlushErr
+	return h.sessions[id]
+}
+
+func (h *liveHub) reserve(id string) (*captureSession, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s := h.sessions[id]; s != nil {
+		return s, false
+	}
+	s := &captureSession{id: id, done: make(chan struct{})}
+	h.sessions[id] = s
+	return s, true
+}
+
+func (h *liveHub) remove(s *captureSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessions[s.id] == s {
+		delete(h.sessions, s.id)
+	}
 }
 
 type liveSession struct {
-	// Concurrent push streams must not mutate a decoder between snapshot and acknowledgement.
-	pushBatchMu  sync.Mutex
-	closingFlows map[string]bool // a retried tcp_end/websocket_end must not replace a final body with an empty one
-
-	pw   *io.PipeWriter // feeds the in-process Go decode pipeline (nil for a pushed session)
-	done chan struct{}  // closed when the decode goroutine exits
+	pw        *io.PipeWriter // feeds the in-process Go decode pipeline (nil for a pushed session)
+	done      chan struct{}  // closed when the decode goroutine exits
+	decodeErr error          // read only after done; the flusher can fail independently
 
 	mu     sync.Mutex
 	flows  map[string]*trafficv1.Flow
@@ -90,7 +95,7 @@ type liveSession struct {
 	subs      map[int]*flowSub
 	nextID    int
 	closed    bool
-	endStatus atomic.Int32 // terminal status written by stopWithStatus before closing sub.ch
+	endStatus atomic.Int32 // terminal status written by finish before closing sub.ch
 
 	// WebSocket frames decoded so far and not yet written, plus their subscribers. Frames
 	// are immutable once decoded, so this is append-only until the flusher trims what it
@@ -111,19 +116,23 @@ type liveSession struct {
 	// Flush bookkeeping, guarded by mu. dirty is what changed since the last flush;
 	// pending is what has been written but whose bodies are still arriving; stored is
 	// what has been written in full and released from memory.
-	dirty    map[string]struct{}
-	pending  map[string]struct{}
-	stored   map[string]storedBody
-	inBundle map[string]struct{} // guarded by mu; see markInBundle
+	dirty         map[string]struct{}
+	pending       map[string]struct{}
+	stored        map[string]storedBody
+	inBundle      map[string]struct{} // guarded by mu; see markInBundle
 	stopOnce      sync.Once
 	stopFlushOnce sync.Once
 	flushErr      error
 }
 
-func (h *liveHub) get(sessionID string) *liveSession {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.sessions[sessionID]
+func (h *liveHub) get(id string) *liveSession {
+	s := h.runtime(id)
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live
 }
 
 // liveFlowCount reports the running flow count for an in-progress session, or (0, false)
@@ -137,17 +146,7 @@ func (h *liveHub) liveFlowCount(sessionID string) (int, bool) {
 	return 0, false
 }
 
-// start spins up the live decode for sessionID, fed by the pipe via write(). keylogPath
-// must already exist (it may be empty and grow). One in-process Go pipeline decodes the
-// whole capture — reassembling TCP/QUIC, decrypting TLS from the growing key-log, and
-// framing HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and custom raw-TCP protocols, plaintext or
-// TLS — with no tshark. Its flows are persisted as they settle and on close.
-func (h *liveHub) start(sessionID, keylogPath string, isolated bool) bool {
-	h.mu.Lock()
-	if h.sessions[sessionID] != nil {
-		h.mu.Unlock()
-		return false
-	}
+func (i *Ingest) startLive(sessionID, keylogPath, aid string, isolated bool) *liveSession {
 	pr, pw := io.Pipe()
 	ls := &liveSession{
 		pw:        pw,
@@ -165,82 +164,30 @@ func (h *liveHub) start(sessionID, keylogPath string, isolated bool) bool {
 		stopFlush: make(chan struct{}),
 		flushDone: make(chan struct{}),
 	}
-	sink, analysisFor, onFlushErr := h.sink, h.analysisFor, h.onFlushErr
-	h.sessions[sessionID] = ls
-	h.mu.Unlock()
-
-	// Flows are persisted as they go; the analysis those rows reference is created up
-	// front rather than at close, since they reference it throughout the capture
-	// (ADR-0011 §7). Without one the session simply accumulates until close.
-	if sink != nil && analysisFor != nil {
-		if aid, err := analysisFor(sessionID); err == nil {
-			ls.sink, ls.analysisID, ls.onFlushErr = sink, aid, onFlushErr
-			ls.startFlusher()
-		} else {
-			log.Printf("session %s: no analysis; keeping flows in memory until close: %v", sessionID, err)
-		}
-	}
+	ls.sink, ls.analysisID, ls.onFlushErr = i.st, aid, i.onFlushError
+	ls.startFlusher()
 
 	go func() {
 		defer close(ls.done)
-		// Close the read end when decode exits so write() can't block forever if the
-		// decoder returns early (writes get ErrClosedPipe instead).
-		defer pr.Close()
-		// A hand-rolled wire parser that hits a malformed frame can panic (a short QUIC
-		// Initial, a bad TLS record). This goroutine is not a request handler, so an
-		// uncaught panic here would take the whole gateway — and every other live capture
-		// — down with it. Contain it: the session loses its remaining decode, the rest of
-		// the gateway keeps serving. The deferred pr.Close() above then makes every later
-		// write() return ErrClosedPipe rather than block, so the upload drains cleanly.
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("session %s: live decode panicked, abandoning its decode (gateway stays up): %v",
-					sessionID, r)
+				ls.decodeErr = fmt.Errorf("panic: %v", r)
 			}
+			// Close admission before releasing a blocked writer. The finalizer
+			// joins this worker even when another caller already owns stopping.
+			if ls.decodeErr != nil {
+				i.stopOnWorkerFailure(sessionID)
+			}
+			_ = pr.CloseWithError(ls.decodeErr)
 		}()
-		_ = decode.LiveDecode(pr, keylogPath, decode.Sinks{
+		ls.decodeErr = decode.LiveDecode(pr, keylogPath, decode.Sinks{
 			OnFlow: ls.onFlow, OnMsg: ls.onMessage, OnUndecoded: ls.onUndecoded})
 	}()
-	return true
-}
-
-// startPassive registers a decode-less live session for a *pushed* source
-// (PushFlows / mitmproxy): no pipe, no decode goroutine — flows are published
-// directly via publish(). Idempotent: returns the existing session if present.
-func (h *liveHub) startPassive(sessionID string) *liveSession {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if ls, ok := h.sessions[sessionID]; ok {
-		return ls
-	}
-	ls := &liveSession{
-		flows:   map[string]*trafficv1.Flow{},
-		dflows:  map[string]*decode.Flow{},
-		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
-	}
-	h.sessions[sessionID] = ls
 	return ls
 }
 
-func (h *liveHub) write(sessionID string, b []byte) {
-	if ls := h.get(sessionID); ls != nil && ls.pw != nil {
-		_, _ = ls.pw.Write(b)
-	}
-}
-
-// drain stops live decode and periodic flushing without closing subscribers yet, so
-// callers can persist first and announce the real outcome via finish.
-func (h *liveHub) drain(sessionID string) *liveSession {
-	if h == nil {
-		return nil
-	}
-	ls := h.get(sessionID)
-	if ls == nil {
-		return nil
-	}
-	ls.stopDecode()
-	return ls
+func newPassive() *liveSession {
+	return &liveSession{flows: map[string]*trafficv1.Flow{}, dflows: map[string]*decode.Flow{}, subs: map[int]*flowSub{}, msgSubs: map[int]chan *trafficv1.Message{}}
 }
 
 func (ls *liveSession) stopDecode() {
@@ -253,16 +200,7 @@ func (ls *liveSession) stopDecode() {
 	})
 }
 
-// Subscribers belong to the drained instance, even if the ID has since been reused.
-func (h *liveHub) finish(sessionID string, ls *liveSession, st trafficv1.SessionStatus) {
-	if ls == nil {
-		return
-	}
-	h.mu.Lock()
-	if h.sessions[sessionID] == ls {
-		delete(h.sessions, sessionID)
-	}
-	h.mu.Unlock()
+func (ls *liveSession) finish(sessionID string, st trafficv1.SessionStatus) {
 	ls.mu.Lock()
 	if !ls.closed {
 		ls.endStatus.Store(int32(st))
@@ -283,42 +221,8 @@ func (h *liveHub) finish(sessionID string, ls *liveSession, st trafficv1.Session
 	ls.mu.Unlock()
 }
 
-// stop ends a session's live decode, publishes a closed session_event, and closes
-// subscribers. Callers with a persistence step after drain should use drain + finish.
-func (h *liveHub) stop(sessionID string) *liveSession {
-	return h.stopWithStatus(sessionID, trafficv1.SessionStatus_SESSION_STATUS_CLOSED)
-}
-
-func (h *liveHub) stopWithStatus(sessionID string, st trafficv1.SessionStatus) *liveSession {
-	ls := h.drain(sessionID)
-	if ls == nil {
-		return nil
-	}
-	h.finish(sessionID, ls, st)
-	return ls
-}
-
 func (ls *liveSession) finalStatus() trafficv1.SessionStatus {
 	return trafficv1.SessionStatus(ls.endStatus.Load())
-}
-
-// snapshotForRecord returns the final full-body decode flows (in arrival order) and the
-// WebSocket messages, for persisting a live-decoded session on close. WS message payloads
-// are carried inline in the proto, uncapped.
-func (ls *liveSession) snapshotForRecord() ([]*decode.Flow, []*decode.Message) {
-	ls.mu.Lock()
-	defer ls.mu.Unlock()
-	flows := make([]*decode.Flow, 0, len(ls.order))
-	for _, id := range ls.order {
-		if f := ls.dflows[id]; f != nil {
-			flows = append(flows, f)
-		}
-	}
-	msgs := make([]*decode.Message, 0, len(ls.messages))
-	for _, pm := range ls.messages {
-		msgs = append(msgs, protoToDecodeMessage(pm))
-	}
-	return flows, msgs
 }
 
 // flowCount returns the number of distinct flows published so far — the live count for an
@@ -630,7 +534,7 @@ func (ls *liveSession) subscribeMessages(flowID string) (snapshot []*trafficv1.M
 }
 
 // publish records a (proto) flow and fans an added/updated event to subscribers.
-// Shared by the native live decode path (onFlow) and the PushFlows path. A flow id seen
+// Shared by the native live decode path (onFlow) and the pushed path. A flow id seen
 // before is an update even if isNew is set.
 func (ls *liveSession) publish(pf *trafficv1.Flow, isNew bool) {
 	// Set before any subscriber holds it: a flow pushed by a source never went through
@@ -798,7 +702,7 @@ func contentType(hs []decode.Header) string {
 	return ""
 }
 
-// markInBundle records a flow written straight to the store, as PushFlows does before it
+// markInBundle records a flow written straight to the store, as the pushed recorder does before it
 // publishes. Without this a passive session's whole history counts as tail: the caller can
 // only dedupe against the page in hand, so `matched` came back roughly doubled.
 func (ls *liveSession) markInBundle(id string) {

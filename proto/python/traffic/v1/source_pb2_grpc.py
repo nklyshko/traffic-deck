@@ -37,7 +37,7 @@ class CaptureSourceServiceStub(object):
     every request below carries the source name and empty means "your only/primary one".
 
     A source is also a *client* of IngestService: StartCapture below opens a session
-    (OpenSession) and streams into it (UploadCapture / PushFlows), then returns its id.
+    via Capture, then returns the id from opened.
     """
 
     def __init__(self, channel):
@@ -85,7 +85,7 @@ class CaptureSourceServiceServicer(object):
     every request below carries the source name and empty means "your only/primary one".
 
     A source is also a *client* of IngestService: StartCapture below opens a session
-    (OpenSession) and streams into it (UploadCapture / PushFlows), then returns its id.
+    via Capture, then returns the id from opened.
     """
 
     def Describe(self, request, context):
@@ -109,7 +109,7 @@ class CaptureSourceServiceServicer(object):
     def StopCapture(self, request, context):
         """End the given session; a source that keeps a warm resource stays up (see keep_warm in
         ADR-0010) and returns to READY. Returns Empty — the source closes the session
-        (CloseSession) but doesn't hold the Session; the gateway owns session state. Routed by
+        (CaptureEnd and half-close) but doesn't hold the Session; the gateway owns session state. Routed by
         session id, so it needs no source name.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -181,7 +181,7 @@ class CaptureSourceService(object):
     every request below carries the source name and empty means "your only/primary one".
 
     A source is also a *client* of IngestService: StartCapture below opens a session
-    (OpenSession) and streams into it (UploadCapture / PushFlows), then returns its id.
+    via Capture, then returns the id from opened.
     """
 
     @staticmethod

@@ -4,8 +4,14 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
@@ -13,6 +19,46 @@ import (
 
 func f(proto, method, authority, path string) *trafficv1.Flow {
 	return &trafficv1.Flow{Protocol: proto, Method: method, Authority: authority, Path: path}
+}
+
+func TestStalledVerifierCannotHoldCommittedSession(t *testing.T) {
+	const sid = "verify-timeout"
+	env := newPushErrorTestEnv(t)
+	ls := newFlushSession(t, env.st, sid)
+	env.hub.attach(sid, ls)
+	close(ls.flushDone)
+	_, sub, cancel := ls.subscribe()
+	defer cancel()
+	if _, err := env.ing.obj.Put(pcapKey(sid), strings.NewReader("capture")); err != nil {
+		t.Fatal(err)
+	}
+	// exec keeps the sleeper in the process that CommandContext must reap.
+	t.Setenv("VERIFY_STARTED", filepath.Join(t.TempDir(), "started"))
+	env.ing.tshark = filepath.Join(t.TempDir(), "tshark")
+	if err := os.WriteFile(env.ing.tshark, []byte("#!/bin/sh\n: > \"$VERIFY_STARTED\"\nexec sleep 5\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	env.ing.verifyTimeout = 250 * time.Millisecond
+	start := time.Now()
+	summary, err := env.ing.finalizeSession(t.Context(), sid)
+	if err != nil || summary.GetSession().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+		t.Fatalf("finalization: %v, %v", summary, err)
+	}
+	if _, err := os.Stat(os.Getenv("VERIFY_STARTED")); err != nil {
+		t.Fatalf("verifier did not run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("finalization waited %v for stalled verifier", elapsed)
+	}
+	if ev := <-sub.ch; ev.GetSessionEvent().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+		t.Fatalf("terminal event = %v", ev)
+	}
+	if _, ok := <-sub.ch; ok || env.hub.runtime(sid) != nil {
+		t.Fatal("subscriber or session still registered")
+	}
+	if _, err := env.ing.finalizeSession(t.Context(), sid); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("second close = %v", err)
+	}
 }
 
 func TestVerifyLiveVsTshark(t *testing.T) {

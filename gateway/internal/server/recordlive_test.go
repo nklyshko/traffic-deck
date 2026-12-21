@@ -23,19 +23,8 @@ func TestPersistLiveFullBodies(t *testing.T) {
 	t.Cleanup(st.Close)
 
 	sid := uuid.NewString()
-	if err := st.CreateSession(ctx, store.NewSession{
-		ID: sid, Label: "rec", Source: "import",
-		Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING, PcapBytes: 10,
-	}); err != nil {
-		t.Fatal(err)
-	}
 
-	ls := &liveSession{
-		flows:   map[string]*trafficv1.Flow{},
-		dflows:  map[string]*decode.Flow{},
-		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
-	}
+	ls := newFlushSession(t, st, sid)
 
 	// Past store.InlineBlobMax, so the body spills out of the bundle and must still come back whole.
 	bigBody := bytes.Repeat([]byte("A"), 2<<20)

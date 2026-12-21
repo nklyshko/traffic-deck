@@ -702,7 +702,7 @@ class SessionsScreen(Screen):
         self.app.push_screen(TextPrompt("Rename session:", current), _apply)
 
     def action_force_close(self) -> None:
-        """Finalize a session stuck open (a capture that died without CloseSession)."""
+        """Finalize a session stuck open after a gateway crash."""
         sid = self._selected_session()
         if sid is None:
             return

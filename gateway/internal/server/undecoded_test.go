@@ -143,12 +143,14 @@ func TestASessionWithoutTheIndexSaysSo(t *testing.T) {
 type fakeUploadStream struct {
 	grpc.ServerStream
 	ctx    context.Context
-	chunks []*trafficv1.CaptureChunk
+	chunks []*trafficv1.CaptureRequest
 	pos    int
+	opened *trafficv1.SessionHandle
+	closed *trafficv1.SessionSummary
 }
 
 func (f *fakeUploadStream) Context() context.Context { return f.ctx }
-func (f *fakeUploadStream) Recv() (*trafficv1.CaptureChunk, error) {
+func (f *fakeUploadStream) Recv() (*trafficv1.CaptureRequest, error) {
 	if f.pos >= len(f.chunks) {
 		return nil, io.EOF
 	}
@@ -156,7 +158,14 @@ func (f *fakeUploadStream) Recv() (*trafficv1.CaptureChunk, error) {
 	f.pos++
 	return c, nil
 }
-func (f *fakeUploadStream) SendAndClose(*trafficv1.UploadAck) error { return nil }
+func (f *fakeUploadStream) Send(r *trafficv1.CaptureResponse) error {
+	if f.opened == nil {
+		f.opened = r.GetOpened()
+	} else {
+		f.closed = r.GetClosed()
+	}
+	return nil
+}
 
 func TestIsolatedCaptureRecordsUndecodedAsHiddenFlow(t *testing.T) {
 	ctx := context.Background()
@@ -180,27 +189,13 @@ func TestIsolatedCaptureRecordsUndecodedAsHiddenFlow(t *testing.T) {
 			if isolated {
 				md[captureIsolatedKey] = "true"
 			}
-			handle, err := ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{
-				Label: name, Source: "android", Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP, Metadata: md,
-			})
-			if err != nil {
+			stream := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{
+				{Msg: &trafficv1.CaptureRequest_Begin{Begin: &trafficv1.CaptureBegin{Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP, Label: name, Source: "android", Metadata: md, Mode: trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE}}},
+				{Msg: &trafficv1.CaptureRequest_Data{Data: &trafficv1.CaptureData{Kind: trafficv1.FileKind_FILE_KIND_PCAP, Payload: pcap}}}, captureEnd()}}
+			if err := ing.Capture(stream); err != nil {
 				t.Fatal(err)
 			}
-			sid := handle.GetSessionId()
-			if err := ing.UploadCapture(&fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{
-				{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{
-					SessionId: sid, UploadId: "u1", Mode: trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE,
-				}}},
-				{Msg: &trafficv1.CaptureChunk_Data{Data: &trafficv1.DataChunk{
-					Kind: trafficv1.FileKind_FILE_KIND_PCAP, Offset: 0, Payload: pcap,
-				}}},
-				{Msg: &trafficv1.CaptureChunk_End{End: &trafficv1.UploadEnd{}}},
-			}}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
-				t.Fatal(err)
-			}
+			sid := stream.opened.GetSessionId()
 
 			v := NewViewer(st, hub)
 			// Both modes still populate undecoded_connections.

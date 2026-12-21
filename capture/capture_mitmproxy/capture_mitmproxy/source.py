@@ -1,7 +1,7 @@
 """mitmproxy as a CaptureSourceService the gateway dials (ADR-0010).
 
 Unlike the packet sources, mitmproxy is a *flow* source: it terminates TLS and its addon
-pushes already-decoded flows (IngestService.PushFlows). Each capture is one `mitmdump` run
+pushes already-decoded flows (IngestService.Capture). Each capture is one `mitmdump` run
 — the proxy is up while capturing and stops when the capture stops — so the source is
 transient (keep_warm stays False), like Chrome. There is no device to provision; Describe
 just offers the proxy options (mode, port, bind host).

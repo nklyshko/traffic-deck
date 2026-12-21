@@ -1,7 +1,7 @@
 """Launcher for the mitmproxy capture agent.
 
 Runs `mitmdump` with the gateway-push addon loaded. mitmproxy terminates TLS and the
-addon streams decoded flows to the gateway (IngestService.PushFlows) — no pcap/keylog.
+addon streams decoded flows to the gateway (IngestService.Capture) — no pcap/keylog.
 
   # regular HTTP proxy on :8888 (set device/app proxy to this host:8888)
   trafficdeck-capture-mitmproxy --label "api poke"

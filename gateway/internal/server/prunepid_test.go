@@ -40,19 +40,8 @@ func TestPersistLiveDropsForeignFlows(t *testing.T) {
 	st := ing.st
 
 	sid := uuid.NewString()
-	if err := st.CreateSession(ctx, store.NewSession{
-		ID: sid, Label: "pktap", Source: "pktap",
-		Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING, PcapBytes: 10,
-	}); err != nil {
-		t.Fatal(err)
-	}
 
-	ls := &liveSession{
-		flows:   map[string]*trafficv1.Flow{},
-		dflows:  map[string]*decode.Flow{},
-		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
-	}
+	ls := newFlushSession(t, ing.st, sid)
 	ls.onFlow(&decode.Flow{
 		ID: uuid.NewString(), Authority: "ours.example", Protocol: "HTTP/2",
 		SrcAddr: "192.168.1.240:49152", DstAddr: "93.184.216.34:443",
@@ -98,18 +87,7 @@ func TestPersistLiveKeepsEverythingWithoutEvidence(t *testing.T) {
 	ing := pruneTestIngest(t)
 
 	sid := uuid.NewString()
-	if err := ing.st.CreateSession(ctx, store.NewSession{
-		ID: sid, Label: "chrome", Source: "chrome",
-		Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING, PcapBytes: 10,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	ls := &liveSession{
-		flows:   map[string]*trafficv1.Flow{},
-		dflows:  map[string]*decode.Flow{},
-		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
-	}
+	ls := newFlushSession(t, ing.st, sid)
 	ls.onFlow(&decode.Flow{
 		ID: uuid.NewString(), Authority: "a.example", Protocol: "HTTP/2",
 		SrcAddr: "10.0.0.1:1", DstAddr: "10.0.0.2:443",
@@ -158,29 +136,20 @@ func TestParseCapturePIDs(t *testing.T) {
 	}
 }
 
-// TestCloseSessionMergesReportedMetadata is the contract the per-process source depends
+// TestCaptureEndMergesReportedMetadata is the contract the per-process source depends
 // on: what it learned while capturing has to be on the session by the time finalization
 // runs, and must not displace what it declared at open.
-func TestCloseSessionMergesReportedMetadata(t *testing.T) {
+func TestCaptureEndMergesReportedMetadata(t *testing.T) {
 	ctx := context.Background()
 	ing := pruneTestIngest(t)
 
-	handle, err := ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{
-		Label: "pktap", Source: "pktap", Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP,
-		Metadata: map[string]string{"viewer.columns": "pcap"},
-	})
-	if err != nil {
+	stream := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{
+		{Msg: &trafficv1.CaptureRequest_Begin{Begin: &trafficv1.CaptureBegin{Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP, Mode: trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE, Label: "pktap", Source: "pktap", Metadata: map[string]string{"viewer.columns": "pcap"}}}},
+		{Msg: &trafficv1.CaptureRequest_End{End: &trafficv1.CaptureEnd{Metadata: map[string]string{pidsCaptureKey: "1166,3056"}}}}}}
+	if err := ing.Capture(stream); err != nil {
 		t.Fatal(err)
 	}
-	sid := handle.GetSessionId()
-
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{
-		SessionId: sid,
-		Metadata:  map[string]string{pidsCaptureKey: "1166,3056"},
-	}); err != nil {
-		t.Fatalf("CloseSession: %v", err)
-	}
-
+	sid := stream.opened.GetSessionId()
 	sess, err := ing.st.GetSession(ctx, sid)
 	if err != nil {
 		t.Fatal(err)
@@ -210,13 +179,10 @@ func TestPruneToCapturePIDsLeavesOtherCapturesAlone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ing := pruneTestIngest(t)
-			handle, err := ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{
-				Label: tc.name, Source: "chrome", Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP,
-			})
-			if err != nil {
+			sid := uuid.NewString()
+			if err := ing.createSession(ctx, sid, tc.name, "chrome", nil); err != nil {
 				t.Fatal(err)
 			}
-			sid := handle.GetSessionId()
 			// A classic Ethernet pcap header: a real capture shape, with no per-packet
 			// process anywhere in it.
 			pcap := []byte{
@@ -232,7 +198,9 @@ func TestPruneToCapturePIDsLeavesOtherCapturesAlone(t *testing.T) {
 				}
 			}
 
-			ing.pruneToCapturePIDs(ctx, sid)
+			if size, _, err := ing.pruneToCapturePIDs(ctx, sid, uint64(len(pcap))); err != nil || size != int64(len(pcap)) {
+				t.Fatalf("size = %d, err = %v", size, err)
+			}
 
 			local, ok := ing.obj.LocalPath(pcapKey(sid))
 			if !ok {

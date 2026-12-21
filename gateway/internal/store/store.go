@@ -62,7 +62,7 @@ type Store struct {
 	catalog  *sql.DB
 
 	mu            sync.Mutex
-	sessions      map[string]*sql.DB // open per-session DBs, keyed by session id
+	sessions      map[string]*bundleHandle
 	writeBlobFile func(abs string, body []byte) error
 }
 
@@ -75,29 +75,145 @@ func Open(ctx context.Context, dataRoot string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{dataRoot: dataRoot, catalog: cat, sessions: map[string]*sql.DB{}}, nil
+	return &Store{dataRoot: dataRoot, catalog: cat, sessions: make(map[string]*bundleHandle)}, nil
+}
+
+// Only callers for this bundle wait for its migration. Closing ready publishes
+// the handle, or nil if the opener failed and a waiter should retry.
+type bundleHandle struct {
+	*sql.DB
+	ready chan struct{}
+}
+
+func (b *bundleHandle) wait(ctx context.Context) (*sql.DB, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.ready:
+		return b.DB, nil
+	}
+}
+
+func (b *bundleHandle) close() {
+	<-b.ready
+	if b.DB != nil {
+		_ = b.DB.Close()
+	}
 }
 
 func (s *Store) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, db := range s.sessions {
-		_ = db.Close()
+	bundles := s.sessions
+	s.sessions = nil
+	s.mu.Unlock()
+	for _, b := range bundles {
+		b.close()
 	}
 	_ = s.catalog.Close()
 }
 
-func (s *Store) sessionDB(ctx context.Context, sessionID string) (*sql.DB, error) {
+func (s *Store) closeSessionDB(sessionID string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if db, ok := s.sessions[sessionID]; ok {
-		return db, nil
+	b := s.sessions[sessionID]
+	delete(s.sessions, sessionID)
+	s.mu.Unlock()
+	if b != nil {
+		b.close()
 	}
-	dir := filepath.Join(s.dataRoot, "sessions", sessionID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+}
+
+func (s *Store) sessionDB(ctx context.Context, sessionID string) (*sql.DB, error) {
+	return s.loadBundle(ctx, sessionID, nil)
+}
+
+func (s *Store) loadBundle(ctx context.Context, id string, create *NewSession) (*sql.DB, error) {
+	for {
+		s.mu.Lock()
+		if s.sessions == nil {
+			s.mu.Unlock()
+			return nil, sql.ErrConnDone
+		}
+		b, cached := s.sessions[id]
+		if !cached {
+			b = &bundleHandle{ready: make(chan struct{})}
+			s.sessions[id] = b
+		}
+		s.mu.Unlock()
+
+		if !cached {
+			return s.initializeBundle(ctx, id, b, create)
+		}
+		db, err := b.wait(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if db == nil {
+			continue // A failed or canceled opener does not own this caller's result.
+		}
+		if create != nil {
+			// A duplicate create must not evict the original handle.
+			err = s.insertSession(ctx, *create)
+		}
+		return db, err
+	}
+}
+
+func (s *Store) initializeBundle(ctx context.Context, id string, b *bundleHandle, create *NewSession) (_ *sql.DB, err error) {
+	defer func() {
+		if b.DB == nil {
+			s.mu.Lock()
+			if s.sessions[id] == b {
+				delete(s.sessions, id)
+			}
+			s.mu.Unlock()
+		}
+		close(b.ready)
+	}()
+	dir := filepath.Join(s.dataRoot, "sessions", id)
+	path := filepath.Join(dir, "flows.sqlite")
+	if create != nil {
+		// Imports can already own the directory or database. Roll back only what
+		// this opener created, before releasing waiters to retry the same ID.
+		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+			return nil, err
+		}
+		rollback := func(name string) {
+			if err != nil {
+				err = errors.Join(err, os.Remove(name))
+			}
+		}
+		if mkdirErr := os.Mkdir(dir, 0o755); mkdirErr == nil {
+			defer rollback(dir)
+		} else if !os.IsExist(mkdirErr) {
+			return nil, mkdirErr
+		}
+		if f, openErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644); openErr == nil {
+			defer rollback(path)
+			if err := f.Close(); err != nil {
+				return nil, err
+			}
+		} else if !os.IsExist(openErr) {
+			return nil, openErr
+		}
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	db, err := openVersioned(ctx, filepath.Join(dir, "flows.sqlite"), sessionSchema, sessionMigrations)
+	db, err := openBundle(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if create != nil {
+		if err := s.insertSession(ctx, *create); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	b.DB = db
+	return db, nil
+}
+
+func openBundle(ctx context.Context, path string) (*sql.DB, error) {
+	db, err := openVersioned(ctx, path, sessionSchema, sessionMigrations)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +225,6 @@ func (s *Store) sessionDB(ctx context.Context, sessionID string) (*sql.DB, error
 		db.Close()
 		return nil, err
 	}
-	s.sessions[sessionID] = db
 	return db, nil
 }
 
@@ -171,7 +286,19 @@ type NewSession struct {
 }
 
 func (s *Store) CreateSession(ctx context.Context, ns NewSession) error {
-	if _, err := s.catalog.ExecContext(ctx, `
+	// A bundle must be usable before OPEN is visible, but its initialization
+	// must not occupy the catalog's only writer (ADR-0019).
+	_, err := s.loadBundle(ctx, ns.ID, &ns)
+	return err
+}
+
+func (s *Store) insertSession(ctx context.Context, ns NewSession) error {
+	tx, err := s.catalog.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO sessions (id, label, source_kind, status, created_at, pcap_bytes, keylog_bytes)
 		VALUES (?,?,?,?,?,?,?)`,
 		ns.ID, ns.Label, ns.Source, ns.Status.String(),
@@ -179,19 +306,18 @@ func (s *Store) CreateSession(ctx context.Context, ns NewSession) error {
 		return err
 	}
 	for k, v := range ns.Metadata {
-		if _, err := s.catalog.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`INSERT OR REPLACE INTO session_metadata (session_id, key, value) VALUES (?,?,?)`,
 			ns.ID, k, v); err != nil {
 			return err
 		}
 	}
-	_, err := s.sessionDB(ctx, ns.ID)
-	return err
+	return tx.Commit()
 }
 
 // SetSessionMetadata merges keys into a session's metadata, overwriting any that already
-// exist. Used when a source reports at CloseSession what it only learned while capturing
-// (see CloseSessionRequest.metadata), so the finalization that follows — and anyone
+// exist. Used when a source reports at CaptureEnd what it only learned while capturing
+// (see CaptureEnd.metadata), so the finalization that follows — and anyone
 // reading the session later — sees it alongside the metadata supplied at open.
 func (s *Store) SetSessionMetadata(ctx context.Context, sessionID string, md map[string]string) error {
 	for k, v := range md {
@@ -228,6 +354,46 @@ func (s *Store) attachSessionMetadata(ctx context.Context, sessions map[string]*
 	return rows.Err()
 }
 
+// FailOpenSession cannot rely on a full catalog lookup or assume a competing close failed.
+func (s *Store) FailOpenSession(ctx context.Context, id string) (trafficv1.SessionStatus, error) {
+	const failed = trafficv1.SessionStatus_SESSION_STATUS_ERROR
+	// A slow bundle must not consume the entire deadline for the catalog update.
+	countCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	n, countErr := s.CountFlows(countCtx, id)
+	cancel()
+	var count any
+	if countErr != nil {
+		log.Printf("store: counting flows for failed session %s: %v", id, countErr)
+	} else {
+		count = n
+	}
+	res, err := s.catalog.ExecContext(ctx, `UPDATE sessions SET status=?, closed_at=?, flow_count=COALESCE(?, flow_count)
+		WHERE id=? AND status=?`, failed.String(), time.Now().UnixMilli(), count, id, trafficv1.SessionStatus_SESSION_STATUS_OPEN.String())
+	if err != nil {
+		return failed, err
+	}
+	updated, err := res.RowsAffected()
+	if err != nil {
+		return failed, err
+	}
+	if updated > 0 {
+		s.checkpointSession(ctx, id)
+		return failed, nil
+	}
+	st, err := s.SessionStatus(ctx, id)
+	if err != nil {
+		return failed, err
+	}
+	return st, nil
+}
+
+// Finalization must distinguish OPEN from a durable outcome even when metadata is unreadable.
+func (s *Store) SessionStatus(ctx context.Context, id string) (trafficv1.SessionStatus, error) {
+	var status string
+	err := s.catalog.QueryRowContext(ctx, `SELECT status FROM sessions WHERE id=?`, id).Scan(&status)
+	return trafficv1.SessionStatus(trafficv1.SessionStatus_value[status]), err
+}
+
 // FinishSession sets the terminal status, closed_at, and flow_count in the catalog, and
 // checkpoints the session's write-ahead log now that nothing more will be written to it.
 func (s *Store) FinishSession(ctx context.Context, sessionID string, status trafficv1.SessionStatus, flowCount int) error {
@@ -259,10 +425,14 @@ func (s *Store) FinishSession(ctx context.Context, sessionID string, status traf
 // about the session's correctness depends on it.
 func (s *Store) checkpointSession(ctx context.Context, sessionID string) {
 	s.mu.Lock()
-	db, open := s.sessions[sessionID]
+	b := s.sessions[sessionID]
 	s.mu.Unlock()
-	if !open {
+	if b == nil {
 		return // never opened, so there is no log to fold in
+	}
+	db, err := b.wait(ctx)
+	if err != nil || db == nil {
+		return
 	}
 	var busy, logFrames, checkpointed int
 	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).
@@ -680,13 +850,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	if status == trafficv1.SessionStatus_SESSION_STATUS_OPEN.String() {
 		return fmt.Errorf("session is still open (capturing) — stop it before deleting")
 	}
-	// Drop the cached bundle DB handle so the file can be removed.
-	s.mu.Lock()
-	if db, ok := s.sessions[sessionID]; ok {
-		db.Close()
-		delete(s.sessions, sessionID)
-	}
-	s.mu.Unlock()
+	s.closeSessionDB(sessionID)
 	if _, err := s.catalog.ExecContext(ctx, `DELETE FROM sessions WHERE id=?`, sessionID); err != nil {
 		return err
 	}

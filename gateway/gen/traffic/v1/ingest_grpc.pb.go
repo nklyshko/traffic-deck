@@ -19,10 +19,7 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	IngestService_OpenSession_FullMethodName       = "/traffic.v1.IngestService/OpenSession"
-	IngestService_UploadCapture_FullMethodName     = "/traffic.v1.IngestService/UploadCapture"
-	IngestService_PushFlows_FullMethodName         = "/traffic.v1.IngestService/PushFlows"
-	IngestService_CloseSession_FullMethodName      = "/traffic.v1.IngestService/CloseSession"
+	IngestService_Capture_FullMethodName           = "/traffic.v1.IngestService/Capture"
 	IngestService_ForceCloseSession_FullMethodName = "/traffic.v1.IngestService/ForceCloseSession"
 )
 
@@ -32,13 +29,10 @@ const (
 //
 // tools -> gateway. Capture upload and live flow push.
 type IngestServiceClient interface {
-	OpenSession(ctx context.Context, in *OpenSessionRequest, opts ...grpc.CallOption) (*SessionHandle, error)
-	UploadCapture(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[CaptureChunk, UploadAck], error)
-	PushFlows(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[FlowBatch, PushAck], error)
-	CloseSession(ctx context.Context, in *CloseSessionRequest, opts ...grpc.CallOption) (*SessionSummary, error)
-	// Force-close a session stuck open (e.g. a capture that died without sending
-	// CloseSession): run the same finalization (decode/persist whatever was captured) and
-	// mark it closed. Refused if the session is already finalized.
+	// One stream owns one session. Wait for opened before sending data (PCAP) or
+	// batches (FLOWS). Half-close after end to receive closed. No resume.
+	Capture(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[CaptureRequest, CaptureResponse], error)
+	// Administrative finalization for an active or abandoned session.
 	ForceCloseSession(ctx context.Context, in *CloseSessionRequest, opts ...grpc.CallOption) (*SessionSummary, error)
 }
 
@@ -50,51 +44,18 @@ func NewIngestServiceClient(cc grpc.ClientConnInterface) IngestServiceClient {
 	return &ingestServiceClient{cc}
 }
 
-func (c *ingestServiceClient) OpenSession(ctx context.Context, in *OpenSessionRequest, opts ...grpc.CallOption) (*SessionHandle, error) {
+func (c *ingestServiceClient) Capture(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[CaptureRequest, CaptureResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SessionHandle)
-	err := c.cc.Invoke(ctx, IngestService_OpenSession_FullMethodName, in, out, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &IngestService_ServiceDesc.Streams[0], IngestService_Capture_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
-}
-
-func (c *ingestServiceClient) UploadCapture(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[CaptureChunk, UploadAck], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &IngestService_ServiceDesc.Streams[0], IngestService_UploadCapture_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[CaptureChunk, UploadAck]{ClientStream: stream}
+	x := &grpc.GenericClientStream[CaptureRequest, CaptureResponse]{ClientStream: stream}
 	return x, nil
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type IngestService_UploadCaptureClient = grpc.ClientStreamingClient[CaptureChunk, UploadAck]
-
-func (c *ingestServiceClient) PushFlows(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[FlowBatch, PushAck], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &IngestService_ServiceDesc.Streams[1], IngestService_PushFlows_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[FlowBatch, PushAck]{ClientStream: stream}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type IngestService_PushFlowsClient = grpc.ClientStreamingClient[FlowBatch, PushAck]
-
-func (c *ingestServiceClient) CloseSession(ctx context.Context, in *CloseSessionRequest, opts ...grpc.CallOption) (*SessionSummary, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SessionSummary)
-	err := c.cc.Invoke(ctx, IngestService_CloseSession_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
+type IngestService_CaptureClient = grpc.BidiStreamingClient[CaptureRequest, CaptureResponse]
 
 func (c *ingestServiceClient) ForceCloseSession(ctx context.Context, in *CloseSessionRequest, opts ...grpc.CallOption) (*SessionSummary, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -112,13 +73,10 @@ func (c *ingestServiceClient) ForceCloseSession(ctx context.Context, in *CloseSe
 //
 // tools -> gateway. Capture upload and live flow push.
 type IngestServiceServer interface {
-	OpenSession(context.Context, *OpenSessionRequest) (*SessionHandle, error)
-	UploadCapture(grpc.ClientStreamingServer[CaptureChunk, UploadAck]) error
-	PushFlows(grpc.ClientStreamingServer[FlowBatch, PushAck]) error
-	CloseSession(context.Context, *CloseSessionRequest) (*SessionSummary, error)
-	// Force-close a session stuck open (e.g. a capture that died without sending
-	// CloseSession): run the same finalization (decode/persist whatever was captured) and
-	// mark it closed. Refused if the session is already finalized.
+	// One stream owns one session. Wait for opened before sending data (PCAP) or
+	// batches (FLOWS). Half-close after end to receive closed. No resume.
+	Capture(grpc.BidiStreamingServer[CaptureRequest, CaptureResponse]) error
+	// Administrative finalization for an active or abandoned session.
 	ForceCloseSession(context.Context, *CloseSessionRequest) (*SessionSummary, error)
 	mustEmbedUnimplementedIngestServiceServer()
 }
@@ -130,17 +88,8 @@ type IngestServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedIngestServiceServer struct{}
 
-func (UnimplementedIngestServiceServer) OpenSession(context.Context, *OpenSessionRequest) (*SessionHandle, error) {
-	return nil, status.Error(codes.Unimplemented, "method OpenSession not implemented")
-}
-func (UnimplementedIngestServiceServer) UploadCapture(grpc.ClientStreamingServer[CaptureChunk, UploadAck]) error {
-	return status.Error(codes.Unimplemented, "method UploadCapture not implemented")
-}
-func (UnimplementedIngestServiceServer) PushFlows(grpc.ClientStreamingServer[FlowBatch, PushAck]) error {
-	return status.Error(codes.Unimplemented, "method PushFlows not implemented")
-}
-func (UnimplementedIngestServiceServer) CloseSession(context.Context, *CloseSessionRequest) (*SessionSummary, error) {
-	return nil, status.Error(codes.Unimplemented, "method CloseSession not implemented")
+func (UnimplementedIngestServiceServer) Capture(grpc.BidiStreamingServer[CaptureRequest, CaptureResponse]) error {
+	return status.Error(codes.Unimplemented, "method Capture not implemented")
 }
 func (UnimplementedIngestServiceServer) ForceCloseSession(context.Context, *CloseSessionRequest) (*SessionSummary, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForceCloseSession not implemented")
@@ -166,55 +115,12 @@ func RegisterIngestServiceServer(s grpc.ServiceRegistrar, srv IngestServiceServe
 	s.RegisterService(&IngestService_ServiceDesc, srv)
 }
 
-func _IngestService_OpenSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(OpenSessionRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(IngestServiceServer).OpenSession(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: IngestService_OpenSession_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(IngestServiceServer).OpenSession(ctx, req.(*OpenSessionRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _IngestService_UploadCapture_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(IngestServiceServer).UploadCapture(&grpc.GenericServerStream[CaptureChunk, UploadAck]{ServerStream: stream})
+func _IngestService_Capture_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(IngestServiceServer).Capture(&grpc.GenericServerStream[CaptureRequest, CaptureResponse]{ServerStream: stream})
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type IngestService_UploadCaptureServer = grpc.ClientStreamingServer[CaptureChunk, UploadAck]
-
-func _IngestService_PushFlows_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(IngestServiceServer).PushFlows(&grpc.GenericServerStream[FlowBatch, PushAck]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type IngestService_PushFlowsServer = grpc.ClientStreamingServer[FlowBatch, PushAck]
-
-func _IngestService_CloseSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CloseSessionRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(IngestServiceServer).CloseSession(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: IngestService_CloseSession_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(IngestServiceServer).CloseSession(ctx, req.(*CloseSessionRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
+type IngestService_CaptureServer = grpc.BidiStreamingServer[CaptureRequest, CaptureResponse]
 
 func _IngestService_ForceCloseSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CloseSessionRequest)
@@ -242,27 +148,15 @@ var IngestService_ServiceDesc = grpc.ServiceDesc{
 	HandlerType: (*IngestServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
-			MethodName: "OpenSession",
-			Handler:    _IngestService_OpenSession_Handler,
-		},
-		{
-			MethodName: "CloseSession",
-			Handler:    _IngestService_CloseSession_Handler,
-		},
-		{
 			MethodName: "ForceCloseSession",
 			Handler:    _IngestService_ForceCloseSession_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
-			StreamName:    "UploadCapture",
-			Handler:       _IngestService_UploadCapture_Handler,
-			ClientStreams: true,
-		},
-		{
-			StreamName:    "PushFlows",
-			Handler:       _IngestService_PushFlows_Handler,
+			StreamName:    "Capture",
+			Handler:       _IngestService_Capture_Handler,
+			ServerStreams: true,
 			ClientStreams: true,
 		},
 	},

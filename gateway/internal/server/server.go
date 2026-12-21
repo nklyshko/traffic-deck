@@ -243,18 +243,10 @@ func (v *Viewer) StreamFlows(req *trafficv1.StreamFlowsRequest, srv grpc.ServerS
 	}
 }
 
-// waitForLive returns the live-hub session for sessionID, waiting out the race between
-// OpenSession (the session row is created) and the first UploadBegin (which registers the
-// hub session and starts live decode). Without this, a viewer that subscribes in that
-// window sees hub.get==nil and gets no live flows even though the session is live. Returns nil once the session is no longer open, or gone.
-//
-// The wait is bounded by the session staying open, not by a clock: how long the race
-// lasts is the source's business (a device capture registers on its first upload, which
-// waits on adb, on the interface coming up, on traffic existing at all), and a deadline
-// short enough to be a deadline was short enough to lose it. Hanging up mid-capture is
-// the expensive mistake — the viewer cannot tell that from a quiet session.
+// The catalog can expose a session before its decoder is registered. A timeout
+// would make a viewer silently miss live flows, so wait while the session is open.
 func (v *Viewer) waitForLive(ctx context.Context, sessionID string) *liveSession {
-	// Poll tightly at first, since the usual wait is the width of one upload round trip,
+	// Poll tightly during registration,
 	// then back off: a session that stays open without a live decode (live decode off, an
 	// upload-on-close capture) holds one of these per follower until it closes.
 	poll, maxPoll := 50*time.Millisecond, time.Second
@@ -447,18 +439,23 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 		}
 		sent[m.GetId()] = true
 	}
+	ended := func() error {
+		return srv.Send(&trafficv1.MessageEvent{Event: &trafficv1.MessageEvent_SessionEvent{
+			SessionEvent: &trafficv1.SessionEvent{
+				SessionId: req.GetSessionId(),
+				Status:    ls.finalStatus(),
+			}}})
+	}
+	if ch == nil {
+		return ended()
+	}
 	for {
 		select {
 		case <-srv.Context().Done():
 			return nil
 		case m, ok := <-ch:
 			if !ok {
-				_ = srv.Send(&trafficv1.MessageEvent{Event: &trafficv1.MessageEvent_SessionEvent{
-					SessionEvent: &trafficv1.SessionEvent{
-						SessionId: req.GetSessionId(),
-						Status:    trafficv1.SessionStatus_SESSION_STATUS_CLOSED,
-					}}})
-				return nil
+				return ended()
 			}
 			if m.GetFlowId() != req.GetFlowId() {
 				continue // other flows share the channel; only forward this flow's frames
@@ -521,10 +518,7 @@ func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatew
 	mgr.SetModuleStarter(svcs.StartModule)
 	svcs.StartAuto()
 	ingest := NewIngest(st, obj, tshark, hub, liveDecode, tsharkVerify)
-	// Incremental persistence (ADR-0011): the hub's flushers write through the store,
-	// take their analysis from the ingest side, and end the capture if a write fails.
 	ingest.stopCapture = mgr.StopCapture
-	hub.setPersistence(st, ingest.liveAnalysis, ingest.onFlushError)
 	viewer := NewViewer(st, hub)
 	viewer.obj = obj
 	trafficv1.RegisterViewerServiceServer(s, viewer)

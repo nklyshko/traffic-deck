@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -18,13 +20,7 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/decoders/remote"
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
-	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 )
-
-func closePushedDecoders(ctx context.Context, ing *Ingest, sid, aid string) error {
-	tcpItems, wsItems := ing.detachPushedDecoders(sid)
-	return ing.persistPushedItems(ctx, sid, aid, nil, tcpItems, wsItems)
-}
 
 func installPushedDecoder(t *testing.T, d *trafficv1.DecoderDescriptor, factory func(decoders.ConnMeta) decoders.Session) {
 	t.Helper()
@@ -165,13 +161,8 @@ func TestPushedIPv6CIDRAndPortMatching(t *testing.T) {
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	ing := newPushErrorTestEnv(t).ing
+	sid := openPushed(t, ing)
 
 	tcpFlow := pushedTCP("v6-tcp", "[2001:db8::1]:443", "[2001:db8::1]:443", map[string]string{hostnameSourceKey: "ip"})
 	wsFlow := &trafficv1.Flow{
@@ -184,15 +175,15 @@ func TestPushedIPv6CIDRAndPortMatching(t *testing.T) {
 		HasMessages: true,
 		Metadata:    map[string]string{hostnameSourceKey: "host"},
 	}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{tcpFlow, wsFlow}},
-		{SessionId: sid, Messages: []*trafficv1.Message{
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{tcpFlow, wsFlow}},
+		{Messages: []*trafficv1.Message{
 			pushPipelineMessage(tcpFlow.Id, "binary", "hello-tcp", 10, true),
 			pushPipelineMessage(wsFlow.Id, "binary", "hello-ws", 20, true),
 		}},
-		{SessionId: sid, ClosedFlowIds: []string{tcpFlow.Id, wsFlow.Id}},
-	}}); err != nil {
-		t.Fatalf("PushFlows: %v", err)
+		{ClosedFlowIds: []string{tcpFlow.Id, wsFlow.Id}},
+	}); err != nil {
+		t.Fatalf("sendBatch: %v", err)
 	}
 	if len(tcpSess.turns) != 1 || string(tcpSess.turns[0].Data) != "hello-tcp" {
 		t.Fatalf("tcp turns = %+v, want hello-tcp", tcpSess.turns)
@@ -202,7 +193,7 @@ func TestPushedIPv6CIDRAndPortMatching(t *testing.T) {
 	}
 }
 
-func TestPushFlowsTCPRPCRejectionKeepsRaw(t *testing.T) {
+func TestPushedTCPRPCRejectionKeepsRaw(t *testing.T) {
 	var peeks []string
 	opens := 0
 	installPushedRegistration(t, decoders.RemoteRegistration{
@@ -217,17 +208,17 @@ func TestPushFlowsTCPRPCRejectionKeepsRaw(t *testing.T) {
 		NewSession: func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} },
 	})
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	pf := pushedTCP("rpc-flow", "rpc.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "rpc.test", connOutcomeKey: "tcp_passthrough"})
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "MA", 10, true)}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "GIC!", 20, true)}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "reply", 30, false)}},
-		{SessionId: sid, Flows: []*trafficv1.Flow{pushedTCP(pf.Id, "rpc.test", pf.DstAddr, map[string]string{connOutcomeKey: "tcp_passthrough"})}, ClosedFlowIds: []string{pf.Id}},
-	}}); err != nil {
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "MA", 10, true)}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "GIC!", 20, true)}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "reply", 30, false)}},
+		{Flows: []*trafficv1.Flow{pushedTCP(pf.Id, "rpc.test", pf.DstAddr, map[string]string{connOutcomeKey: "tcp_passthrough"})}, ClosedFlowIds: []string{pf.Id}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(peeks, []string{"MAGIC!"}) || opens != 0 {
@@ -266,22 +257,17 @@ func TestPushedTCPNilSessionKeepsRawAndPersistsFailure(t *testing.T) {
 		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"nil.test"}}}},
 		func(decoders.ConnMeta) decoders.Session { return nil })
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	i := &Ingest{st: st}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
+	i := ing.hub.runtime(sid).pushed
 	pf := pushedTCP("nil-flow", "nil.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "nil.test"})
-	i.claimPushedTCP(pf, sid)
+	i.claimPushedTCP(pf)
 	raw := &decode.Message{FlowID: pf.Id, FromClient: true, Payload: []byte("payload")}
-	if msgs := i.decodePushedMessage(sid, raw); len(msgs) != 1 || msgs[0] != raw {
+	if msgs := i.decodePushedMessage(raw); len(msgs) != 1 || msgs[0] != raw {
 		t.Fatal("nil session lost raw message")
 	}
-	gate := i.acquirePushGate(sid, false)
-	defer i.releasePushGate(sid, gate)
-	aid, _, err := i.pushAnalysis(ctx, sid, gate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := closePushedDecoders(ctx, i, sid, aid); err != nil {
+	if _, err := ing.finishCapture(sid); err != nil {
 		t.Fatal(err)
 	}
 	failures, err := st.ListUndecoded(ctx, sid)
@@ -292,9 +278,10 @@ func TestPushedTCPNilSessionKeepsRawAndPersistsFailure(t *testing.T) {
 
 func TestPushedTCPPrefixReplayTimestampsAndFailurePersistence(t *testing.T) {
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
+	pushed := ing.hub.runtime(sid).pushed
 	sess := &pushedPipelineSession{failAt: 3}
 	var meta decoders.ConnMeta
 	installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, sess, &meta, false)
@@ -302,17 +289,17 @@ func TestPushedTCPPrefixReplayTimestampsAndFailurePersistence(t *testing.T) {
 	pf.ConnectionId = "conn-prefix"
 	pf.SrcAddr = "192.0.2.1:1234"
 	for idx, batch := range []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "MA", 10, true)}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "GIC!", 20, true)}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "bad", 30, false)}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "after", 40, true)}},
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "MA", 10, true)}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "GIC!", 20, true)}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "bad", 30, false)}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "after", 40, true)}},
 	} {
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
+		if err := sendBatch(ctx, ing, sid, batch); err != nil {
 			t.Fatal(err)
 		}
 		if idx == 2 && sess.closed != 0 {
-			t.Fatal("healthy decoder closed at end of one-frame push RPC")
+			t.Fatal("healthy decoder closed at end of one-frame batch")
 		}
 		if idx == 3 && sess.closed != 1 {
 			t.Fatalf("failed decoder closed = %d immediately after Feed error, want 1", sess.closed)
@@ -324,7 +311,7 @@ func TestPushedTCPPrefixReplayTimestampsAndFailurePersistence(t *testing.T) {
 	if string(meta.FirstClientBytes) != "MAGIC!" || len(meta.Names) != 0 || len(sess.turns) != 3 || sess.turns[0].TSUnixMicros != 10 || sess.turns[1].TSUnixMicros != 20 {
 		t.Fatalf("metadata/replay %+v %+v", meta, sess.turns)
 	}
-	if err := closePushedDecoders(ctx, ing, sid, ing.pushAnalyses[sid]); err != nil {
+	if _, err := ing.finishCapture(sid); err != nil {
 		t.Fatal(err)
 	}
 	msgs, err := st.ListMessages(ctx, sid, pf.Id)
@@ -349,30 +336,30 @@ func TestPushedTCPPrefixReplayTimestampsAndFailurePersistence(t *testing.T) {
 	if err != nil || flow.Protocol != "PUSHED-PIPELINE" || flow.Metadata[connOutcomeKey] != "" {
 		t.Fatalf("flow %+v %v", flow, err)
 	}
-	if sess.closed != 1 || len(ing.tcpStates) != 0 || len(ing.wsStates) != 0 {
-		t.Fatalf("teardown closed=%d states=%d/%d", sess.closed, len(ing.tcpStates), len(ing.wsStates))
+	if sess.closed != 1 || len(pushed.tcpStates) != 0 || len(pushed.wsStates) != 0 {
+		t.Fatalf("teardown closed=%d states=%d/%d", sess.closed, len(pushed.tcpStates), len(pushed.wsStates))
 	}
 }
 
 func TestPushedWSTextPrefixCloseFailurePreservesBufferedRaw(t *testing.T) {
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	sess := &pushedPipelineSession{buffer: true, closeErr: errors.New("close failed\nstack")}
 	var meta decoders.ConnMeta
 	installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, sess, &meta, true)
 	pf := &trafficv1.Flow{Id: "ws-prefix", ConnectionId: "ws-conn", Protocol: "HTTP/1.1", Authority: "unrelated.test", Path: "/socket", HasMessages: true, SrcAddr: "192.0.2.1:1234", DstAddr: "192.0.2.44:443"}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "ping", "control", 1, true), pushPipelineMessage(pf.Id, "text", "MAGIC!partial", 2, true)}},
-	}}); err != nil {
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "ping", "control", 1, true), pushPipelineMessage(pf.Id, "text", "MAGIC!partial", 2, true)}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if len(sess.turns) != 1 || sess.frames[0] != "text" || string(meta.FirstClientBytes) != "MAGIC!partial" || len(meta.Names) != 1 || meta.Names[0].Source == "sni" || sess.closed != 0 {
 		t.Fatalf("WS match/feed %+v %+v", meta, sess)
 	}
-	if err := closePushedDecoders(ctx, ing, sid, ing.pushAnalyses[sid]); err != nil {
+	if _, err := ing.finishCapture(sid); err != nil {
 		t.Fatal(err)
 	}
 	failures, err := st.ListUndecoded(ctx, sid)
@@ -391,9 +378,9 @@ func TestPushedWSTextPrefixCloseFailurePreservesBufferedRaw(t *testing.T) {
 
 func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	sess := &pushedPipelineSession{}
 	var meta decoders.ConnMeta
 	initBytes := []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06, 'i', 'n', 'i', 't'}
@@ -409,10 +396,10 @@ func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 	}, func(m decoders.ConnMeta) decoders.Session { meta = m; return sess })
 
 	pf := &trafficv1.Flow{Id: "ws-max", ConnectionId: "ws-conn", Protocol: "HTTP/1.1", Authority: "api.oneme.ru", Path: "/websocket", HasMessages: true, SrcAddr: "192.0.2.1:1234", DstAddr: "192.0.2.44:443"}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "srv-first", 10, false)}},
-	}}); err != nil {
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "srv-first", 10, false)}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, err := st.ListMessages(ctx, sid, pf.Id)
@@ -420,9 +407,7 @@ func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 		t.Fatalf("server-first message should wait for client bytes: msgs=%+v err=%v", msgs, err)
 	}
 
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", string(initBytes), 20, true)}},
-	}}); err != nil {
+	if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", string(initBytes), 20, true)}}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, err = st.ListMessages(ctx, sid, pf.Id)
@@ -438,9 +423,7 @@ func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 	if !bytes.Equal(meta.FirstClientBytes, initBytes) {
 		t.Fatalf("FirstClientBytes=%x, want %x", meta.FirstClientBytes, initBytes)
 	}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, ClosedFlowIds: []string{pf.Id}},
-	}}); err != nil {
+	if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{ClosedFlowIds: []string{pf.Id}}); err != nil {
 		t.Fatal(err)
 	}
 	up, _, err := st.GetBodyBytes(ctx, sid, pf.Id, false)
@@ -455,9 +438,9 @@ func TestPushedWSServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 
 func TestPushedWSServerOnlyFlushesRawOnClose(t *testing.T) {
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	opens := 0
 	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
 		Name:      "max",
@@ -471,13 +454,13 @@ func TestPushedWSServerOnlyFlushesRawOnClose(t *testing.T) {
 	}, func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} })
 
 	pf := &trafficv1.Flow{Id: "ws-srv-only", ConnectionId: "ws-conn", Protocol: "HTTP/1.1", Authority: "api.oneme.ru", Path: "/websocket", HasMessages: true, SrcAddr: "192.0.2.1:1234", DstAddr: "192.0.2.44:443"}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "srv-only", 10, false)}},
-	}}); err != nil {
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "srv-only", 10, false)}},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := closePushedDecoders(ctx, ing, sid, ing.pushAnalyses[sid]); err != nil {
+	if _, err := ing.finishCapture(sid); err != nil {
 		t.Fatal(err)
 	}
 	msgs, err := st.ListMessages(ctx, sid, pf.Id)
@@ -488,9 +471,9 @@ func TestPushedWSServerOnlyFlushesRawOnClose(t *testing.T) {
 
 func TestPushedTCPServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	sess := &pushedPipelineSession{}
 	var meta decoders.ConnMeta
 	initBytes := []byte{0x0a, 0x00, 0x00, 0x01, 0x00, 0x06, 'i', 'n', 'i', 't'}
@@ -506,21 +489,19 @@ func TestPushedTCPServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 
 	pf := pushedTCP("tcp-max", "api.oneme.ru", "203.0.113.10:443",
 		map[string]string{tlsSNIKey: "api.oneme.ru", hostnameSourceKey: "sni", connOutcomeKey: "tcp_passthrough"})
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "tcp", "srv-first", 10, false)}},
-	}}); err != nil {
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "tcp", "srv-first", 10, false)}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	msgs, err := st.ListMessages(ctx, sid, pf.Id)
 	if err != nil || len(msgs) != 0 {
 		t.Fatalf("server-first pushed TCP should wait for client bytes: msgs=%+v err=%v", msgs, err)
 	}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Messages: []*trafficv1.Message{
-			pushPipelineMessage(pf.Id, "tcp", string(initBytes[:3]), 15, true),
-			pushPipelineMessage(pf.Id, "tcp", string(initBytes[3:]), 20, true),
-		}},
+	if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{
+		pushPipelineMessage(pf.Id, "tcp", string(initBytes[:3]), 15, true),
+		pushPipelineMessage(pf.Id, "tcp", string(initBytes[3:]), 20, true),
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -541,35 +522,59 @@ func TestPushedTCPServerFirstBuffersAndDecodesOnClientInit(t *testing.T) {
 }
 
 func TestPushedTCPServerOnlyFlushesRawOnClose(t *testing.T) {
-	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
-	opens := 0
-	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
-		Name:      "max",
-		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
-		Match: []*trafficv1.DecoderMatchRules{{
-			Combine: trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
-			Host:    []string{"oneme.ru"},
-			Prefix:  []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}, Mask: []byte{0xff, 0xff, 0x00, 0x00, 0xff, 0xff}}},
-		}},
-	}, func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} })
+	for _, failNext := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed-next-insert=%t", failNext), func(t *testing.T) {
+			ctx := context.Background()
+			env := newPushErrorTestEnv(t)
+			ing, st := env.ing, env.st
+			sid := openPushed(t, ing)
+			opens := 0
+			installPushedDecoder(t, &trafficv1.DecoderDescriptor{
+				Name:      "max",
+				Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP,
+				Match: []*trafficv1.DecoderMatchRules{{
+					Combine: trafficv1.DecoderMatchMode_DECODER_MATCH_MODE_ALL,
+					Host:    []string{"oneme.ru"},
+					Prefix:  []*trafficv1.DecoderPrefix{{Magic: []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06}, Mask: []byte{0xff, 0xff, 0x00, 0x00, 0xff, 0xff}}},
+				}},
+			}, func(decoders.ConnMeta) decoders.Session { opens++; return &pushedPipelineSession{} })
 
-	pf := pushedTCP("tcp-srv-only", "api.oneme.ru", "203.0.113.10:443",
-		map[string]string{tlsSNIKey: "api.oneme.ru", hostnameSourceKey: "sni", connOutcomeKey: "tcp_passthrough"})
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "tcp", "srv-only", 10, false)}},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := closePushedDecoders(ctx, ing, sid, ing.pushAnalyses[sid]); err != nil {
-		t.Fatal(err)
-	}
-	msgs, err := st.ListMessages(ctx, sid, pf.Id)
-	if err != nil || len(msgs) != 1 || string(msgs[0].Payload.GetInline()) != "srv-only" || opens != 0 {
-		t.Fatalf("server-only TCP close flush: msgs=%+v opens=%d err=%v", msgs, opens, err)
+			pf := pushedTCP("tcp-srv-only", "api.oneme.ru", "203.0.113.10:443",
+				map[string]string{tlsSNIKey: "api.oneme.ru", hostnameSourceKey: "sni", connOutcomeKey: "tcp_passthrough"})
+			if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+				{Flows: []*trafficv1.Flow{pf}},
+				{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "tcp", "srv-only", 10, false)}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if failNext {
+				db, err := sql.Open("sqlite", filepath.Join(env.root, "sessions", sid, "flows.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if _, err := db.Exec(`CREATE TRIGGER reject_next BEFORE INSERT ON flows WHEN NEW.id='second' BEGIN SELECT RAISE(ABORT,'second failed'); END`); err != nil {
+					t.Fatal(err)
+				}
+				second := pushedTCP("second", "example.org", "203.0.113.11:443", nil)
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{second}}); status.Code(err) != codes.Internal {
+					t.Fatalf("insert = %v", err)
+				}
+			}
+			if _, err := ing.finishCapture(sid); (err != nil) != failNext {
+				t.Fatal(err)
+			}
+			if failNext {
+				row, err := st.GetSession(ctx, sid)
+				if err != nil || row.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR || row.GetFlowCount() != 1 {
+					t.Fatalf("session=%v err=%v", row, err)
+				}
+			}
+			msgs, err := st.ListMessages(ctx, sid, pf.Id)
+			if err != nil || len(msgs) != 1 || string(msgs[0].Payload.GetInline()) != "srv-only" || opens != 0 {
+				t.Fatalf("server-only TCP close flush: msgs=%+v opens=%d err=%v", msgs, opens, err)
+			}
+		})
 	}
 }
 
@@ -593,13 +598,12 @@ func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			st, sid := queryTestStore(t)
-			defer st.Close()
-			ing := &Ingest{st: st, hub: newLiveHub()}
+			env := newPushErrorTestEnv(t)
+			ing, st := env.ing, env.st
+			sid := openPushed(t, ing)
 			push := func(batch *trafficv1.FlowBatch) {
 				t.Helper()
-				batch.SessionId = sid
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
+				if err := sendBatch(ctx, ing, sid, batch); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -634,51 +638,47 @@ func TestPushedTCPIsClaimedByEveryNameItCarries(t *testing.T) {
 // arbitrary pieces; an unclaimed connection is left to store its chunks raw.
 func TestPushedTCPChunksAreReframedPerDirection(t *testing.T) {
 	installLineDecoder(t)
-	i := &Ingest{}
-	i.claimPushedTCP(pushedTCP("a", "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"}), "")
-	if msgs := i.decodePushedMessage("", &decode.Message{FlowID: "a", FromClient: true, Payload: []byte("hel")}); len(msgs) != 0 {
+	i := newPushedRecording(nil, nil)
+	i.claimPushedTCP(pushedTCP("a", "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"}))
+	if msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", FromClient: true, Payload: []byte("hel")}); len(msgs) != 0 {
 		t.Fatalf("a partial record produced %d messages", len(msgs))
 	}
-	if msgs := i.decodePushedMessage("", &decode.Message{FlowID: "a", Payload: []byte("pong\n")}); len(msgs) != 1 || string(msgs[0].Payload) != "pong" {
+	if msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", Payload: []byte("pong\n")}); len(msgs) != 1 || string(msgs[0].Payload) != "pong" {
 		t.Fatalf("server record = %+v", msgs)
 	}
-	msgs := i.decodePushedMessage("", &decode.Message{FlowID: "a", FromClient: true, Payload: []byte("lo\nworld\n")})
+	msgs := i.decodePushedMessage(&decode.Message{FlowID: "a", FromClient: true, Payload: []byte("lo\nworld\n")})
 	if len(msgs) != 2 || msgs[0].Opcode != "line" || string(msgs[0].Payload) != "hello" || string(msgs[1].Payload) != "world" {
 		t.Fatalf("client records = %+v", msgs)
 	}
 
 	other := pushedTCP("z", "mtalk.google.com", "142.250.1.1:5228", map[string]string{tlsSNIKey: "mtalk.google.com"})
-	i.claimPushedTCP(other, "")
+	i.claimPushedTCP(other)
 	if other.Protocol != "TCP" {
 		t.Fatalf("unclaimed flow became %q", other.Protocol)
 	}
 	raw := &decode.Message{FlowID: "z", FromClient: true, Payload: []byte("x\n")}
-	if msgs := i.decodePushedMessage("", raw); len(msgs) != 1 || msgs[0] != raw {
+	if msgs := i.decodePushedMessage(raw); len(msgs) != 1 || msgs[0] != raw {
 		t.Fatal("an unclaimed connection's chunk was decoded")
 	}
 }
 
-func TestPushFlowsAfterCloseSessionDoesNotOverwriteDecodedProtocol(t *testing.T) {
+func TestPushedAfterCaptureEndDoesNotOverwriteDecodedProtocol(t *testing.T) {
 	installLineDecoder(t)
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 
 	pf := pushedTCP("race-flow", "fake.test", "203.0.113.1:443", map[string]string{
 		tlsSNIKey: "fake.test", connOutcomeKey: "tcp_passthrough",
 	})
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-		{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "hello\n", 10, true)}},
-	}}); err != nil {
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{pf}},
+		{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "binary", "hello\n", 10, true)}},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
+	if _, err := ing.finishCapture(sid); err != nil {
 		t.Fatal(err)
 	}
 
@@ -686,11 +686,9 @@ func TestPushFlowsAfterCloseSessionDoesNotOverwriteDecodedProtocol(t *testing.T)
 		tlsSNIKey: "fake.test", connOutcomeKey: "tcp_passthrough",
 	})
 	late.DurationMicros = 5000
-	err = ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{late}},
-	}})
+	err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{late}})
 	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("late PushFlows error = %v, want FailedPrecondition", err)
+		t.Fatalf("late sendBatch error = %v, want FailedPrecondition", err)
 	}
 
 	got, err := st.GetFlow(ctx, sid, pf.Id)
@@ -702,49 +700,6 @@ func TestPushFlowsAfterCloseSessionDoesNotOverwriteDecodedProtocol(t *testing.T)
 	}
 	if _, ok := got.Metadata[connOutcomeKey]; ok {
 		t.Fatalf("conn.outcome reappeared on decoded flow: %+v", got.Metadata)
-	}
-}
-
-func TestPushFlowsRejectsCatalogFinalizedSessionOnFreshIngest(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name   string
-		status trafficv1.SessionStatus
-	}{
-		{"closed_before_restart", trafficv1.SessionStatus_SESSION_STATUS_CLOSED},
-		{"errored_session", trafficv1.SessionStatus_SESSION_STATUS_ERROR},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			st, sid := queryTestStore(t)
-			defer st.Close()
-			if err := st.FinishSession(ctx, sid, tc.status, 0); err != nil {
-				t.Fatal(err)
-			}
-			// Fresh Ingest has an empty closedPush map (gateway restart / ForceCloseSession fallback / onFlushError).
-			hub := newLiveHub()
-			ing := &Ingest{st: st, hub: hub}
-			pf := pushedTCP("late-flow", "fake.test", "203.0.113.1:443", nil)
-			for attempt := 0; attempt < 2; attempt++ {
-				err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-				}})
-				if status.Code(err) != codes.FailedPrecondition {
-					t.Fatalf("attempt %d: error = %v, want FailedPrecondition", attempt, err)
-				}
-			}
-			if !ing.closedPush[sid] {
-				t.Fatal("closedPush did not cache finalized session from catalog")
-			}
-			if _, ok := ing.pushGates[sid]; ok {
-				t.Fatal("pushGates retained entry for finalized session")
-			}
-			if n, err := st.CountFlows(ctx, sid); err != nil || n != 0 {
-				t.Fatalf("flow count = %d err=%v, want 0", n, err)
-			}
-			if ls := hub.stop(sid); ls != nil {
-				t.Fatal("rejected push should not start a passive live session")
-			}
-		})
 	}
 }
 
@@ -771,7 +726,7 @@ func (s *cappedSession) Close() error {
 	return nil
 }
 
-func TestPushFlowsClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
+func TestPushedClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
 	var active, peak atomic.Int64
 	newCapped := func(decoders.ConnMeta) decoders.Session {
 		cur := active.Add(1)
@@ -811,13 +766,10 @@ func TestPushFlowsClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
+	pushed := ing.hub.runtime(sid).pushed
 
 	const total = remote.MaxSessions + 8
 	const batchSize = 64
@@ -826,12 +778,12 @@ func TestPushFlowsClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
 	for n := 0; n < 3; n++ {
 		tcpID := fmt.Sprintf("tcp-%d", n)
 		tcpFlow := pushedTCP(tcpID, "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"})
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-			{SessionId: sid, Flows: []*trafficv1.Flow{tcpFlow}},
-			{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(tcpID, "binary", "ok\n", int64(n+1), true)}},
-			{SessionId: sid, Flows: []*trafficv1.Flow{tcpFlow}, ClosedFlowIds: []string{tcpID}},
-		}}); err != nil {
-			t.Fatalf("tcp %d PushFlows: %v", n, err)
+		if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+			{Flows: []*trafficv1.Flow{tcpFlow}},
+			{Messages: []*trafficv1.Message{pushPipelineMessage(tcpID, "binary", "ok\n", int64(n+1), true)}},
+			{Flows: []*trafficv1.Flow{tcpFlow}, ClosedFlowIds: []string{tcpID}},
+		}); err != nil {
+			t.Fatalf("tcp %d sendBatch: %v", n, err)
 		}
 
 		wsID := fmt.Sprintf("ws-%d", n)
@@ -840,17 +792,17 @@ func TestPushFlowsClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
 			DstAddr: "203.0.113.1:443", HasMessages: true,
 			Metadata: map[string]string{tlsSNIKey: "fake.test"},
 		}
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-			{SessionId: sid, Flows: []*trafficv1.Flow{wsFlow}},
-			{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(wsID, "binary", "ok", int64(n+1), true)}},
-			{SessionId: sid, Flows: []*trafficv1.Flow{wsFlow}, ClosedFlowIds: []string{wsID}},
-		}}); err != nil {
-			t.Fatalf("ws %d PushFlows: %v", n, err)
+		if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+			{Flows: []*trafficv1.Flow{wsFlow}},
+			{Messages: []*trafficv1.Message{pushPipelineMessage(wsID, "binary", "ok", int64(n+1), true)}},
+			{Flows: []*trafficv1.Flow{wsFlow}, ClosedFlowIds: []string{wsID}},
+		}); err != nil {
+			t.Fatalf("ws %d sendBatch: %v", n, err)
 		}
 	}
 	for base := 3; base < total; base += batchSize {
 		end := min(base+batchSize, total)
-		batch := &trafficv1.FlowBatch{SessionId: sid}
+		batch := &trafficv1.FlowBatch{}
 		for n := base; n < end; n++ {
 			tcpID := fmt.Sprintf("tcp-%d", n)
 			wsID := fmt.Sprintf("ws-%d", n)
@@ -868,25 +820,21 @@ func TestPushFlowsClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
 			)
 			batch.ClosedFlowIds = append(batch.ClosedFlowIds, tcpID, wsID)
 		}
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
-			t.Fatalf("batch %d..%d PushFlows: %v", base, end, err)
+		if err := sendBatch(ctx, ing, sid, batch); err != nil {
+			t.Fatalf("batch %d..%d sendBatch: %v", base, end, err)
 		}
 	}
 
 	if got := active.Load(); got != 0 {
-		t.Fatalf("active decoder sessions before CloseSession = %d, want 0", got)
+		t.Fatalf("active decoder sessions before finishCapture = %d, want 0", got)
 	}
 	if got := peak.Load(); got > int64(2*batchSize) {
 		t.Fatalf("peak concurrent decoder sessions = %d, want <= %d", got, 2*batchSize)
 	}
-	ing.tcpDecMu.Lock()
-	tcpRemaining := len(ing.tcpStates)
-	ing.tcpDecMu.Unlock()
-	ing.wsDecMu.Lock()
-	wsRemaining := len(ing.wsStates)
-	ing.wsDecMu.Unlock()
+	tcpRemaining := len(pushed.tcpStates)
+	wsRemaining := len(pushed.wsStates)
 	if tcpRemaining != 0 || wsRemaining != 0 {
-		t.Fatalf("remaining pushed states before CloseSession: tcp=%d ws=%d, want 0/0", tcpRemaining, wsRemaining)
+		t.Fatalf("remaining pushed states before finishCapture: tcp=%d ws=%d, want 0/0", tcpRemaining, wsRemaining)
 	}
 	undecoded, err := st.ListUndecoded(ctx, sid)
 	if err != nil {
@@ -901,7 +849,7 @@ func TestPushFlowsClosesSequentialConnectionsPastSessionLimit(t *testing.T) {
 	}
 }
 
-func TestPushFlowsFlushesBufferedServerFirstOnClose(t *testing.T) {
+func TestPushedFlushesBufferedServerFirstOnClose(t *testing.T) {
 	if err := decoders.ReplaceRemote([]decoders.RemoteRegistration{
 		{
 			Descriptor: &trafficv1.DecoderDescriptor{
@@ -934,13 +882,9 @@ func TestPushFlowsFlushesBufferedServerFirstOnClose(t *testing.T) {
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 
 	tcpFlow := pushedTCP("srv-tcp", "fake.test", "203.0.113.1:443", map[string]string{tlsSNIKey: "fake.test"})
 	wsFlow := &trafficv1.Flow{
@@ -948,13 +892,13 @@ func TestPushFlowsFlushesBufferedServerFirstOnClose(t *testing.T) {
 		DstAddr: "203.0.113.1:443", HasMessages: true,
 		Metadata: map[string]string{tlsSNIKey: "fake.test"},
 	}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{tcpFlow, wsFlow}},
-		{SessionId: sid, Messages: []*trafficv1.Message{
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{tcpFlow, wsFlow}},
+		{Messages: []*trafficv1.Message{
 			pushPipelineMessage("srv-tcp", "binary", "server-hello\n", 10, false),
 			pushPipelineMessage("srv-ws", "binary", "server-ws\n", 11, false),
 		}},
-	}}); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	// While open, server-first frames wait for client bytes so they are not persisted yet.
@@ -967,9 +911,7 @@ func TestPushFlowsFlushesBufferedServerFirstOnClose(t *testing.T) {
 			t.Fatalf("%s messages before close = %d, want 0", id, len(msgs))
 		}
 	}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{tcpFlow, wsFlow}, ClosedFlowIds: []string{"srv-tcp", "srv-ws"}},
-	}}); err != nil {
+	if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{tcpFlow, wsFlow}, ClosedFlowIds: []string{"srv-tcp", "srv-ws"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -1001,13 +943,10 @@ func TestHiddenOutcomeTCPFlowsNeverMatchDecoders(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
+	pushed := ing.hub.runtime(sid).pushed
 
 	cases := []struct {
 		id         string
@@ -1022,30 +961,28 @@ func TestHiddenOutcomeTCPFlowsNeverMatchDecoders(t *testing.T) {
 
 	for _, tc := range cases {
 		pf := &trafficv1.Flow{
-			Id:       tc.id,
-			Protocol: "TCP",
+			Id:        tc.id,
+			Protocol:  "TCP",
 			Authority: "fake.test",
-			DstAddr:  "203.0.113.1:443",
-			Error:    tc.errMsg,
+			DstAddr:   "203.0.113.1:443",
+			Error:     tc.errMsg,
 			Metadata: map[string]string{
 				tlsSNIKey:         "fake.test",
 				hostnameSourceKey: "sni",
 				connOutcomeKey:    tc.outcome,
 			},
 		}
-		batch := &trafficv1.FlowBatch{SessionId: sid, Flows: []*trafficv1.Flow{pf}}
+		batch := &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{pf}}
 		if tc.closeBatch {
 			batch.ClosedFlowIds = []string{tc.id}
 		}
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
-			t.Fatalf("%s PushFlows: %v", tc.id, err)
+		if err := sendBatch(ctx, ing, sid, batch); err != nil {
+			t.Fatalf("%s sendBatch: %v", tc.id, err)
 		}
 	}
 
 	// Hidden-outcome flows should not be enrolled in tcpStates at all.
-	ing.tcpDecMu.Lock()
-	enrolled := len(ing.tcpStates)
-	ing.tcpDecMu.Unlock()
+	enrolled := len(pushed.tcpStates)
 	if enrolled != 0 {
 		t.Fatalf("tcpStates count after hidden-outcome pushes = %d, want 0", enrolled)
 	}
@@ -1061,15 +998,15 @@ func TestHiddenOutcomeTCPFlowsNeverMatchDecoders(t *testing.T) {
 		connOutcomeKey:    "upstream_tls_failed",
 	})
 	failed.Error = "upstream TLS handshake failed: bad cert"
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{started}},
-		{SessionId: sid, Flows: []*trafficv1.Flow{failed}, ClosedFlowIds: []string{failed.Id}},
-	}}); err != nil {
-		t.Fatalf("start-then-fail PushFlows: %v", err)
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{started}},
+		{Flows: []*trafficv1.Flow{failed}, ClosedFlowIds: []string{failed.Id}},
+	}); err != nil {
+		t.Fatalf("start-then-fail sendBatch: %v", err)
 	}
 
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
-		t.Fatalf("CloseSession: %v", err)
+	if _, err := ing.finishCapture(sid); err != nil {
+		t.Fatalf("finishCapture: %v", err)
 	}
 
 	if calls != 0 || opens != 0 {
@@ -1113,35 +1050,25 @@ func TestPushedTCPBodiesPersistOnlyOnClose(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			st, sid := queryTestStore(t)
-			defer st.Close()
-			obj, err := objstore.NewFSStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+			env := newPushErrorTestEnv(t)
+			ing, st := env.ing, env.st
+			sid := openPushed(t, ing)
 
 			const flowID = "tcp-stream-prefixes"
 			flow := pushedTCP(flowID, "raw.test", "203.0.113.10:9000", map[string]string{
 				connOutcomeKey: "tcp_passthrough",
 			})
-			if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-				{SessionId: sid, Flows: []*trafficv1.Flow{flow}},
-			}}); err != nil {
-				t.Fatalf("open PushFlows: %v", err)
+			if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{flow}}); err != nil {
+				t.Fatalf("open sendBatch: %v", err)
 			}
 
 			for n, chunk := range []string{"c1!", "c2!", "c3!", "c4!", "c5!"} {
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(100+n), true)}},
-				}}); err != nil {
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(100+n), true)}}); err != nil {
 					t.Fatalf("client push %d: %v", n, err)
 				}
 			}
 			for n, chunk := range []string{"s1", "s2", "s3"} {
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(200+n), false)}},
-				}}); err != nil {
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(200+n), false)}}); err != nil {
 					t.Fatalf("server push %d: %v", n, err)
 				}
 			}
@@ -1166,14 +1093,12 @@ func TestPushedTCPBodiesPersistOnlyOnClose(t *testing.T) {
 				closedFlow := pushedTCP(flowID, "raw.test", "203.0.113.10:9000", map[string]string{
 					connOutcomeKey: "tcp_passthrough",
 				})
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Flows: []*trafficv1.Flow{closedFlow}, ClosedFlowIds: []string{flowID}},
-				}}); err != nil {
-					t.Fatalf("close PushFlows: %v", err)
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{closedFlow}, ClosedFlowIds: []string{flowID}}); err != nil {
+					t.Fatalf("close sendBatch: %v", err)
 				}
 			} else {
-				if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
-					t.Fatalf("CloseSession: %v", err)
+				if _, err := ing.finishCapture(sid); err != nil {
+					t.Fatalf("finishCapture: %v", err)
 				}
 			}
 
@@ -1238,23 +1163,11 @@ func TestPushedDecoderStateIsolatedAcrossSessions(t *testing.T) {
 	t.Cleanup(func() { _ = decoders.ReplaceRemote(nil) })
 
 	ctx := context.Background()
-	st, _ := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
 
-	hA, err := ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{Label: "A", Source: "mitmproxy", Shape: trafficv1.SourceShape_SOURCE_SHAPE_FLOWS})
-	if err != nil {
-		t.Fatal(err)
-	}
-	hB, err := ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{Label: "B", Source: "mitmproxy", Shape: trafficv1.SourceShape_SOURCE_SHAPE_FLOWS})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sidA, sidB := hA.GetSessionId(), hB.GetSessionId()
+	sidA, sidB := openPushed(t, ing), openPushed(t, ing)
+	pushedA, pushedB := ing.hub.runtime(sidA).pushed, ing.hub.runtime(sidB).pushed
 
 	const tcpID, wsID = "shared-tcp", "shared-ws"
 	newTCP := func() *trafficv1.Flow {
@@ -1267,20 +1180,20 @@ func TestPushedDecoderStateIsolatedAcrossSessions(t *testing.T) {
 			Metadata: map[string]string{tlsSNIKey: "fake.test"},
 		}
 	}
-	push := func(batch *trafficv1.FlowBatch) {
+	push := func(sid string, batch *trafficv1.FlowBatch) {
 		t.Helper()
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
-			t.Fatalf("PushFlows(%s): %v", batch.GetSessionId(), err)
+		if err := sendBatch(ctx, ing, sid, batch); err != nil {
+			t.Fatalf("sendBatch(%s): %v", sid, err)
 		}
 	}
 
-	push(&trafficv1.FlowBatch{SessionId: sidA, Flows: []*trafficv1.Flow{newTCP(), newWS()}})
-	push(&trafficv1.FlowBatch{SessionId: sidB, Flows: []*trafficv1.Flow{newTCP(), newWS()}})
-	push(&trafficv1.FlowBatch{SessionId: sidA, Messages: []*trafficv1.Message{
+	push(sidA, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{newTCP(), newWS()}})
+	push(sidB, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{newTCP(), newWS()}})
+	push(sidA, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{
 		pushPipelineMessage(tcpID, "binary", "A1", 10, true),
 		pushPipelineMessage(wsID, "binary", "WA1", 11, true),
 	}})
-	push(&trafficv1.FlowBatch{SessionId: sidB, Messages: []*trafficv1.Message{
+	push(sidB, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{
 		pushPipelineMessage(tcpID, "binary", "B1", 20, true),
 		pushPipelineMessage(wsID, "binary", "WB1", 21, true),
 	}})
@@ -1289,8 +1202,8 @@ func TestPushedDecoderStateIsolatedAcrossSessions(t *testing.T) {
 		t.Fatalf("opened sessions tcp=%d ws=%d, want 2/2", len(tcpSessions), len(wsSessions))
 	}
 
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sidA}); err != nil {
-		t.Fatalf("CloseSession(A): %v", err)
+	if _, err := ing.finishCapture(sidA); err != nil {
+		t.Fatalf("finishCapture(A): %v", err)
 	}
 	if tcpSessions[0].closed != 1 || wsSessions[0].closed != 1 {
 		t.Fatalf("session A decoder closes tcp=%d ws=%d, want 1/1", tcpSessions[0].closed, wsSessions[0].closed)
@@ -1299,18 +1212,20 @@ func TestPushedDecoderStateIsolatedAcrossSessions(t *testing.T) {
 		t.Fatalf("session B decoder closed prematurely: tcp=%d ws=%d", tcpSessions[1].closed, wsSessions[1].closed)
 	}
 
-	push(&trafficv1.FlowBatch{SessionId: sidB, Messages: []*trafficv1.Message{
+	push(sidB, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{
 		pushPipelineMessage(tcpID, "binary", "B2", 30, true),
 		pushPipelineMessage(wsID, "binary", "WB2", 31, true),
 	}})
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sidB}); err != nil {
-		t.Fatalf("CloseSession(B): %v", err)
+	if _, err := ing.finishCapture(sidB); err != nil {
+		t.Fatalf("finishCapture(B): %v", err)
 	}
 	if tcpSessions[1].closed != 1 || wsSessions[1].closed != 1 {
 		t.Fatalf("session B decoder closes tcp=%d ws=%d, want 1/1", tcpSessions[1].closed, wsSessions[1].closed)
 	}
-	if len(ing.tcpStates) != 0 || len(ing.wsStates) != 0 {
-		t.Fatalf("remaining states tcp=%d ws=%d, want 0/0", len(ing.tcpStates), len(ing.wsStates))
+	for _, pushed := range []*pushedRecording{pushedA, pushedB} {
+		if len(pushed.tcpStates) != 0 || len(pushed.wsStates) != 0 {
+			t.Fatalf("remaining states tcp=%d ws=%d, want 0/0", len(pushed.tcpStates), len(pushed.wsStates))
+		}
 	}
 
 	check := func(sid, flowID, wantBody string, wantMsgs []string) {
@@ -1343,13 +1258,9 @@ func TestPushedUDPFlowsDoNotReachWebSocketDecoders(t *testing.T) {
 	installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, sess, &meta, false)
 
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	obj, err := objstore.NewFSStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 
 	udpFlow := &trafficv1.Flow{
 		Id:          "udp-1",
@@ -1371,15 +1282,15 @@ func TestPushedUDPFlowsDoNotReachWebSocketDecoders(t *testing.T) {
 		HasMessages: true,
 	}
 
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{udpFlow, wsFlow}},
-		{SessionId: sid, Messages: []*trafficv1.Message{
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{udpFlow, wsFlow}},
+		{Messages: []*trafficv1.Message{
 			pushPipelineMessage(udpFlow.Id, "binary", "MAGIC!udp", 10, true),
 			pushPipelineMessage(wsFlow.Id, "binary", "MAGIC!ws", 20, true),
 		}},
-		{SessionId: sid, ClosedFlowIds: []string{udpFlow.Id, wsFlow.Id}},
-	}}); err != nil {
-		t.Fatalf("PushFlows: %v", err)
+		{ClosedFlowIds: []string{udpFlow.Id, wsFlow.Id}},
+	}); err != nil {
+		t.Fatalf("sendBatch: %v", err)
 	}
 
 	if len(sess.turns) != 1 || string(sess.turns[0].Data) != "MAGIC!ws" {
@@ -1417,13 +1328,9 @@ func TestPushedWSBodiesPersistOnlyOnClose(t *testing.T) {
 			installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, sess, &meta, false)
 
 			ctx := context.Background()
-			st, sid := queryTestStore(t)
-			defer st.Close()
-			obj, err := objstore.NewFSStore(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			ing := NewIngest(st, obj, "", newLiveHub(), true, false)
+			env := newPushErrorTestEnv(t)
+			ing, st := env.ing, env.st
+			sid := openPushed(t, ing)
 
 			const flowID = "ws-stream-prefixes"
 			flow := &trafficv1.Flow{
@@ -1436,25 +1343,19 @@ func TestPushedWSBodiesPersistOnlyOnClose(t *testing.T) {
 				DstAddr:     "203.0.113.10:443",
 				HasMessages: true,
 			}
-			if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-				{SessionId: sid, Flows: []*trafficv1.Flow{flow}},
-			}}); err != nil {
-				t.Fatalf("open PushFlows: %v", err)
+			if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{flow}}); err != nil {
+				t.Fatalf("open sendBatch: %v", err)
 			}
 
 			clientFrames := []string{"MAGIC!c1", "c2!", "c3!", "c4!"}
 			for n, chunk := range clientFrames {
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(100+n), true)}},
-				}}); err != nil {
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(100+n), true)}}); err != nil {
 					t.Fatalf("client push %d: %v", n, err)
 				}
 			}
 			serverFrames := []string{"s1", "s2", "s3"}
 			for n, chunk := range serverFrames {
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(200+n), false)}},
-				}}); err != nil {
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(flowID, "binary", chunk, int64(200+n), false)}}); err != nil {
 					t.Fatalf("server push %d: %v", n, err)
 				}
 			}
@@ -1486,14 +1387,12 @@ func TestPushedWSBodiesPersistOnlyOnClose(t *testing.T) {
 					DstAddr:     "203.0.113.10:443",
 					HasMessages: true,
 				}
-				if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-					{SessionId: sid, Flows: []*trafficv1.Flow{closedFlow}, ClosedFlowIds: []string{flowID}},
-				}}); err != nil {
-					t.Fatalf("close PushFlows: %v", err)
+				if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{closedFlow}, ClosedFlowIds: []string{flowID}}); err != nil {
+					t.Fatalf("close sendBatch: %v", err)
 				}
 			} else {
-				if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
-					t.Fatalf("CloseSession: %v", err)
+				if _, err := ing.finishCapture(sid); err != nil {
+					t.Fatalf("finishCapture: %v", err)
 				}
 			}
 
@@ -1527,9 +1426,9 @@ func TestPushedWSBodiesPersistOnlyOnClose(t *testing.T) {
 func TestPushedWSSourceErrorAndDecoderFailurePreservedOnce(t *testing.T) {
 	t.Run("source_error_then_decoder_close_error", func(t *testing.T) {
 		ctx := context.Background()
-		st, sid := queryTestStore(t)
-		defer st.Close()
-		ing := &Ingest{st: st, hub: newLiveHub()}
+		env := newPushErrorTestEnv(t)
+		ing, st := env.ing, env.st
+		sid := openPushed(t, ing)
 		sess := &pushedPipelineSession{closeErr: errors.New("close failed\nstack")}
 		var meta decoders.ConnMeta
 		installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, sess, &meta, true)
@@ -1539,11 +1438,11 @@ func TestPushedWSSourceErrorAndDecoderFailurePreservedOnce(t *testing.T) {
 			HasMessages: true, Error: "connection reset by peer",
 		}
 		for _, batch := range []*trafficv1.FlowBatch{
-			{SessionId: sid, Flows: []*trafficv1.Flow{pf}},
-			{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "text", "MAGIC!ok", 1, true)}},
-			{SessionId: sid, Flows: []*trafficv1.Flow{pf}, ClosedFlowIds: []string{pf.Id}},
+			{Flows: []*trafficv1.Flow{pf}},
+			{Messages: []*trafficv1.Message{pushPipelineMessage(pf.Id, "text", "MAGIC!ok", 1, true)}},
+			{Flows: []*trafficv1.Flow{pf}, ClosedFlowIds: []string{pf.Id}},
 		} {
-			if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
+			if err := sendBatch(ctx, ing, sid, batch); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1564,9 +1463,9 @@ func TestPushedWSSourceErrorAndDecoderFailurePreservedOnce(t *testing.T) {
 
 	t.Run("decoder_feed_error_then_source_error_on_close", func(t *testing.T) {
 		ctx := context.Background()
-		st, sid := queryTestStore(t)
-		defer st.Close()
-		ing := &Ingest{st: st, hub: newLiveHub()}
+		env := newPushErrorTestEnv(t)
+		ing, st := env.ing, env.st
+		sid := openPushed(t, ing)
 		sess := &pushedPipelineSession{failAt: 1}
 		var meta decoders.ConnMeta
 		installPushedPipeline(t, trafficv1.DecoderTransport_DECODER_TRANSPORT_WS, sess, &meta, true)
@@ -1580,12 +1479,12 @@ func TestPushedWSSourceErrorAndDecoderFailurePreservedOnce(t *testing.T) {
 			HasMessages: true, Error: "peer reset",
 		}
 		for _, batch := range []*trafficv1.FlowBatch{
-			{SessionId: sid, Flows: []*trafficv1.Flow{openFlow}},
-			{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(openFlow.Id, "text", "MAGIC!bad", 1, true)}},
-			{SessionId: sid, Messages: []*trafficv1.Message{pushPipelineMessage(openFlow.Id, "text", "after", 2, true)}},
-			{SessionId: sid, Flows: []*trafficv1.Flow{closedFlow}, ClosedFlowIds: []string{openFlow.Id}},
+			{Flows: []*trafficv1.Flow{openFlow}},
+			{Messages: []*trafficv1.Message{pushPipelineMessage(openFlow.Id, "text", "MAGIC!bad", 1, true)}},
+			{Messages: []*trafficv1.Message{pushPipelineMessage(openFlow.Id, "text", "after", 2, true)}},
+			{Flows: []*trafficv1.Flow{closedFlow}, ClosedFlowIds: []string{openFlow.Id}},
 		} {
-			if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{batch}}); err != nil {
+			if err := sendBatch(ctx, ing, sid, batch); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1603,51 +1502,38 @@ func TestPushedWSSourceErrorAndDecoderFailurePreservedOnce(t *testing.T) {
 
 func TestPersistPushedDecodersTargetsOnlyTouchedFlowsUntilFinalize(t *testing.T) {
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	ing := newPushErrorTestEnv(t).ing
+	sid := openPushed(t, ing)
+	pushed := ing.hub.runtime(sid).pushed
 
 	tcpIdle := pushedTCP("tcp-idle", "idle.test", "192.0.2.10:443", nil)
 	tcpActive := pushedTCP("tcp-active", "active.test", "192.0.2.11:443", nil)
 	wsIdle := &trafficv1.Flow{Id: "ws-idle", Protocol: "HTTP/1.1", Authority: "idle.test", Path: "/ws", HasMessages: true}
 	wsActive := &trafficv1.Flow{Id: "ws-active", Protocol: "HTTP/1.1", Authority: "active.test", Path: "/ws", HasMessages: true}
 
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{tcpIdle, tcpActive, wsIdle, wsActive}},
-	}}); err != nil {
+	if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{tcpIdle, tcpActive, wsIdle, wsActive}}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Mark idle flows dirty manually; a batch touching only tcpActive/wsActive must not
 	// scan or clear unrelated idle states.
-	ing.tcpDecMu.Lock()
-	ing.tcpStates[pushFlowKey{sid: sid, flowID: tcpIdle.Id}].dirty = true
-	ing.tcpDecMu.Unlock()
-	ing.wsDecMu.Lock()
-	ing.wsStates[pushFlowKey{sid: sid, flowID: wsIdle.Id}].dirty = true
-	ing.wsDecMu.Unlock()
+	pushed.tcpStates[tcpIdle.Id].dirty = true
+	pushed.wsStates[wsIdle.Id].dirty = true
 
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{
-			SessionId: sid,
-			Messages: []*trafficv1.Message{
-				pushPipelineMessage(tcpActive.Id, "binary", "ping", 10, true),
-				pushPipelineMessage(wsActive.Id, "text", "hello", 20, true),
-			},
-			ClosedFlowIds: []string{tcpActive.Id, wsActive.Id},
+	if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{
+		Messages: []*trafficv1.Message{
+			pushPipelineMessage(tcpActive.Id, "binary", "ping", 10, true),
+			pushPipelineMessage(wsActive.Id, "text", "hello", 20, true),
 		},
-	}}); err != nil {
+		ClosedFlowIds: []string{tcpActive.Id, wsActive.Id},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	ing.tcpDecMu.Lock()
-	_, activeTCPOk := ing.tcpStates[pushFlowKey{sid: sid, flowID: tcpActive.Id}]
-	idleTCPDirty := ing.tcpStates[pushFlowKey{sid: sid, flowID: tcpIdle.Id}].dirty
-	ing.tcpDecMu.Unlock()
-	ing.wsDecMu.Lock()
-	_, activeWSOk := ing.wsStates[pushFlowKey{sid: sid, flowID: wsActive.Id}]
-	idleWSDirty := ing.wsStates[pushFlowKey{sid: sid, flowID: wsIdle.Id}].dirty
-	ing.wsDecMu.Unlock()
+	_, activeTCPOk := pushed.tcpStates[tcpActive.Id]
+	idleTCPDirty := pushed.tcpStates[tcpIdle.Id].dirty
+	_, activeWSOk := pushed.wsStates[wsActive.Id]
+	idleWSDirty := pushed.wsStates[wsIdle.Id].dirty
 
 	if activeTCPOk || activeWSOk {
 		t.Fatalf("closed flows still present in maps: tcp=%v ws=%v", activeTCPOk, activeWSOk)
@@ -1657,15 +1543,11 @@ func TestPersistPushedDecodersTargetsOnlyTouchedFlowsUntilFinalize(t *testing.T)
 	}
 
 	// Session finalization detaches and closes remaining idle flows.
-	if err := closePushedDecoders(ctx, ing, sid, ing.pushAnalyses[sid]); err != nil {
+	if _, err := ing.finishCapture(sid); err != nil {
 		t.Fatal(err)
 	}
-	ing.tcpDecMu.Lock()
-	tcpLeft := len(ing.tcpStates)
-	ing.tcpDecMu.Unlock()
-	ing.wsDecMu.Lock()
-	wsLeft := len(ing.wsStates)
-	ing.wsDecMu.Unlock()
+	tcpLeft := len(pushed.tcpStates)
+	wsLeft := len(pushed.wsStates)
 	if tcpLeft != 0 || wsLeft != 0 {
 		t.Fatalf("finalize left states behind: tcp=%d ws=%d", tcpLeft, wsLeft)
 	}
@@ -1729,8 +1611,9 @@ func TestSlowDecoderDoesNotBlockUnrelatedSession(t *testing.T) {
 		for _, mode := range []string{"feed", "close"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				ctx := context.Background()
-				env := newPushErrorTestEnv(t, "sess-slow", "sess-raw")
+				env := newPushErrorTestEnv(t)
 				ing, st := env.ing, env.st
+				slowID, rawID := openPushed(t, ing), openPushed(t, ing)
 
 				started := make(chan struct{}, 1)
 				releaseCh := make(chan struct{})
@@ -1757,21 +1640,21 @@ func TestSlowDecoderDoesNotBlockUnrelatedSession(t *testing.T) {
 				slowFlow := tc.makeFlow("slow-flow", "slow.test")
 				rawFlow := tc.makeFlow("raw-flow", "raw.test")
 				slowBatches := []*trafficv1.FlowBatch{
-					{SessionId: "sess-slow", Flows: []*trafficv1.Flow{slowFlow}},
-					{SessionId: "sess-slow", Messages: []*trafficv1.Message{pushPipelineMessage(slowFlow.Id, "binary", "slow-msg", 10, true)}},
+					{Flows: []*trafficv1.Flow{slowFlow}},
+					{Messages: []*trafficv1.Message{pushPipelineMessage(slowFlow.Id, "binary", "slow-msg", 10, true)}},
 				}
 
 				blockedDone := make(chan error, 1)
 				if mode == "feed" {
 					go func() {
-						blockedDone <- ing.PushFlows(&fakePushStream{ctx: ctx, batches: slowBatches})
+						blockedDone <- sendBatches(ctx, ing, slowID, slowBatches)
 					}()
 				} else {
-					if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: slowBatches}); err != nil {
+					if err := sendBatches(ctx, ing, slowID, slowBatches); err != nil {
 						t.Fatalf("push slow session: %v", err)
 					}
 					go func() {
-						_, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: "sess-slow"})
+						_, err := ing.finishCapture(slowID)
 						blockedDone <- err
 					}()
 				}
@@ -1783,24 +1666,22 @@ func TestSlowDecoderDoesNotBlockUnrelatedSession(t *testing.T) {
 				}
 
 				if mode == "close" {
-					lateErr := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-						{SessionId: "sess-slow", Messages: []*trafficv1.Message{pushPipelineMessage(slowFlow.Id, "binary", "late", 15, true)}},
-					}})
+					lateErr := sendBatch(ctx, ing, slowID, &trafficv1.FlowBatch{Messages: []*trafficv1.Message{pushPipelineMessage(slowFlow.Id, "binary", "late", 15, true)}})
 					if status.Code(lateErr) != codes.FailedPrecondition {
-						t.Fatalf("late push during CloseSession = %v, want FailedPrecondition", lateErr)
+						t.Fatalf("late push during finishCapture = %v, want FailedPrecondition", lateErr)
 					}
 				}
 
 				rawDone := make(chan error, 1)
 				go func() {
-					if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-						{SessionId: "sess-raw", Flows: []*trafficv1.Flow{rawFlow}},
-						{SessionId: "sess-raw", Messages: []*trafficv1.Message{pushPipelineMessage(rawFlow.Id, "binary", "fast-raw", 20, true)}, ClosedFlowIds: []string{rawFlow.Id}},
-					}}); err != nil {
+					if err := sendBatches(ctx, ing, rawID, []*trafficv1.FlowBatch{
+						{Flows: []*trafficv1.Flow{rawFlow}},
+						{Messages: []*trafficv1.Message{pushPipelineMessage(rawFlow.Id, "binary", "fast-raw", 20, true)}, ClosedFlowIds: []string{rawFlow.Id}},
+					}); err != nil {
 						rawDone <- err
 						return
 					}
-					_, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: "sess-raw"})
+					_, err := ing.finishCapture(rawID)
 					rawDone <- err
 				}()
 
@@ -1813,7 +1694,7 @@ func TestSlowDecoderDoesNotBlockUnrelatedSession(t *testing.T) {
 					t.Fatalf("unrelated raw session blocked behind slow %s", mode)
 				}
 
-				msgs, err := st.ListMessages(ctx, "sess-raw", rawFlow.Id)
+				msgs, err := st.ListMessages(ctx, rawID, rawFlow.Id)
 				if err != nil || len(msgs) != 1 || string(msgs[0].GetPayload().GetInline()) != "fast-raw" {
 					t.Fatalf("raw session messages = %+v, err=%v", msgs, err)
 				}
@@ -1847,7 +1728,7 @@ func (s *cancelOnCloseSession) Close() error {
 	return nil
 }
 
-func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
+func TestForceCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		transport       trafficv1.DecoderTransport
@@ -1863,7 +1744,7 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 				return pushedTCP("cancel-tcp", "cancel.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "cancel.test"})
 			},
 			payload:         "hi",
-			wantBeforeClose: 0, // buffered until CloseSession because PeekBytes() == 6
+			wantBeforeClose: 0, // buffered until capture ends because PeekBytes() == 6
 			wantPayload:     "D:hi",
 		},
 		{
@@ -1879,8 +1760,9 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bg := context.Background()
-			env := newPushErrorTestEnv(t, "sess-cancel")
+			env := newPushErrorTestEnv(t)
 			ing, st := env.ing, env.st
+			sid := openPushed(t, ing)
 
 			closeCtx, cancelClose := context.WithCancel(bg)
 			defer cancelClose()
@@ -1891,7 +1773,7 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 				Transport: tc.transport,
 				Match: []*trafficv1.DecoderMatchRules{
 					{Host: []string{"cancel.test"}},
-					// Second prefix rule raises PeekBytes() so TCP holds the 2-byte frame until CloseSession.
+					// Second prefix rule raises PeekBytes() so TCP holds the 2-byte frame until capture ends.
 					{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("123456")}}},
 				},
 			}
@@ -1908,21 +1790,21 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 			})
 
 			flow := tc.makeFlow()
-			if err := ing.PushFlows(&fakePushStream{ctx: bg, batches: []*trafficv1.FlowBatch{
-				{SessionId: "sess-cancel", Flows: []*trafficv1.Flow{flow}},
-				{SessionId: "sess-cancel", Messages: []*trafficv1.Message{pushPipelineMessage(flow.Id, "binary", tc.payload, 10, true)}},
-			}}); err != nil {
+			if err := sendBatches(bg, ing, sid, []*trafficv1.FlowBatch{
+				{Flows: []*trafficv1.Flow{flow}},
+				{Messages: []*trafficv1.Message{pushPipelineMessage(flow.Id, "binary", tc.payload, 10, true)}},
+			}); err != nil {
 				t.Fatalf("push: %v", err)
 			}
 
-			beforeMsgs, err := st.ListMessages(bg, "sess-cancel", flow.Id)
+			beforeMsgs, err := st.ListMessages(bg, sid, flow.Id)
 			if err != nil || len(beforeMsgs) != tc.wantBeforeClose {
 				t.Fatalf("messages before close = %d (%+v), err=%v; want %d", len(beforeMsgs), beforeMsgs, err, tc.wantBeforeClose)
 			}
 
-			summary, err := ing.CloseSession(closeCtx, &trafficv1.CloseSessionRequest{SessionId: "sess-cancel"})
+			summary, err := ing.ForceCloseSession(closeCtx, &trafficv1.CloseSessionRequest{SessionId: sid})
 			if err != nil {
-				t.Fatalf("CloseSession with cancel during Close(): %v", err)
+				t.Fatalf("ForceCloseSession with cancel during Close(): %v", err)
 			}
 			if !canceled.Load() {
 				t.Fatal("decoder Close() did not run and cancel closeCtx")
@@ -1931,7 +1813,7 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 				t.Fatalf("returned status = %s, want CLOSED", summary.GetSession().GetStatus())
 			}
 
-			sess, err := st.GetSession(bg, "sess-cancel")
+			sess, err := st.GetSession(bg, sid)
 			if err != nil {
 				t.Fatalf("GetSession: %v", err)
 			}
@@ -1941,7 +1823,7 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 			if sess.GetFlowCount() != 1 {
 				t.Fatalf("stored flow_count = %d, want 1", sess.GetFlowCount())
 			}
-			msgs, err := st.ListMessages(bg, "sess-cancel", flow.Id)
+			msgs, err := st.ListMessages(bg, sid, flow.Id)
 			if err != nil || len(msgs) != 1 || string(msgs[0].GetPayload().GetInline()) != tc.wantPayload {
 				t.Fatalf("stored messages = %+v, err=%v; want [%q]", msgs, err, tc.wantPayload)
 			}
@@ -1949,7 +1831,7 @@ func TestCloseSessionCancelDuringDecoderCloseStillFinalizes(t *testing.T) {
 	}
 }
 
-func TestCloseSessionCanceledBeforeLookupPreservesStatus(t *testing.T) {
+func TestForceCloseSessionCanceledBeforeLookupPreservesStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		initial   trafficv1.SessionStatus
@@ -1962,15 +1844,7 @@ func TestCloseSessionCanceledBeforeLookupPreservesStatus(t *testing.T) {
 			bg := context.Background()
 			env := newPushErrorTestEnv(t)
 			ing, st := env.ing, env.st
-			handle, err := ing.OpenSession(bg, &trafficv1.OpenSessionRequest{
-				Label:  "precanceled",
-				Source: "mitmproxy",
-				Shape:  trafficv1.SourceShape_SOURCE_SHAPE_FLOWS,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			sid := handle.GetSessionId()
+			sid := openPushed(t, ing)
 			if tc.markFirst {
 				if err := st.FinishSession(bg, sid, tc.initial, 0); err != nil {
 					t.Fatal(err)
@@ -1980,9 +1854,9 @@ func TestCloseSessionCanceledBeforeLookupPreservesStatus(t *testing.T) {
 			canceledCtx, cancel := context.WithCancel(bg)
 			cancel()
 
-			_, err = ing.CloseSession(canceledCtx, &trafficv1.CloseSessionRequest{SessionId: sid})
+			_, err := ing.ForceCloseSession(canceledCtx, &trafficv1.CloseSessionRequest{SessionId: sid})
 			if status.Code(err) != codes.Canceled {
-				t.Fatalf("CloseSession with canceled ctx = %v (code %s), want Canceled", err, status.Code(err))
+				t.Fatalf("ForceCloseSession with canceled ctx = %v (code %s), want Canceled", err, status.Code(err))
 			}
 
 			sess, err := st.GetSession(bg, sid)

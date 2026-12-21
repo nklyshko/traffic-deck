@@ -2,7 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -13,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 )
 
@@ -21,59 +27,201 @@ import (
 // can end, and the events that say which happened, are what a live pane's correctness
 // rests on — a stream that ends quietly reads as a capture with no traffic.
 
-func TestLiveUploadOwnership(t *testing.T) {
+func TestStreamOwnership(t *testing.T) {
 	ctx := context.Background()
-	env := newPushErrorTestEnv(t)
-	handle, err := env.ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid := handle.GetSessionId()
-	begin := func() error {
-		return env.ing.UploadCapture(&fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{
-			{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{
-				SessionId: sid, Mode: trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE,
-			}}},
-		}})
-	}
-	defer env.hub.stop(sid)
-	if err := begin(); err != nil {
-		t.Fatal(err)
-	}
-	original := env.hub.get(sid)
-	defer original.stopDecode()
-	_, sub, cancel := original.subscribe()
-	defer cancel()
-	if err := begin(); status.Code(err) != codes.AlreadyExists || env.hub.get(sid) != original {
-		t.Fatalf("duplicate upload: %v, want AlreadyExists and original session", err)
-	}
-	batch := &trafficv1.CaptureChunk{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{SessionId: sid}}}
-	if err := env.ing.UploadCapture(&fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{batch, batch}}); status.Code(err) != codes.InvalidArgument || env.hub.get(sid) != original {
-		t.Fatalf("malformed batch upload: %v, want InvalidArgument and original session", err)
-	}
-	env.ing.beginFinalize(sid)
-	env.hub.drain(sid)
-	err = begin()
-	env.ing.endFinalize(sid)
-	if status.Code(err) != codes.Aborted || env.hub.get(sid) != original {
-		t.Fatalf("upload during close: %v, want Aborted and original session", err)
-	}
-	if _, err := env.ing.finalizeSession(ctx, sid); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case ev := <-sub.ch:
-		if ev.GetSessionEvent().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
-			t.Fatalf("unexpected terminal event: %v", ev)
+	synctest.Test(t, func(t *testing.T) {
+		env := newPushErrorTestEnv(t)
+		resume := make(chan struct{})
+		done := make(chan error, 1)
+		owner := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{captureBegin(trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE), captureEnd()}}
+		go func() { done <- env.ing.Capture(&pausedUpload{owner, resume}) }()
+		synctest.Wait()
+		sid := owner.opened.GetSessionId()
+		original := env.hub.get(sid)
+		_, sub, cancel := original.subscribe()
+		defer cancel()
+		other := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{captureBegin(trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE), captureBegin(trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE)}}
+		if err := env.ing.Capture(other); status.Code(err) != codes.InvalidArgument || other.opened.GetSessionId() == sid || env.hub.get(sid) != original {
+			t.Errorf("other stream = %v, sid = %s", err, other.opened.GetSessionId())
 		}
-	case <-time.After(time.Second):
-		t.Fatal("original subscriber never notified")
+		close(resume)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if owner.closed.GetSession().GetId() != sid || env.hub.get(sid) != nil {
+			t.Fatalf("session not finalized: %v", owner.closed)
+		}
+		if ev := <-sub.ch; ev.GetSessionEvent().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+			t.Fatalf("terminal event = %v", ev)
+		}
+		if _, ok := <-sub.ch; ok {
+			t.Fatal("extra event after close")
+		}
+	})
+}
+
+type pausedUpload struct {
+	*fakeUploadStream
+	resume chan struct{}
+}
+
+func (s *pausedUpload) Recv() (*trafficv1.CaptureRequest, error) {
+	if s.pos == 1 {
+		<-s.resume
 	}
-	if _, ok := <-sub.ch; ok {
-		t.Fatal("extra event after close")
+	return s.fakeUploadStream.Recv()
+}
+
+type pausedWriteStore struct {
+	objstore.Store
+	resume chan struct{}
+}
+
+func (s pausedWriteStore) WriteAt(key string, data []byte, offset int64) error {
+	if len(data) > 0 {
+		<-s.resume
 	}
-	if err := begin(); status.Code(err) != codes.FailedPrecondition || env.hub.get(sid) != nil {
-		t.Fatalf("upload after close: %v, want FailedPrecondition and no session", err)
+	return s.Store.WriteAt(key, data, offset)
+}
+
+func TestUploadCloseBarrier(t *testing.T) {
+	for _, mode := range []trafficv1.CaptureMode{trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE, trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE} {
+		for _, pause := range []string{"recv", "write"} {
+			t.Run(mode.String()+"/"+pause, func(t *testing.T) {
+				ctx := context.Background()
+				synctest.Test(t, func(t *testing.T) {
+					env := newPushErrorTestEnv(t)
+					resume := make(chan struct{})
+					stream := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{
+						captureBegin(mode),
+						{Msg: &trafficv1.CaptureRequest_Data{Data: &trafficv1.CaptureData{Kind: trafficv1.FileKind_FILE_KIND_KEYLOG, Payload: []byte("abc")}}},
+						{Msg: &trafficv1.CaptureRequest_End{End: &trafficv1.CaptureEnd{}}},
+					}}
+					uploaded := make(chan error, 1)
+					if pause == "recv" {
+						go func() { uploaded <- env.ing.Capture(&pausedUpload{stream, resume}) }()
+					} else {
+						env.ing.obj = pausedWriteStore{env.ing.obj, resume}
+						go func() { uploaded <- env.ing.Capture(stream) }()
+					}
+					synctest.Wait()
+					closed := make(chan error, 1)
+					go func() {
+						_, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: stream.opened.GetSessionId()})
+						closed <- err
+					}()
+					if pause == "write" {
+						waitStopping(env.hub.runtime(stream.opened.SessionId))
+					} else {
+						synctest.Wait()
+					}
+					if (len(closed) != 0) != (pause == "recv") || len(uploaded) != len(closed) {
+						t.Errorf("paused in %s: close completed=%v, upload completed=%v", pause, len(closed) != 0, len(uploaded) != 0)
+					}
+					close(resume)
+					if err := <-closed; err != nil {
+						t.Fatal(err)
+					}
+					want := int64(3)
+					code := codes.FailedPrecondition
+					if pause == "recv" {
+						want = 0
+					}
+					if err := <-uploaded; status.Code(err) != code {
+						t.Errorf("upload = %v, want %v", err, code)
+					}
+					sess, err := env.st.GetSession(ctx, stream.opened.GetSessionId())
+					if err != nil || sess.GetKeylogBytes() != uint64(want) || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+						t.Errorf("session = %v, %v; want CLOSED with %d bytes", sess, err, want)
+					}
+					fi, err := env.ing.obj.Stat(keylogKey(stream.opened.GetSessionId()))
+					if (err != nil && !errors.Is(err, fs.ErrNotExist)) || fi.Size != want {
+						t.Errorf("file = %v, %v; want %d bytes", fi, err, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+type fullUploadStore struct {
+	objstore.Store
+	failAt int64
+	resume chan struct{}
+}
+
+func (s fullUploadStore) WriteAt(key string, data []byte, offset int64) error {
+	if offset == s.failAt {
+		if s.resume != nil {
+			<-s.resume
+		}
+		return errors.New("disk full")
+	}
+	return s.Store.WriteAt(key, data, offset)
+}
+
+func TestUploadStorageFailure(t *testing.T) {
+	for _, scenario := range []string{"keylog creation", "first chunk", "later chunk", "force close"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			mode := trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE
+			if scenario == "keylog creation" || scenario == "later chunk" {
+				mode = trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE
+			}
+			synctest.Test(t, func(t *testing.T) {
+				env := newPushErrorTestEnv(t)
+				store := fullUploadStore{Store: env.ing.obj}
+				if scenario == "later chunk" || scenario == "force close" {
+					store.failAt = 3
+				}
+				if scenario == "force close" {
+					store.resume = make(chan struct{})
+				}
+				env.ing.obj = store
+				stream := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{
+					captureBegin(mode),
+				}}
+				for range 2 {
+					stream.chunks = append(stream.chunks, &trafficv1.CaptureRequest{Msg: &trafficv1.CaptureRequest_Data{Data: &trafficv1.CaptureData{Kind: trafficv1.FileKind_FILE_KIND_KEYLOG, Payload: []byte("abc")}}})
+				}
+				done := make(chan error, 1)
+				go func() { done <- env.ing.Capture(stream) }()
+				if store.resume != nil {
+					synctest.Wait()
+					closed := make(chan error, 1)
+					go func() {
+						_, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: stream.opened.GetSessionId()})
+						closed <- err
+					}()
+					waitStopping(env.hub.runtime(stream.opened.SessionId))
+					close(store.resume)
+					if err := <-closed; status.Code(err) != codes.Internal {
+						t.Errorf("force close = %v, want Internal", err)
+					}
+				}
+				if err := <-done; status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "disk full") {
+					t.Errorf("upload = %v, want disk full", err)
+				}
+				sessions, err := env.st.ListSessions(ctx, 2, 0)
+				if err != nil || len(sessions) != 1 {
+					t.Fatalf("sessions: %v %v", sessions, err)
+				}
+				sess := sessions[0]
+				if sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR || !strings.Contains(sess.GetMetadata()[ingestErrorKey], "disk full") {
+					t.Errorf("session = %v, %v; want ERROR with disk full", sess, err)
+				}
+				if store.failAt > 0 {
+					f, err := store.Open(keylogKey(stream.opened.GetSessionId()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+					if b, err := io.ReadAll(f); err != nil || string(b) != "abc" {
+						t.Errorf("committed bytes = %q, %v", b, err)
+					}
+				}
+			})
+		})
 	}
 }
 
@@ -82,8 +230,8 @@ type brokenUpload struct {
 	disconnect chan struct{}
 }
 
-func (s *brokenUpload) Recv() (*trafficv1.CaptureChunk, error) {
-	if s.pos == 0 {
+func (s *brokenUpload) Recv() (*trafficv1.CaptureRequest, error) {
+	if s.pos < len(s.chunks) {
 		return s.fakeUploadStream.Recv()
 	}
 	<-s.disconnect
@@ -91,53 +239,32 @@ func (s *brokenUpload) Recv() (*trafficv1.CaptureChunk, error) {
 }
 
 func TestLiveUploadRecovery(t *testing.T) {
-	for _, scenario := range []string{"duplicate", "close", "second Begin"} {
-		t.Run(scenario, func(t *testing.T) {
-			ctx := context.Background()
+	for _, race := range []bool{false, true} {
+		ctx := context.Background()
+		synctest.Test(t, func(t *testing.T) {
 			env := newPushErrorTestEnv(t)
-			handle, err := env.ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{Shape: trafficv1.SourceShape_SOURCE_SHAPE_PCAP})
-			if err != nil {
-				t.Fatal(err)
+			owner := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{captureBegin(trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE)}}
+			disconnect := make(chan struct{})
+			done := make(chan error, 1)
+			go func() { done <- env.ing.Capture(&brokenUpload{owner, disconnect}) }()
+			synctest.Wait()
+			sid := owner.opened.GetSessionId()
+			if race {
+				rt := env.hub.runtime(sid)
+				lookup := cancelOnLookupContext{ctx, sync.OnceFunc(func() { close(disconnect); waitStopping(rt) })}
+				if _, err := env.ing.finalizeSession(lookup, sid); status.Code(err) != codes.FailedPrecondition && status.Code(err) != codes.Aborted {
+					t.Fatal(err)
+				}
+			} else {
+				close(disconnect)
 			}
-			sid := handle.GetSessionId()
-			begin := &trafficv1.CaptureChunk{Msg: &trafficv1.CaptureChunk_Begin{Begin: &trafficv1.UploadBegin{
-				SessionId: sid, Mode: trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE,
-			}}}
-			synctest.Test(t, func(t *testing.T) {
-				defer env.hub.stop(sid)
-				owner := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureChunk{begin}}
-				if scenario == "second Begin" {
-					owner.chunks = append(owner.chunks, begin)
-					if err := env.ing.UploadCapture(owner); status.Code(err) != codes.InvalidArgument {
-						t.Errorf("second Begin = %v, want InvalidArgument", err)
-					}
-				} else {
-					disconnect := make(chan struct{})
-					done := make(chan error, 1)
-					go func() { done <- env.ing.UploadCapture(&brokenUpload{owner, disconnect}) }()
-					synctest.Wait()
-					// Break the owner while the competing RPC holds the guard for its catalog lookup.
-					lookup := cancelOnLookupContext{ctx, sync.OnceFunc(func() {
-						close(disconnect)
-						synctest.Wait()
-					})}
-					if scenario == "duplicate" {
-						err := env.ing.UploadCapture(&fakeUploadStream{ctx: lookup, chunks: []*trafficv1.CaptureChunk{begin}})
-						if status.Code(err) != codes.AlreadyExists {
-							t.Fatalf("duplicate = %v, want AlreadyExists", err)
-						}
-					} else if _, err := env.ing.finalizeSession(lookup, sid); err != nil {
-						t.Fatal(err)
-					}
-					if err := <-done; err != context.Canceled {
-						t.Fatalf("owner = %v, want canceled", err)
-					}
-				}
-				sess, err := env.st.GetSession(ctx, sid)
-				if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || env.hub.get(sid) != nil {
-					t.Fatalf("want CLOSED and removed from hub, got %v, %v", sess, err)
-				}
-			})
+			if err := <-done; err != context.Canceled {
+				t.Fatalf("owner = %v", err)
+			}
+			sess, err := env.st.GetSession(ctx, sid)
+			if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || env.hub.get(sid) != nil {
+				t.Fatalf("session = %v, %v", sess, err)
+			}
 		})
 	}
 }
@@ -148,12 +275,14 @@ func TestFinishNotifiesOnlyDrainedInstance(t *testing.T) {
 	original := hub.startPassive(sid)
 	_, sub, cancel := original.subscribe()
 	defer cancel()
-	drained := hub.drain(sid)
+	drained := hub.runtime(sid)
+	original.stopDecode()
 	// Simulate ID reuse even though normal upload registration now rejects it.
 	delete(hub.sessions, sid)
 	replacement := hub.startPassive(sid)
 	defer hub.stop(sid)
-	hub.finish(sid, drained, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+	original.finish(sid, trafficv1.SessionStatus_SESSION_STATUS_ERROR)
+	hub.remove(drained)
 	if hub.get(sid) != replacement || replacement.closed {
 		t.Fatal("finish affected replacement")
 	}
@@ -454,5 +583,55 @@ func TestFollowDeliversSingleAuthoritativeTerminalStatus(t *testing.T) {
 				t.Fatalf("session statuses = %v, want exactly 1 terminal event, got %d", got, terminalCount)
 			}
 		})
+	}
+}
+
+func (h *liveHub) attach(id string, ls *liveSession) {
+	s, _ := h.reserve(id)
+	s.mu.Lock()
+	s.phase = active
+	s.live = ls
+	s.mu.Unlock()
+}
+
+func (h *liveHub) startPassive(id string) *liveSession {
+	ls := newPassive()
+	h.attach(id, ls)
+	return ls
+}
+
+func (h *liveHub) stop(id string) *liveSession {
+	return h.stopWithStatus(id, trafficv1.SessionStatus_SESSION_STATUS_CLOSED)
+}
+
+func (h *liveHub) stopWithStatus(id string, st trafficv1.SessionStatus) *liveSession {
+	s := h.runtime(id)
+	if s == nil {
+		return nil
+	}
+	s.live.stopDecode()
+	s.live.finish(id, st)
+	h.remove(s)
+	return s.live
+}
+
+func (i *Ingest) finishCapture(id string) (*trafficv1.SessionSummary, error) {
+	s := i.hub.runtime(id)
+	if s == nil {
+		return nil, errCaptureClosed
+	}
+	return i.finish(s)
+}
+
+// A goroutine waiting on op is not durably blocked for synctest.Wait.
+func waitStopping(s *captureSession) {
+	for {
+		s.mu.Lock()
+		stopped := s.phase >= stopping
+		s.mu.Unlock()
+		if stopped {
+			return
+		}
+		runtime.Gosched()
 	}
 }

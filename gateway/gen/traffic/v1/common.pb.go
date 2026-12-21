@@ -21,9 +21,7 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// How a source delivers a capture — the one distinction the gateway must act on, and
-// the only thing it can't work out for itself at OpenSession (both shapes have zero
-// bytes stored at that point; afterwards a pcap's size tells them apart).
+// The gateway needs the shape at CaptureBegin, before any traffic arrives.
 //
 // Which *tool* produced a capture is not this enum's business: that is `source`, a free
 // string, because a closed enum cannot name a third-party module (ADR-0010).
@@ -34,7 +32,7 @@ const (
 	// Streams raw packets (+ a TLS key-log) for the gateway to decode: a browser, an
 	// Android app capture, an imported pcap.
 	SourceShape_SOURCE_SHAPE_PCAP SourceShape = 1
-	// Pushes flows it has already decoded (PushFlows): mitmproxy, a third-party module.
+	// Pushes flows it has already decoded (FlowBatch): mitmproxy, a third-party module.
 	// Such a session is live from the moment it opens — there is no pcap to decode.
 	SourceShape_SOURCE_SHAPE_FLOWS SourceShape = 2
 )
@@ -185,7 +183,7 @@ func (SessionStatus) EnumDescriptor() ([]byte, []int) {
 	return file_traffic_v1_common_proto_rawDescGZIP(), []int{2}
 }
 
-// A capture session: one pcap + key.log and the flows decoded from it.
+// A capture session may contain decoded packets or already-decoded flows.
 type Session struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -203,7 +201,7 @@ type Session struct {
 	FlowCount       uint32        `protobuf:"varint,9,opt,name=flow_count,json=flowCount,proto3" json:"flow_count,omitempty"`
 	// Free-text group label to organize sessions (a folder-like grouping); "" = ungrouped.
 	Group string `protobuf:"bytes,10,opt,name=group,proto3" json:"group,omitempty"`
-	// Opaque metadata the capture source supplied at OpenSession — verbatim key/value
+	// Opaque metadata the capture source supplied at CaptureBegin and CaptureEnd — verbatim key/value
 	// pairs the gateway stores and surfaces. A source can declare `viewer.columns`
 	// (comma-separated) to seed the viewer's default table columns; each name is a
 	// built-in flow field the viewer offers as an optional column ("conn", "stream" —
@@ -1155,7 +1153,7 @@ type Message struct {
 	FromClient   bool                   `protobuf:"varint,6,opt,name=from_client,json=fromClient,proto3" json:"from_client,omitempty"` // direction: true = client→server
 	Opcode       string                 `protobuf:"bytes,7,opt,name=opcode,proto3" json:"opcode,omitempty"`                            // text|binary|close|ping|pong|continuation
 	Payload      *Body                  `protobuf:"bytes,8,opt,name=payload,proto3" json:"payload,omitempty"`                          // inline (small) or object_ref (large)
-	Raw          *Body                  `protobuf:"bytes,9,opt,name=raw,proto3" json:"raw,omitempty"`                                  // original undecoded frame bytes, set when a custom decoder
+	Raw          *Body                  `protobuf:"bytes,9,opt,name=raw,proto3" json:"raw,omitempty"`                                  // optional original undecoded frame bytes, set when the custom
 	// Annotations, mirroring Flow — a WebSocket/TCP-parsed message is an annotatable record
 	// too (the annotation store is keyed on record_id, which is this message's id).
 	MarkColor string     `protobuf:"bytes,10,opt,name=mark_color,json=markColor,proto3" json:"mark_color,omitempty"`

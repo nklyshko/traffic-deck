@@ -32,11 +32,12 @@ type Options struct {
 }
 
 type FinalizeOptions struct {
-	SessionID  string
-	PcapPath   string
-	KeylogPath string // optional
-	TsharkPath string
-	Engine     string // "" means decode.EngineNative
+	SessionID      string
+	PcapPath       string
+	KeylogPath     string // optional
+	TsharkPath     string
+	Engine         string        // "" means decode.EngineNative
+	PersistTimeout time.Duration // Capture starts this budget after file processing.
 }
 
 type Result struct {
@@ -106,13 +107,18 @@ func failFinalize(ctx context.Context, st *store.Store, sessionID, step string, 
 // Finalize batch-decodes a session's already-stored pcap (+ optional key.log) with the
 // named engine (decode.EngineNative or deprecated decode.EngineTshark; "" = native),
 // persists the analysis + flows, and marks the session closed. Shared by the `import`
-// CLI and IngestService.CloseSession.
+// CLI and IngestService.Capture.
 func Finalize(ctx context.Context, st *store.Store, opts FinalizeOptions) (*Result, error) {
 	ds, err := decodeBatch(ctx, opts)
 	if err != nil {
 		return nil, failFinalize(ctx, st, opts.SessionID, "decode", 0, err)
 	}
 
+	if opts.PersistTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.PersistTimeout)
+		defer cancel()
+	}
 	analysisID := uuid.NewString()
 	if err := st.CreateAnalysis(ctx, store.NewAnalysis{
 		ID:            analysisID,

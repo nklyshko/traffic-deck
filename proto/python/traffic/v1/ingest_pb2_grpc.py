@@ -35,25 +35,10 @@ class IngestServiceStub(object):
         Args:
             channel: A grpc.Channel.
         """
-        self.OpenSession = channel.unary_unary(
-                '/traffic.v1.IngestService/OpenSession',
-                request_serializer=traffic_dot_v1_dot_ingest__pb2.OpenSessionRequest.SerializeToString,
-                response_deserializer=traffic_dot_v1_dot_ingest__pb2.SessionHandle.FromString,
-                _registered_method=True)
-        self.UploadCapture = channel.stream_unary(
-                '/traffic.v1.IngestService/UploadCapture',
-                request_serializer=traffic_dot_v1_dot_ingest__pb2.CaptureChunk.SerializeToString,
-                response_deserializer=traffic_dot_v1_dot_ingest__pb2.UploadAck.FromString,
-                _registered_method=True)
-        self.PushFlows = channel.stream_unary(
-                '/traffic.v1.IngestService/PushFlows',
-                request_serializer=traffic_dot_v1_dot_ingest__pb2.FlowBatch.SerializeToString,
-                response_deserializer=traffic_dot_v1_dot_ingest__pb2.PushAck.FromString,
-                _registered_method=True)
-        self.CloseSession = channel.unary_unary(
-                '/traffic.v1.IngestService/CloseSession',
-                request_serializer=traffic_dot_v1_dot_ingest__pb2.CloseSessionRequest.SerializeToString,
-                response_deserializer=traffic_dot_v1_dot_ingest__pb2.SessionSummary.FromString,
+        self.Capture = channel.stream_stream(
+                '/traffic.v1.IngestService/Capture',
+                request_serializer=traffic_dot_v1_dot_ingest__pb2.CaptureRequest.SerializeToString,
+                response_deserializer=traffic_dot_v1_dot_ingest__pb2.CaptureResponse.FromString,
                 _registered_method=True)
         self.ForceCloseSession = channel.unary_unary(
                 '/traffic.v1.IngestService/ForceCloseSession',
@@ -66,34 +51,16 @@ class IngestServiceServicer(object):
     """tools -> gateway. Capture upload and live flow push.
     """
 
-    def OpenSession(self, request, context):
-        """Missing associated documentation comment in .proto file."""
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def UploadCapture(self, request_iterator, context):
-        """Missing associated documentation comment in .proto file."""
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def PushFlows(self, request_iterator, context):
-        """Missing associated documentation comment in .proto file."""
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def CloseSession(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+    def Capture(self, request_iterator, context):
+        """One stream owns one session. Wait for opened before sending data (PCAP) or
+        batches (FLOWS). Half-close after end to receive closed. No resume.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ForceCloseSession(self, request, context):
-        """Force-close a session stuck open (e.g. a capture that died without sending
-        CloseSession): run the same finalization (decode/persist whatever was captured) and
-        mark it closed. Refused if the session is already finalized.
+        """Administrative finalization for an active or abandoned session.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -102,25 +69,10 @@ class IngestServiceServicer(object):
 
 def add_IngestServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
-            'OpenSession': grpc.unary_unary_rpc_method_handler(
-                    servicer.OpenSession,
-                    request_deserializer=traffic_dot_v1_dot_ingest__pb2.OpenSessionRequest.FromString,
-                    response_serializer=traffic_dot_v1_dot_ingest__pb2.SessionHandle.SerializeToString,
-            ),
-            'UploadCapture': grpc.stream_unary_rpc_method_handler(
-                    servicer.UploadCapture,
-                    request_deserializer=traffic_dot_v1_dot_ingest__pb2.CaptureChunk.FromString,
-                    response_serializer=traffic_dot_v1_dot_ingest__pb2.UploadAck.SerializeToString,
-            ),
-            'PushFlows': grpc.stream_unary_rpc_method_handler(
-                    servicer.PushFlows,
-                    request_deserializer=traffic_dot_v1_dot_ingest__pb2.FlowBatch.FromString,
-                    response_serializer=traffic_dot_v1_dot_ingest__pb2.PushAck.SerializeToString,
-            ),
-            'CloseSession': grpc.unary_unary_rpc_method_handler(
-                    servicer.CloseSession,
-                    request_deserializer=traffic_dot_v1_dot_ingest__pb2.CloseSessionRequest.FromString,
-                    response_serializer=traffic_dot_v1_dot_ingest__pb2.SessionSummary.SerializeToString,
+            'Capture': grpc.stream_stream_rpc_method_handler(
+                    servicer.Capture,
+                    request_deserializer=traffic_dot_v1_dot_ingest__pb2.CaptureRequest.FromString,
+                    response_serializer=traffic_dot_v1_dot_ingest__pb2.CaptureResponse.SerializeToString,
             ),
             'ForceCloseSession': grpc.unary_unary_rpc_method_handler(
                     servicer.ForceCloseSession,
@@ -140,7 +92,7 @@ class IngestService(object):
     """
 
     @staticmethod
-    def OpenSession(request,
+    def Capture(request_iterator,
             target,
             options=(),
             channel_credentials=None,
@@ -150,93 +102,12 @@ class IngestService(object):
             wait_for_ready=None,
             timeout=None,
             metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/traffic.v1.IngestService/OpenSession',
-            traffic_dot_v1_dot_ingest__pb2.OpenSessionRequest.SerializeToString,
-            traffic_dot_v1_dot_ingest__pb2.SessionHandle.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def UploadCapture(request_iterator,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.stream_unary(
+        return grpc.experimental.stream_stream(
             request_iterator,
             target,
-            '/traffic.v1.IngestService/UploadCapture',
-            traffic_dot_v1_dot_ingest__pb2.CaptureChunk.SerializeToString,
-            traffic_dot_v1_dot_ingest__pb2.UploadAck.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def PushFlows(request_iterator,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.stream_unary(
-            request_iterator,
-            target,
-            '/traffic.v1.IngestService/PushFlows',
-            traffic_dot_v1_dot_ingest__pb2.FlowBatch.SerializeToString,
-            traffic_dot_v1_dot_ingest__pb2.PushAck.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def CloseSession(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/traffic.v1.IngestService/CloseSession',
-            traffic_dot_v1_dot_ingest__pb2.CloseSessionRequest.SerializeToString,
-            traffic_dot_v1_dot_ingest__pb2.SessionSummary.FromString,
+            '/traffic.v1.IngestService/Capture',
+            traffic_dot_v1_dot_ingest__pb2.CaptureRequest.SerializeToString,
+            traffic_dot_v1_dot_ingest__pb2.CaptureResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -20,6 +22,177 @@ func openTestStore(t *testing.T) *Store {
 	}
 	t.Cleanup(st.Close)
 	return st
+}
+
+func TestSlowBundleStartupDoesNotBlockOtherSessions(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	if err := st.CreateSession(ctx, NewSession{ID: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAnalysis(ctx, NewAnalysis{ID: "analysis", SessionID: "active", Engine: "live"}); err != nil {
+		t.Fatal(err)
+	}
+	// A migration gives us a deterministic pause inside SQLite, before the new
+	// Session may be visible and without depending on filesystem timings.
+	if _, err := st.sessionDB(ctx, "starting"); err != nil {
+		t.Fatal(err)
+	}
+	st.closeSessionDB("starting")
+	entered, release := make(chan struct{}), make(chan struct{})
+	previous := sessionMigrations
+	sessionMigrations = append(previous, func(context.Context, *sql.Tx) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	defer func() { sessionMigrations = previous }()
+	created := make(chan error, 1)
+	go func() { created <- st.CreateSession(ctx, NewSession{ID: "starting"}) }()
+	select {
+	case <-entered:
+	case err := <-created:
+		t.Fatalf("startup skipped migration: %v", err)
+	}
+	defer func() {
+		close(release)
+		if err := <-created; err != nil {
+			t.Error(err)
+		}
+		if exists, err := st.SessionExists(ctx, "starting"); err != nil || !exists {
+			t.Errorf("after migration: exists=%v err=%v", exists, err)
+		}
+	}()
+	if exists, err := st.SessionExists(ctx, "starting"); err != nil || exists {
+		t.Fatalf("premature publication: exists=%v err=%v", exists, err)
+	}
+	written := make(chan error, 1)
+	go func() {
+		_, err := st.InsertFlows(ctx, "active", "analysis", []*decode.Flow{{ID: "one", Method: "GET"}})
+		if err == nil {
+			err = st.SetSessionLabel(ctx, "active", "updated")
+		}
+		if err == nil {
+			waitCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			if db, waitErr := st.sessionDB(waitCtx, "starting"); db != nil || waitErr != context.Canceled {
+				t.Errorf("canceled waiter: db=%v err=%v", db, waitErr)
+			}
+		}
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unrelated bundle or catalog write blocked behind startup")
+	}
+}
+
+func TestCreateSessionRollback(t *testing.T) {
+	ctx := context.Background()
+	for _, stage := range []string{"metadata", "bundle"} {
+		t.Run(stage, func(t *testing.T) {
+			st := openTestStore(t)
+			if stage == "metadata" {
+				if _, err := st.catalog.Exec(`CREATE TRIGGER fail_metadata BEFORE INSERT ON session_metadata
+					BEGIN SELECT RAISE(ABORT, 'metadata failed'); END`); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(filepath.Join(st.dataRoot, "sessions"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			ns := NewSession{ID: "test", Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN, Metadata: map[string]string{"key": "value"}}
+			if err := st.CreateSession(ctx, ns); err == nil {
+				t.Fatal("creation succeeded")
+			}
+			if _, err := st.GetSession(ctx, ns.ID); err != ErrNotFound {
+				t.Fatalf("lookup = %v, want ErrNotFound", err)
+			}
+			if stage == "metadata" {
+				if _, err := os.Stat(filepath.Join(st.dataRoot, "sessions", ns.ID)); !os.IsNotExist(err) {
+					t.Errorf("failed startup left a bundle: stat error = %v", err)
+				}
+				if st.sessions[ns.ID] != nil {
+					t.Error("failed startup retained a cached handle")
+				}
+			}
+			var n int
+			if err := st.catalog.QueryRow(`SELECT count(*) FROM session_metadata`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("metadata rows = %d, %v", n, err)
+			}
+		})
+	}
+}
+
+func TestCreateSessionRollbackPreservesExistingFiles(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	if _, err := st.catalog.Exec(`CREATE TRIGGER reject BEFORE INSERT ON sessions
+		BEGIN SELECT RAISE(ABORT, 'rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	// Import copies the recording before creating the catalog row.
+	dir := filepath.Join(st.dataRoot, "sessions", "import")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pcap := filepath.Join(dir, "capture.pcap")
+	if err := os.WriteFile(pcap, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSession(ctx, NewSession{ID: "import"}); err == nil {
+		t.Fatal("creation succeeded")
+	}
+	if data, err := os.ReadFile(pcap); err != nil || string(data) != "original" {
+		t.Fatalf("recording = %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "flows.sqlite")); !os.IsNotExist(err) {
+		t.Fatalf("new database survived rollback: stat error = %v", err)
+	}
+
+	db, err := st.sessionDB(ctx, "existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE preserved (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	st.closeSessionDB("existing")
+	if err := st.CreateSession(ctx, NewSession{ID: "existing"}); err == nil {
+		t.Fatal("creation succeeded")
+	}
+	db, err = st.sessionDB(ctx, "existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO preserved VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailOpenSessionWithoutReadableCount(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	const sid = "unreadable"
+	if err := st.CreateSession(ctx, NewSession{ID: sid, Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.catalog.Exec(`UPDATE sessions SET flow_count=7 WHERE id=?`, sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.sessions[sid].Exec(`ALTER TABLE flows RENAME TO unavailable`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FailOpenSession(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := st.GetSession(ctx, sid)
+	if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR || sess.GetFlowCount() != 7 {
+		t.Fatalf("session = %v, %v", sess, err)
+	}
 }
 
 func TestSessionFlowRoundTrip(t *testing.T) {

@@ -22,6 +22,11 @@ func (i *Ingest) verifyRecordedLive(ctx context.Context, sid string, ls *liveSes
 		return
 	}
 	ds, err := decode.Decode(ctx, i.tshark, pcapLocal, keylogPath)
+	// A canceled follow pass can return a partial dataset, not a valid comparison.
+	if ctx.Err() != nil {
+		log.Printf("verify %s: tshark verification stopped: %v", sid, ctx.Err())
+		return
+	}
 	if err != nil {
 		log.Printf("verify %s: tshark decode failed: %v", sid, err)
 		return

@@ -23,3 +23,4 @@ reasoning at the time. Format: Context → Decision → Consequences.
 | [0016](0016-python-decoder-host.md) | Protocol decoders are Python packages in a gateway-managed decoder host |
 | [0017](0017-frozen-install.md) | A frozen install lives in a self-contained prefix; the running binary picks its code *(versioning and dev home amended by 0016)* |
 | [0018](0018-web-viewer-bridge.md) | The web viewer is a separate binary that bridges HTTP to the gateway's gRPC |
+| [0019](0019-stream-owned-sessions.md) | Stream-owned Sessions and Session-local recording lifecycles |

@@ -84,7 +84,8 @@ func (r *requestLineScan) request(b []byte) nativeRecognition {
 				r.invalidMethod = true
 			}
 		}
-		if c < 0x20 || c > 0x7e {
+		// net/http accepts non-ASCII request targets even when split across packets.
+		if c < 0x20 || c == 0x7f {
 			r.nonPrintable = true
 		}
 	}

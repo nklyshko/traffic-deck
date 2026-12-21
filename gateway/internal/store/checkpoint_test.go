@@ -14,6 +14,11 @@ import (
 // TestFinishSessionCheckpointsWAL: a finalized bundle's write-ahead log is folded back in
 // rather than left beside it for the life of the process (one per session captured).
 func TestFinishSessionCheckpointsWAL(t *testing.T) {
+	t.Run("close", func(t *testing.T) { checkTerminalWAL(t, false) })
+	t.Run("failed lookup", func(t *testing.T) { checkTerminalWAL(t, true) })
+}
+
+func checkTerminalWAL(t *testing.T, failedLookup bool) {
 	ctx := context.Background()
 	root := t.TempDir()
 	st, err := Open(ctx, root)
@@ -23,7 +28,7 @@ func TestFinishSessionCheckpointsWAL(t *testing.T) {
 	defer st.Close()
 
 	sid := "s1"
-	if err := st.CreateSession(ctx, NewSession{ID: sid}); err != nil {
+	if err := st.CreateSession(ctx, NewSession{ID: sid, Status: trafficv1.SessionStatus_SESSION_STATUS_OPEN}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CreateAnalysis(ctx, NewAnalysis{ID: "a1", SessionID: sid, Engine: "live"}); err != nil {
@@ -53,7 +58,11 @@ func TestFinishSessionCheckpointsWAL(t *testing.T) {
 		t.Skip("WAL already empty; nothing to prove")
 	}
 
-	if err := st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, len(flows)); err != nil {
+	if failedLookup {
+		if _, err := st.FailOpenSession(ctx, sid); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, len(flows)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -69,6 +78,9 @@ func TestFinishSessionCheckpointsWAL(t *testing.T) {
 	n, err := st.CountFlows(ctx, sid)
 	if err != nil || n != len(flows) {
 		t.Fatalf("CountFlows after checkpoint = %d err=%v, want %d", n, err, len(flows))
+	}
+	if sess, err := st.GetSession(ctx, sid); err != nil || sess.GetFlowCount() != uint32(n) {
+		t.Fatalf("catalog count = %d, want %d: %v", sess.GetFlowCount(), n, err)
 	}
 	body, _, err := st.GetBodyBytes(ctx, sid, "f-7", true)
 	if err != nil || len(body) != 2048 {

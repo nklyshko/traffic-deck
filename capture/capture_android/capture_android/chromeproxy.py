@@ -14,7 +14,7 @@ when it is the device's debug app, which is what makes this work on a production
 binds loopback only and the device reaches it over `adb reverse`, so no port is exposed to
 the network and the same flags work on an emulator and on a USB-attached phone.
 
-The flows reach the gateway from mitmproxy's own addon (PushFlows), so this is a FLOWS
+The flows reach the gateway from mitmproxy's own addon (Capture), so this is a FLOWS
 session like every other mitmproxy capture: no pcap, no key.log, and a terminating proxy
 costs the real client fingerprint and the conn/stream columns. The Frida path keeps those —
 for apps whose TLS it can actually see.
@@ -287,7 +287,7 @@ def _drain(proc: subprocess.Popen, traffic: threading.Event) -> None:
 
 
 def _stop_mitmdump(proc: subprocess.Popen) -> None:
-    """Stop mitmdump and wait, so its addon's CloseSession has run by the time we return.
+    """Stop mitmdump and wait, so its addon can finish the Capture stream.
 
     The SIGINT goes to `proc` alone, never its group. proc is mitmdump itself when installed;
     from a checkout it is the `uv run` wrapper, which forwards exactly one SIGINT, whereas signalling the group delivers one directly *and*

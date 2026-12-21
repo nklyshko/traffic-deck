@@ -169,7 +169,11 @@ func TestLiveDecoderHTTPFirstWithSplitRequest(t *testing.T) {
 	d := pipelineDescriptor(trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP, 0)
 	d.Match[0].IpPrefix = []string{"192.0.2.44"}
 	installPipelineDecoder(t, d, func(decoders.ConnMeta) decoders.Session { opens++; return &pipelineSession{} })
-	for _, parts := range [][]string{{"GE", "T / HTTP/1.1\r\nHost: pipeline.test\r\n\r\n"}, {"PRI ", "* HTTP/2.0\r\n\r\nSM\r\n\r\n"}} {
+	for _, parts := range [][]string{
+		{"GE", "T / HTTP/1.1\r\nHost: pipeline.test\r\n\r\n"},
+		{"GET /café", " HTTP/1.1\r\nHost: pipeline.test\r\n\r\n"},
+		{"PRI ", "* HTTP/2.0\r\n\r\nSM\r\n\r\n"},
+	} {
 		var msgs []*Message
 		var failures []*UndecodedConn
 		s := pipelineStream(&msgs, &failures)

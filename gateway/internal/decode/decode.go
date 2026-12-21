@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Engine names for a batch decode of a stored pcap. EngineTshark orchestrates tshark
@@ -259,11 +260,18 @@ func tsharkArgs(input []string, keylogPath string, live bool) []string {
 	return args
 }
 
+func tsharkCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
+	// A helper inheriting stderr or follow output can outlive a killed verifier.
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
 // runTshark spawns tshark (PDML output) and feeds one stitcher record per HTTP PDU.
 // Packet-level (frame/ip/tcp/…) fields are merged into each PDU so the stitcher sees
 // a complete, per-frame-correct field map.
 func runTshark(ctx context.Context, tsharkPath string, args []string, stdin io.Reader, st *stitcher) error {
-	cmd := exec.CommandContext(ctx, tsharkPath, args...)
+	cmd := tsharkCommand(ctx, tsharkPath, args...)
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -277,6 +285,9 @@ func runTshark(ctx context.Context, tsharkPath string, args []string, stdin io.R
 		return fmt.Errorf("start tshark: %w", err)
 	}
 
+	// WaitDelay cannot unblock a caller reading StdoutPipe before Wait.
+	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
+	defer stop()
 	dec := xml.NewDecoder(bufio.NewReaderSize(stdout, 1<<20))
 	var meta layers    // packet-level fields, reset per <packet>
 	var cur layers     // current proto's target map (nil = ignore this proto)
@@ -288,6 +299,8 @@ func runTshark(ctx context.Context, tsharkPath string, args []string, stdin io.R
 			break
 		}
 		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 			return fmt.Errorf("parse tshark pdml: %w", err)
 		}
 		switch se := tok.(type) {
@@ -365,6 +378,12 @@ func Decode(ctx context.Context, tsharkPath, pcapPath, keylogPath string) (*Data
 	ds := &Dataset{Engine: EngineTshark, TLSKeyLogUsed: keylogPath != ""}
 	st := newStitcher(ds, nil)
 	if err := runTshark(ctx, tsharkPath, tsharkArgs([]string{"-r", pcapPath}, keylogPath, false), nil, st); err != nil {
+		// Partial PDML can already own decoder sessions even though no dataset survives.
+		for _, state := range st.wsStates {
+			if state.Sess != nil {
+				_ = state.Sess.Close()
+			}
+		}
 		return nil, err
 	}
 	st.finish() // bodies are complete now: undo their wire content-encoding

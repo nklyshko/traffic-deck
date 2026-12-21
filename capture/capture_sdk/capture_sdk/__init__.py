@@ -1,7 +1,7 @@
 """capture_sdk — shared library for the capture tools.
 
 Holds what more than one capture app needs and nothing tool-specific: the generated
-gRPC stubs ([proto][capture_sdk.proto]), the `UploadCapture` streaming helper
+gRPC stubs ([proto][capture_sdk.proto]), the `Capture` streaming helper
 ([upload][capture_sdk.upload]), the dumpcap + key-log capture engine
 ([livecapture][capture_sdk.livecapture]), the `CaptureSourceService` serve harness
 ([source][capture_sdk.source]), and interactive terminal prompts

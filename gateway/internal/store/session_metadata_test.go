@@ -9,7 +9,7 @@ import (
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 )
 
-// TestSessionMetadataRoundTrip checks that capture-source metadata supplied at OpenSession
+// TestSessionMetadataRoundTrip checks that capture-source metadata supplied at CaptureBegin
 // (e.g. viewer.columns) persists and is attached on GetSession and ListSessions.
 func TestSessionMetadataRoundTrip(t *testing.T) {
 	st := openTestStore(t)

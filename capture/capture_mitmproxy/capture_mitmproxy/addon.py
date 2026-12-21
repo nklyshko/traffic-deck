@@ -2,7 +2,7 @@
 
 Loaded into mitmproxy with `mitmdump -s addon.py` (the `trafficdeck-capture-mitmproxy` launcher
 does this). mitmproxy terminates TLS, so flows arrive fully decoded; this addon pushes
-them to the gateway's IngestService.PushFlows for live view + persistence — no pcap,
+them to the gateway's IngestService.Capture for live view + persistence — no pcap,
 no key.log (the supplied RECORD path).
 
 WireGuard mode is just `--mode wireguard`: same addon, the device routes traffic
@@ -13,6 +13,7 @@ Config via env (set by the launcher): GATEWAY_ADDR, CAPTURE_LABEL, CAPTURE_METAD
 
 from __future__ import annotations
 
+import asyncio
 import io
 import ipaddress
 import json
@@ -45,9 +46,19 @@ from capture_sdk.proto import ingest_pb2_grpc as ig
 # while staying above the gateway's 10s default per-RPC decoder timeout across
 # multiple decoder RPCs in one batch (match/open, feed, close) plus persistence.
 PUSH_TIMEOUT = 35.0
+# source.stop_capture escalates SIGINT to SIGKILL after ten seconds.
+SHUTDOWN_TIMEOUT = 5.0
+
 
 def _s(v) -> str:
-    return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+    # mitmproxy exposes arbitrary HTTP bytes as surrogateescaped text. Protobuf
+    # strings must be valid UTF-8, including fields derived from raw headers.
+    if isinstance(v, (bytes, bytearray)):
+        return v.decode("utf-8", "replace")
+    text = str(v)
+    if text.isascii():
+        return text
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def _host_port(host, port) -> str:
@@ -143,7 +154,7 @@ def _wire_encoding(msg) -> str:
     spelled-out absence.
     """
     enc = (msg.headers.get("content-encoding", "") or "").strip().lower()
-    return "" if enc == "identity" else enc
+    return "" if enc == "identity" else _s(enc)
 
 
 def _is_ip(host: str) -> bool:
@@ -239,14 +250,16 @@ def _socks_proxy(flow: http.HTTPFlow) -> cp.Proxy | None:
 def build_flow(flow: http.HTTPFlow, names: DnsNames | None = None) -> cp.Flow:
     """Translate a mitmproxy HTTPFlow into the gateway's proto Flow."""
     req, resp = flow.request, flow.response
-    path, _, query = (req.path or "/").partition("?")
+    path, _, query = _s(req.path or "/").partition("?")
     hostname = http_hostname(flow, names)
+    request_type = _s(req.headers.get("content-type", ""))
+    response_type = _s(resp.headers.get("content-type", "")) if resp else ""
 
     pf = cp.Flow(
         id=flow.id,
-        method=req.method or "",
-        scheme=req.scheme or "",
-        authority=hostname.name,
+        method=_s(req.method or ""),
+        scheme=_s(req.scheme or ""),
+        authority=_s(hostname.name),
         path=path,
         query=query,
         protocol=_norm_proto(req.http_version),
@@ -255,7 +268,8 @@ def build_flow(flow: http.HTTPFlow, names: DnsNames | None = None) -> cp.Flow:
         dst_addr=_peer(flow.server_conn.address),
         ts_unix_micros=int((req.timestamp_start or 0) * 1_000_000),
         tls_decrypted=(req.scheme == "https"),
-        user_agent=req.headers.get("user-agent", ""),
+        user_agent=_s(req.headers.get("user-agent", "")),
+        content_type=response_type or request_type,
         has_messages=_is_ws_upgrade(resp),
         connection_id=_conn_id(flow.client_conn),
     )
@@ -264,19 +278,16 @@ def build_flow(flow: http.HTTPFlow, names: DnsNames | None = None) -> cp.Flow:
     if resp:
         for k, v in resp.headers.fields:
             pf.response_headers.append(cp.Header(name=_s(k), value=_s(v)))
-        pf.content_type = resp.headers.get("content-type", "")
-    if not pf.content_type:
-        pf.content_type = req.headers.get("content-type", "")
 
     rbody, rcut = _content(req)
     pf.request_bytes = len(rbody)
     if rbody:
-        pf.request_body.CopyFrom(cp.Body(size=len(rbody), content_type=req.headers.get("content-type", ""),
+        pf.request_body.CopyFrom(cp.Body(size=len(rbody), content_type=request_type,
                                          inline=rbody, content_encoding=_wire_encoding(req)))
     if resp:
         sbody, scut = _content(resp)
         if sbody:
-            pf.response_body.CopyFrom(cp.Body(size=len(sbody), content_type=resp.headers.get("content-type", ""),
+            pf.response_body.CopyFrom(cp.Body(size=len(sbody), content_type=response_type,
                                               inline=sbody, content_encoding=_wire_encoding(resp)))
 
     # Forward any source-supplied metadata. Other addons (e.g. a scrape manager
@@ -496,7 +507,7 @@ class GatewayPusher:
         self.addr = os.environ.get("GATEWAY_ADDR", "127.0.0.1:7331")
         self.label = os.environ.get("CAPTURE_LABEL", "mitmproxy")
         # Metadata keys this source stashes on flows that the viewer should show as table
-        # columns by default (comma-separated); declared to the gateway at OpenSession.
+        # columns by default (comma-separated); declared to the gateway at Begin.
         self.viewer_columns = os.environ.get("VIEWER_COLUMNS", "")
         # Extra session metadata (a JSON object) from whoever launched us. Another module
         # driving this proxy — the Android browser capture — records what the capture
@@ -504,7 +515,13 @@ class GatewayPusher:
         # nothing beyond "mitmproxy".
         self.extra_metadata = os.environ.get("CAPTURE_METADATA", "")
         self._channel: grpc.aio.Channel | None = None
-        self._stub: ig.IngestServiceStub | None = None
+        self._call: grpc.aio.StreamStreamCall | None = None
+        self._writes = asyncio.Lock()
+        self._startup_done = asyncio.Event()
+        self._reader: asyncio.Task | None = None
+        self._closing: asyncio.Task | None = None
+        self._ending = False
+        self._failed = False
         self.session_id: str | None = None
         # Track TCP/UDP flow start timestamps so the end hook can compute duration.
         self._tcp_started: dict[str, float] = {}
@@ -521,14 +538,33 @@ class GatewayPusher:
         self._server_tls_errors: dict[str, tuple[tuple[str, int] | None, str]] = {}
 
     async def running(self) -> None:
-        if self.session_id is not None:
+        if self._channel is not None or self._closing or self._failed:
             return  # `running` can fire more than once
-        # Allow large messages: a captured download body can far exceed gRPC's 4 MiB default.
-        self._channel = grpc.aio.insecure_channel(self.addr, options=[
-            ("grpc.max_send_message_length", 256 * 1024 * 1024),
-            ("grpc.max_receive_message_length", 256 * 1024 * 1024),
-        ])
-        self._stub = ig.IngestServiceStub(self._channel)
+        try:
+            self._channel = grpc.aio.insecure_channel(self.addr, options=[
+                ("grpc.max_send_message_length", 256 * 1024 * 1024),
+                ("grpc.max_receive_message_length", 256 * 1024 * 1024),
+            ])
+            self._call = ig.IngestServiceStub(self._channel).Capture()
+            async with asyncio.timeout(SHUTDOWN_TIMEOUT):
+                await self._call.write(ip.CaptureRequest(begin=self._begin()))
+                reply = await self._call.read()
+            if reply is grpc.aio.EOF or not reply.opened.session_id:
+                raise RuntimeError("expected Opened")
+            self.session_id = reply.opened.session_id
+            self._reader = asyncio.create_task(self._observe())
+            log.info("gateway: session %s @ %s", self.session_id, self.addr)
+            # The source supervisor parses this line as readiness.
+            print(f"SESSION {self.session_id}", flush=True)
+        except asyncio.CancelledError:
+            self._fail("startup cancelled")
+            raise
+        except Exception as exc:
+            self._fail(exc)
+        finally:
+            self._startup_done.set()
+
+    def _begin(self) -> ip.CaptureBegin:
         # The proxy options this capture is running with, recorded on the session as every
         # other source records its own. ctx.options rather than the argv we were started
         # with: an option mitmproxy defaulted still shows up here.
@@ -545,32 +581,72 @@ class GatewayPusher:
         if self.viewer_columns:
             metadata[mk.VIEWER_COLUMNS] = self.viewer_columns
         metadata.update(_extra_metadata(self.extra_metadata))
-        handle = await self._stub.OpenSession(
-            ip.OpenSessionRequest(label=self.label, source="mitmproxy",
-                                  shape=cp.SOURCE_SHAPE_FLOWS, metadata=metadata)
-        )
-        self.session_id = handle.session_id
-        ctx.log.info(f"gateway: session {self.session_id} @ {self.addr}")
-        # A supervisor (serve-mode source) parses this line to learn the session id;
-        # harmless noise otherwise.
-        print(f"SESSION {self.session_id}", flush=True)
+        return ip.CaptureBegin(label=self.label, source="mitmproxy",
+                               shape=cp.SOURCE_SHAPE_FLOWS, metadata=metadata)
+
+    async def _observe(self) -> None:
+        # Keep reading even while idle: a failed stream must stop the proxy without
+        # waiting for the next hook, and a successful write isn't a persistence receipt.
+        try:
+            reply = await self._call.read()
+            if not self._ending or reply is grpc.aio.EOF or reply.closed.session.id != self.session_id:
+                raise RuntimeError("unexpected or missing Closed")
+            if reply.closed.session.status != cp.SESSION_STATUS_CLOSED:
+                raise RuntimeError("gateway did not finalize the session successfully")
+            if await self._call.read() is not grpc.aio.EOF:
+                raise RuntimeError("unexpected response after Closed")
+        except asyncio.CancelledError:
+            self._fail("stream cancelled")
+            raise
+        except Exception as exc:
+            self._fail(exc)
+
+    def _fail(self, reason) -> None:
+        if self._failed:
+            return
+        self._failed = True
+        self._startup_done.set()
+        log.error("gateway: incomplete capture %s (%s); check session for manual recovery",
+                  self.session_id or "during startup", str(reason)[:512] or type(reason).__name__)
+        if self._call is not None:
+            self._call.cancel()
+        ctx.master.shutdown()
+
+    async def _push_flow(self, flow: http.HTTPFlow | tcp.TCPFlow | udp.UDPFlow, *, closed=False) -> None:
+        if self._closing or self._failed:
+            return
+        try:
+            if isinstance(flow, http.HTTPFlow):
+                pf = build_flow(flow, self.names)
+            else:
+                pf = build_stream_flow(flow, self.names)
+                if closed:
+                    start = self._tcp_started.pop(flow.id, None)
+                    if start:
+                        pf.duration_micros = max(int((time.time() - start) * 1_000_000), 0)
+                    if flow.error and flow.error.msg:
+                        pf.error = _s(flow.error.msg)
+        except Exception as exc:
+            # mitmproxy continues dispatching Message hooks after a failed parent hook.
+            self._fail(exc)
+            return
+        await self._send(flows=[pf], closed_flow_ids=[flow.id] if closed else None)
 
     async def request(self, flow: http.HTTPFlow) -> None:
         # Push the flow as soon as the request is seen, so an in-flight request (no
         # response yet) shows up immediately with a live stopwatch. response()/error()
         # re-push the same flow id with the outcome (the gateway upserts by id).
         self._used.add(flow.client_conn.id)
-        await self._send(flows=[build_flow(flow, self.names)])
+        await self._push_flow(flow)
 
     async def response(self, flow: http.HTTPFlow) -> None:
-        await self._send(flows=[build_flow(flow, self.names)])
+        await self._push_flow(flow)
 
     async def error(self, flow: http.HTTPFlow) -> None:
         # Push request-only flows too (connection reset, upstream error, …).
         if isinstance(flow, http.HTTPFlow):
             self._used.add(flow.client_conn.id)
-            closed = [flow.id] if flow.websocket else None
-            await self._send(flows=[build_flow(flow, self.names)], closed_flow_ids=closed)
+            await self._push_flow(flow, closed=bool(flow.websocket))
 
     # --- DNS -------------------------------------------------------------------------
     # In WireGuard mode the device's resolver is mitmproxy itself, so every lookup passes
@@ -640,15 +716,15 @@ class GatewayPusher:
         await self._stream_message(flow)
 
     async def udp_end(self, flow: udp.UDPFlow) -> None:
-        await self._close_tcp_flow(flow)
+        await self._push_flow(flow, closed=True)
 
     async def udp_error(self, flow: udp.UDPFlow) -> None:
-        await self._close_tcp_flow(flow)
+        await self._push_flow(flow, closed=True)
 
     async def _start_stream(self, flow) -> None:
         self._used.add(flow.client_conn.id)
         self._tcp_started[flow.id] = flow.timestamp_start or 0
-        await self._send(flows=[build_stream_flow(flow, self.names)])
+        await self._push_flow(flow)
 
     async def _stream_message(self, flow) -> None:
         if not flow.messages:
@@ -676,27 +752,18 @@ class GatewayPusher:
     async def tcp_end(self, flow: tcp.TCPFlow) -> None:
         # The connection closed — re-push the flow with a duration so the viewer stops
         # the live stopwatch and marks it as done.
-        await self._close_tcp_flow(flow)
+        await self._push_flow(flow, closed=True)
 
     async def tcp_error(self, flow: tcp.TCPFlow) -> None:
         if flow.error and flow.error.msg:
             ctx.log.info(f"tcp error on {flow.id}: {flow.error.msg}")
-        await self._close_tcp_flow(flow)
+        await self._push_flow(flow, closed=True)
 
     async def websocket_end(self, flow: http.HTTPFlow) -> None:
         # WebSocket closed — re-push the parent flow so the viewer reflects the final state,
         # and signal the gateway to close any active decoder session for this connection.
         if flow.websocket:
-            await self._send(flows=[build_flow(flow, self.names)], closed_flow_ids=[flow.id])
-
-    async def _close_tcp_flow(self, flow) -> None:
-        start = self._tcp_started.pop(flow.id, None)
-        pf = build_stream_flow(flow, self.names)
-        if start:
-            pf.duration_micros = max(int((time.time() - start) * 1_000_000), 0)
-        if flow.error and flow.error.msg:
-            pf.error = _s(flow.error.msg)
-        await self._send(flows=[pf], closed_flow_ids=[flow.id])
+            await self._push_flow(flow, closed=True)
 
     def tls_clienthello(self, data) -> None:
         # For a SOCKS-intercepted connection the upstream socket is an already-open tunnel
@@ -733,34 +800,60 @@ class GatewayPusher:
             nextlayer.layer = SocksUpstreamLayer(nextlayer.context)
 
     async def _send(self, flows=None, messages=None, closed_flow_ids=None) -> None:
-        if self._stub is None or self.session_id is None:
+        if self._closing or self._failed:
             return
+        # Lock fairness preserves hook admission order without buffering a second copy
+        # of every waiting body. Hooks have already snapshotted the mutable flow.
         try:
-            call = self._stub.PushFlows(timeout=PUSH_TIMEOUT)
-            await call.write(ip.FlowBatch(
-                session_id=self.session_id,
-                flows=flows or [],
-                messages=messages or [],
-                closed_flow_ids=closed_flow_ids or [],
-            ))
-            await call.done_writing()
-            await call
-        except Exception as exc:  # noqa: BLE001 (never break the proxy on a push error)
-            ctx.log.warn(f"gateway push failed: {exc}")
+            async with self._writes:
+                # mitmproxy listens before running(). Keep the first hook ahead of
+                # later Messages even when Opened arrives between callbacks.
+                if not self.session_id:
+                    async with asyncio.timeout(SHUTDOWN_TIMEOUT):
+                        await self._startup_done.wait()
+                if self._failed or not self.session_id or self._call.done():
+                    return  # The reader reports the actual RPC status.
+                async with asyncio.timeout(PUSH_TIMEOUT):
+                    await self._call.write(ip.CaptureRequest(batch=ip.FlowBatch(
+                        flows=flows, messages=messages, closed_flow_ids=closed_flow_ids,
+                    )))
+        except asyncio.CancelledError:
+            # Losing even a waiting hook leaves a gap in the decoder's byte stream.
+            self._fail("push cancelled")
+            if asyncio.current_task().cancelling():
+                raise
+        except Exception as exc:
+            self._fail(exc)
 
-    def done(self) -> None:
-        # Shutdown: clear session_id first so teardown hooks (tcp_end, client_disconnected)
-        # cannot push late raw flows after CloseSession has already finalized decoders.
-        sid, self.session_id = self.session_id, None
-        if sid is None:
-            return
+    async def done(self) -> None:
+        if self._closing is None:
+            if self._channel is None:
+                self._startup_done.set()
+            self._closing = asyncio.create_task(self._finish())
+        await asyncio.shield(self._closing)
+
+    async def _finish(self) -> None:
         try:
-            with grpc.insecure_channel(self.addr) as ch:
-                ig.IngestServiceStub(ch).CloseSession(
-                    ip.CloseSessionRequest(session_id=sid), timeout=PUSH_TIMEOUT
-                )
-        except Exception:  # noqa: BLE001
-            pass
+            async with asyncio.timeout(SHUTDOWN_TIMEOUT):
+                async with self._writes:
+                    if not self._reader or self._failed:
+                        return
+                    await self._call.write(ip.CaptureRequest(end=ip.CaptureEnd()))
+                    self._ending = True
+                    await self._call.done_writing()
+                await asyncio.shield(self._reader)
+        except asyncio.CancelledError:
+            self._fail("shutdown cancelled")
+            if asyncio.current_task().cancelling():
+                raise
+        except Exception as exc:
+            self._fail(exc)
+        finally:
+            if self._reader:
+                self._reader.cancel()
+                await asyncio.gather(self._reader, return_exceptions=True)
+            if self._channel:
+                await self._channel.close()
 
 
 addons = [GatewayPusher()]

@@ -16,19 +16,19 @@ func TestPushedLiveBodyHandoff(t *testing.T) {
 		t.Run(transport.String(), func(t *testing.T) {
 			installPushedPipeline(t, transport, &pushedPipelineSession{buffer: true}, &decoders.ConnMeta{}, false)
 			ctx := context.Background()
-			st, sid := queryTestStore(t)
+			st, _ := queryTestStore(t)
 			defer st.Close()
 			hub := newLiveHub()
 			v := NewViewer(st, hub)
 			ing := NewIngest(st, nil, "", hub, true, false)
+			sid := openPushed(t, ing)
 			f := pushedTCP("live", "fake.test", "203.0.113.1:443", nil)
 			if transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_WS {
 				f.Protocol, f.HasMessages = "HTTP/1.1", true
 			}
 			push := func(batch *trafficv1.FlowBatch) {
 				t.Helper()
-				batch.SessionId = sid
-				if _, err := ing.pushBatch(ctx, batch); err != nil {
+				if err := sendBatch(ctx, ing, sid, batch); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -67,7 +67,8 @@ func TestPushedLiveBodyHandoff(t *testing.T) {
 			if _, _, err := st.GetBodyBytes(ctx, sid, f.Id, true); !errors.Is(err, store.ErrNotFound) {
 				t.Fatalf("body persisted before close: %v", err)
 			}
-			if ids := queryIDs(t, ctx, v, "~bs serverlatest"); len(ids) != 1 || ids[0] != f.Id {
+			ids, err := v.QueryFlows(ctx, &trafficv1.QueryFlowsRequest{SessionId: sid, Filter: "~bs serverlatest", Limit: 10})
+			if err != nil || len(ids.GetFlows()) != 1 || ids.Flows[0].Id != f.Id {
 				t.Fatalf("search matched %v", ids)
 			}
 			push(&trafficv1.FlowBatch{ClosedFlowIds: []string{f.Id}})

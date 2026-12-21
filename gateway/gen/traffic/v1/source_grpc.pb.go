@@ -41,7 +41,7 @@ const (
 // every request below carries the source name and empty means "your only/primary one".
 //
 // A source is also a *client* of IngestService: StartCapture below opens a session
-// (OpenSession) and streams into it (UploadCapture / PushFlows), then returns its id.
+// via Capture, then returns the id from opened.
 type CaptureSourceServiceClient interface {
 	// The capture options this source currently offers, given whatever the user has filled
 	// so far. Re-called as fields fill in (cascading): choosing the Chrome binary and
@@ -53,7 +53,7 @@ type CaptureSourceServiceClient interface {
 	StartCapture(ctx context.Context, in *StartCaptureRequest, opts ...grpc.CallOption) (*StartCaptureResponse, error)
 	// End the given session; a source that keeps a warm resource stays up (see keep_warm in
 	// ADR-0010) and returns to READY. Returns Empty — the source closes the session
-	// (CloseSession) but doesn't hold the Session; the gateway owns session state. Routed by
+	// (CaptureEnd and half-close) but doesn't hold the Session; the gateway owns session state. Routed by
 	// session id, so it needs no source name.
 	StopCapture(ctx context.Context, in *StopCaptureRequest, opts ...grpc.CallOption) (*Empty, error)
 	// Drop any warm resource (e.g. shut an emulator this source booted). A source with
@@ -138,7 +138,7 @@ func (c *captureSourceServiceClient) Status(ctx context.Context, in *StatusReque
 // every request below carries the source name and empty means "your only/primary one".
 //
 // A source is also a *client* of IngestService: StartCapture below opens a session
-// (OpenSession) and streams into it (UploadCapture / PushFlows), then returns its id.
+// via Capture, then returns the id from opened.
 type CaptureSourceServiceServer interface {
 	// The capture options this source currently offers, given whatever the user has filled
 	// so far. Re-called as fields fill in (cascading): choosing the Chrome binary and
@@ -150,7 +150,7 @@ type CaptureSourceServiceServer interface {
 	StartCapture(context.Context, *StartCaptureRequest) (*StartCaptureResponse, error)
 	// End the given session; a source that keeps a warm resource stays up (see keep_warm in
 	// ADR-0010) and returns to READY. Returns Empty — the source closes the session
-	// (CloseSession) but doesn't hold the Session; the gateway owns session state. Routed by
+	// (CaptureEnd and half-close) but doesn't hold the Session; the gateway owns session state. Routed by
 	// session id, so it needs no source name.
 	StopCapture(context.Context, *StopCaptureRequest) (*Empty, error)
 	// Drop any warm resource (e.g. shut an emulator this source booted). A source with

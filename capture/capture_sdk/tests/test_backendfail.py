@@ -8,10 +8,17 @@ explanation reaches the user instead of a terminal nobody is watching.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import subprocess
+import threading
 
+import grpc
 import pytest
 
+from capture_sdk.proto import common_pb2 as cp
+from capture_sdk.proto import ingest_pb2 as ip
+from capture_sdk.proto import ingest_pb2_grpc as ig
 from capture_sdk.livecapture import AlreadyRunning, CaptureBackendFailed, KeylogCapture
 
 
@@ -21,15 +28,16 @@ class _FakeIngest:
     def __init__(self) -> None:
         self.closed: list[str] = []
 
-    def OpenSession(self, _req):  # noqa: N802 — gRPC stub naming
-        return type("H", (), {"session_id": "sess-1", "max_chunk_bytes": 1 << 20})()
-
-    def CloseSession(self, req):  # noqa: N802
-        self.closed.append(req.session_id)
-        return None
-
-    def UploadCapture(self, _chunks):  # noqa: N802
-        return None
+    def Capture(self, chunks):
+        begin = next(chunks).begin
+        assert begin.shape == cp.SOURCE_SHAPE_PCAP
+        assert begin.mode == ip.CAPTURE_MODE_STREAMING_LIVE
+        assert begin.source == "test"
+        yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="sess-1", max_chunk_bytes=1024))
+        for frame in chunks:
+            if frame.HasField("end"):
+                self.closed.append("sess-1")
+        yield ip.CaptureResponse(closed=ip.SessionSummary(session={"id": "sess-1"}))
 
 
 class _FakeChannel:
@@ -104,9 +112,7 @@ def test_a_healthy_backend_is_not_refused(monkeypatch):
         assert sid == "sess-1"
         assert cap.launched, "the browser launches once the backend is recording"
     finally:
-        cap._stop.set()
-        cap._dump.kill()
-        cap._proc.kill()
+        cap.stop()
 
 
 def test_backend_stderr_is_echoed_on(monkeypatch, capfd):
@@ -152,6 +158,211 @@ def test_a_program_that_keeps_running_is_not_refused(monkeypatch):
     try:
         assert cap._proc.poll() is None
     finally:
+        cap.stop()
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_stream_failure_stops_capture(monkeypatch, startup):
+    cap = _Capture(["sleep", "30"])
+    ing = _wire(cap, monkeypatch)
+    failure = RuntimeError("upload rejected")
+    fail = threading.Event()
+    if startup:
+        fail.set()
+
+    def upload(chunks):
+        begin = next(chunks).begin
+        assert begin.shape == cp.SOURCE_SHAPE_PCAP
+        assert begin.mode == ip.CAPTURE_MODE_STREAMING_LIVE
+        assert begin.source == "test"
+        if not startup:
+            yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="sess-1", max_chunk_bytes=1024))
+        assert fail.wait(5)
+        raise failure
+
+    monkeypatch.setattr(ing, "Capture", upload)
+    with pytest.raises(RuntimeError) as caught:
+        cap.start()
+        assert not startup
+        external = threading.Event()
+        fail.set()
+        watchdog = threading.Timer(3, external.set)
+        watchdog.start()
+        try:
+            cap.wait(external)
+        finally:
+            watchdog.cancel()
+        assert not external.is_set()
+        cap.stop()
+    assert caught.value is failure
+    assert cap._chan.closed
+    if startup:
+        assert not cap.launched
+        return
+    with pytest.raises(RuntimeError) as repeated:
+        cap.stop()
+    assert repeated.value is failure
+    assert cap._proc.poll() is not None and cap._dump.poll() is not None
+    assert not cap._rt.is_alive() and not cap._kt.is_alive()
+
+
+def test_open_timeout_never_launches_target(monkeypatch):
+    cap = _Capture(["sleep", "30"])
+    ing = _wire(cap, monkeypatch)
+
+    def stalled(chunks):
+        next(chunks)
+        assert next(chunks).HasField("end")
+        yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="late", max_chunk_bytes=1))
+
+    monkeypatch.setattr(ing, "Capture", stalled)
+    monkeypatch.setattr("capture_sdk.upload._OPEN_TIMEOUT", 0.05)
+    with pytest.raises(TimeoutError, match="open"):
+        cap.start()
+    cap._ut.join(timeout=2)
+    assert not cap._ut.is_alive() and not cap.launched
+    assert cap._chan.closed and not Path(cap.keylog).parent.exists()
+
+
+def test_missing_summary_is_not_success(monkeypatch):
+    cap = _Capture(["sleep", "30"])
+    ing = _wire(cap, monkeypatch)
+
+    def upload(chunks):
+        next(chunks)
+        yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="sess-1", max_chunk_bytes=1024))
+        for _ in chunks:
+            pass
+
+    monkeypatch.setattr(ing, "Capture", upload)
+    cap.start()
+    with pytest.raises(RuntimeError, match="capture summary"):
+        cap.stop()
+    assert cap._dump.poll() is not None
+
+
+def test_failed_program_stop_releases_upload(monkeypatch):
+    cap = _Capture(["sleep", "30"])
+    _wire(cap, monkeypatch)
+    cap.start()
+    error = OSError("program termination failed")
+
+    def fail():
+        raise error
+
+    monkeypatch.setattr(cap._proc, "terminate", fail)
+    monkeypatch.setattr(cap._ut, "finish", lambda *_: pytest.fail("abort must not wait for a summary"))
+    try:
+        for _ in range(2):
+            with pytest.raises(OSError) as exc:
+                cap.stop()
+            assert exc.value is error
+        assert cap._chan.closed and cap._stop.is_set()
+        assert cap._dump.poll() is not None
+        assert not Path(cap.keylog).parent.exists()
+        cap._ut.join(timeout=2)
+        assert not cap._ut.is_alive()
+    finally:
+        for proc in (cap._proc, cap._dump):
+            proc.kill()
+            proc.wait(timeout=2)
         cap._stop.set()
-        cap._dump.kill()
-        cap._proc.kill()
+        if cap._ut.is_alive():
+            cap._q.put(ip.CaptureEnd())
+
+
+def test_stop_timeout_survives_late_summary(monkeypatch):
+    cap = _Capture(["sleep", "30"])
+    ing = _wire(cap, monkeypatch)
+    release = threading.Event()
+    capture = ing.Capture
+
+    def delayed(chunks):
+        responses = capture(chunks)
+        yield next(responses)
+        assert release.wait(5)
+        yield from responses
+
+    monkeypatch.setattr(ing, "Capture", delayed)
+    cap.start()
+    monkeypatch.setattr(cap._ut._drained, "wait", lambda timeout: False)
+    try:
+        with pytest.raises(TimeoutError) as first:
+            cap.stop()
+        with pytest.raises(TimeoutError) as pending:
+            cap.stop()
+        assert pending.value is first.value
+    finally:
+        release.set()
+        cap._ut.join(timeout=3)
+    assert cap._ut.summary is not None
+    with pytest.raises(TimeoutError) as late:
+        cap.stop()
+    assert late.value is first.value
+    assert ing.closed == ["sess-1"] and cap._q.empty()
+
+
+@pytest.mark.parametrize("stall", ["summary", "status"])
+def test_cancel_finalization_releases_concurrent_stops(stall):
+    waiting, cancelled = threading.Event(), threading.Event()
+
+    class Gateway(ig.IngestServiceServicer):
+        def Capture(self, requests, context):
+            next(requests)
+            yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="s", max_chunk_bytes=1024))
+            assert list(requests)[-1].HasField("end")
+            context.add_callback(cancelled.set)
+            if stall == "status":
+                yield ip.CaptureResponse(closed=ip.SessionSummary(session={"id": "s"}))
+            waiting.set()
+            cancelled.wait(5)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        server = grpc.server(pool)
+        ig.add_IngestServiceServicer_to_server(Gateway(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            cap = _Capture(["sleep", "30"])
+            cap.gateway = f"127.0.0.1:{port}"
+            cap.start()
+            first = pool.submit(cap.stop)
+            assert waiting.wait(3)
+            second = pool.submit(cap.stop)
+            cap.cancel_finalization()
+            assert cancelled.wait(2)
+            error = first.exception(timeout=2)
+            assert isinstance(error, grpc.RpcError) and error.code() == grpc.StatusCode.CANCELLED
+            assert second.exception(timeout=2) is error
+            with pytest.raises(grpc.RpcError) as repeated:
+                cap.stop()
+            assert repeated.value is error
+        finally:
+            server.stop(None).wait()
+
+
+def test_concurrent_stop_shares_one_summary(monkeypatch):
+    cap = _Capture(["sleep", "30"])
+    ing = _wire(cap, monkeypatch)
+    cap.start()
+    draining = threading.Event()
+    release = threading.Event()
+    finish = cap._ut.finish
+
+    def paused(metadata):
+        draining.set()
+        assert release.wait(5)
+        return finish(metadata)
+
+    monkeypatch.setattr(cap._ut, "finish", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cap.stop)
+        assert draining.wait(3)
+        second = pool.submit(cap.stop)
+        release.set()
+        summary = first.result(timeout=3)
+        assert summary.session.id == "sess-1"
+        assert second.result(timeout=3) is summary
+    cap.cancel_finalization()
+    assert cap.stop() is summary
+    assert ing.closed == ["sess-1"] and cap._q.empty()

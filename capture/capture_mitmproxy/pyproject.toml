@@ -1,7 +1,7 @@
 [project]
 name = "trafficdeck-capture-mitmproxy"
 version = "0.0.0"
-description = "mitmproxy capture agent → the TrafficDeck gateway (PushFlows; any device, incl. WireGuard)"
+description = "mitmproxy capture agent → the TrafficDeck gateway (FLOWS; any device, incl. WireGuard)"
 requires-python = ">=3.12"
 dependencies = [
     "trafficdeck-capture-sdk",

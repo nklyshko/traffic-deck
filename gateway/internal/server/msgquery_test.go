@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -267,6 +269,100 @@ func TestStreamMessagesSendsHintsFirst(t *testing.T) {
 	// ...and the stray `&` really was matched as a payload regex, as the hint says.
 	if got := s.added(); len(got) != 0 {
 		t.Errorf("frames = %v, want none: no payload holds a literal `&`", got)
+	}
+}
+
+func TestStreamMessagesDeliversAuthoritativeTerminalStatus(t *testing.T) {
+	for _, want := range []trafficv1.SessionStatus{
+		trafficv1.SessionStatus_SESSION_STATUS_CLOSED,
+		trafficv1.SessionStatus_SESSION_STATUS_ERROR,
+	} {
+		t.Run(want.String(), func(t *testing.T) {
+			env := newPushErrorTestEnv(t)
+			sid := openPushed(t, env.ing)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := sendBatch(ctx, env.ing, sid, &trafficv1.FlowBatch{
+				Flows: []*trafficv1.Flow{{Id: "f", Protocol: "HTTP/1.1", HasMessages: true}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ls := env.hub.get(sid)
+			s := &collectMsgStream{ctx: ctx}
+			done := make(chan error, 1)
+			go func() {
+				done <- NewViewer(env.st, env.hub).StreamMessages(&trafficv1.StreamMessagesRequest{
+					SessionId: sid, FlowId: "f", Follow: true}, s)
+			}()
+			waitFor(t, func() bool {
+				ls.mu.Lock()
+				defer ls.mu.Unlock()
+				return len(ls.msgSubs) > 0
+			})
+			owner := env.hub.runtime(sid)
+			if want == trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+				owner.op.Lock()
+				owner.writeErr = errors.New("required write failed")
+				owner.op.Unlock()
+			}
+			_, err := env.ing.finish(owner)
+			if want == trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+				if status.Code(err) != codes.Internal {
+					t.Fatalf("finish = %v, want Internal", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("StreamMessages waited for caller cancellation after finalization")
+			}
+			sess, err := env.st.GetSession(ctx, sid)
+			if err != nil || sess.GetStatus() != want {
+				t.Fatalf("catalog = %v, err = %v, want %v", sess, err, want)
+			}
+			if len(s.events) != 1 || s.events[0].GetSessionEvent().GetSessionId() != sid ||
+				s.events[0].GetSessionEvent().GetStatus() != sess.GetStatus() {
+				t.Fatalf("events = %v, want one terminal event matching catalog %v", s.events, sess.GetStatus())
+			}
+		})
+	}
+}
+
+func TestStreamMessagesFinishedLiveInstanceBackfillsAndCompletes(t *testing.T) {
+	for _, want := range []trafficv1.SessionStatus{
+		trafficv1.SessionStatus_SESSION_STATUS_CLOSED,
+		trafficv1.SessionStatus_SESSION_STATUS_ERROR,
+	} {
+		t.Run(want.String(), func(t *testing.T) {
+			st, sid, fid := msgFixture(t)
+			hub := newLiveHub()
+			ls := hub.startPassive(sid)
+			if err := st.FinishSession(context.Background(), sid, want, 0); err != nil {
+				t.Fatal(err)
+			}
+			// A Viewer can retain the live instance between terminal publication and unregister.
+			ls.finish(sid, want)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			s := &collectMsgStream{ctx: ctx}
+			if err := NewViewer(st, hub).StreamMessages(&trafficv1.StreamMessagesRequest{
+				SessionId: sid, FlowId: fid, Follow: true}, s); err != nil {
+				t.Fatal(err)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("StreamMessages waited for caller cancellation on a finished live instance")
+			}
+			if got := s.added(); !equalStrings(got, []string{"m1", "m2", "m3"}) {
+				t.Fatalf("backfill = %v, want [m1 m2 m3]", got)
+			}
+			if len(s.events) != 4 || s.events[3].GetSessionEvent().GetSessionId() != sid ||
+				s.events[3].GetSessionEvent().GetStatus() != want {
+				t.Fatalf("events = %v, want backfill then one terminal %v", s.events, want)
+			}
+		})
 	}
 }
 

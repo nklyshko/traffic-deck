@@ -162,7 +162,7 @@ Useful flags / env:
 ## D) mitmproxy (any device, incl. WireGuard)
 
 Runs `mitmdump` with an addon that streams **already-decoded** flows to the gateway
-(`PushFlows`) — no pcap/keylog, since mitmproxy terminates TLS. Unlike the Chrome path
+(`Capture` with shape `FLOWS`) — no pcap/keylog, since mitmproxy terminates TLS. Unlike the Chrome path
 this is an active **MITM**: the device must trust mitmproxy's CA (visit `mitm.it` once
 connected, or install `~/.mitmproxy/mitmproxy-ca-cert.*`); cert-pinned apps still need
 a Frida bypass.
@@ -298,7 +298,7 @@ is no host address to discover (`10.0.2.2` vs a LAN IP), and the same flags work
 emulator and on a USB-attached phone. The browser is restarted onto
 `/data/local/tmp/chrome-command-line`, which `adb shell` can write **unrooted** —
 `/data/local/tmp` belongs to the shell user. Flows reach the gateway from mitmproxy's own
-addon (`PushFlows`), so this is a FLOWS session recording `android.package`/`android.method`
+addon via `Capture`, so this is a FLOWS session recording `android.package`/`android.method`
 in its metadata.
 
 Both the flags file and the `adb reverse` are removed when the capture ends, including when
@@ -362,7 +362,7 @@ Chrome-family browser shares.
 So the source keeps watching. Chrome passes the resolved `--user-data-dir` down to every
 child, so its own network process is identifiable in `ps` by the profile this capture
 launched against — and that is unambiguous only because the source refuses to capture a
-profile something is already running on. The pids it finds are reported at `CloseSession`,
+profile something is already running on. The pids it finds are reported at `CaptureEnd`,
 and the gateway prunes the stored pcap to exactly them.
 
 Broad in the kernel, exact at the end. A pid-only kernel filter would be exact too, but it

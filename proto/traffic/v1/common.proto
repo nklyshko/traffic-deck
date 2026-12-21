@@ -2,9 +2,7 @@ syntax = "proto3";
 
 package traffic.v1;
 
-// How a source delivers a capture — the one distinction the gateway must act on, and
-// the only thing it can't work out for itself at OpenSession (both shapes have zero
-// bytes stored at that point; afterwards a pcap's size tells them apart).
+// The gateway needs the shape at CaptureBegin, before any traffic arrives.
 //
 // Which *tool* produced a capture is not this enum's business: that is `source`, a free
 // string, because a closed enum cannot name a third-party module (ADR-0010).
@@ -13,7 +11,7 @@ enum SourceShape {
   // Streams raw packets (+ a TLS key-log) for the gateway to decode: a browser, an
   // Android app capture, an imported pcap.
   SOURCE_SHAPE_PCAP = 1;
-  // Pushes flows it has already decoded (PushFlows): mitmproxy, a third-party module.
+  // Pushes flows it has already decoded (FlowBatch): mitmproxy, a third-party module.
   // Such a session is live from the moment it opens — there is no pcap to decode.
   SOURCE_SHAPE_FLOWS = 2;
 }
@@ -33,7 +31,7 @@ enum SessionStatus {
   SESSION_STATUS_ERROR = 4;
 }
 
-// A capture session: one pcap + key.log and the flows decoded from it.
+// A capture session may contain decoded packets or already-decoded flows.
 message Session {
   string id = 1;
   string label = 2;
@@ -51,7 +49,7 @@ message Session {
   // Free-text group label to organize sessions (a folder-like grouping); "" = ungrouped.
   string group = 10;
 
-  // Opaque metadata the capture source supplied at OpenSession — verbatim key/value
+  // Opaque metadata the capture source supplied at CaptureBegin and CaptureEnd — verbatim key/value
   // pairs the gateway stores and surfaces. A source can declare `viewer.columns`
   // (comma-separated) to seed the viewer's default table columns; each name is a
   // built-in flow field the viewer offers as an optional column ("conn", "stream" —

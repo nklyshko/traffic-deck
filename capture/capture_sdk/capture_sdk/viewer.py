@@ -1,4 +1,4 @@
-"""Viewer hints a capture tool declares to the gateway at OpenSession.
+"""Viewer hints a capture tool declares to the gateway at CaptureBegin.
 
 These ride along as opaque session metadata: the gateway stores and forwards them
 verbatim, and only the TUI interprets them.

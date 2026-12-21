@@ -39,7 +39,7 @@ func TestGetLiveRecordAnnotations(t *testing.T) {
 		subs:    map[int]*flowSub{},
 		msgSubs: map[int]chan *trafficv1.Message{},
 	}
-	hub.sessions[sid] = ls
+	hub.attach(sid, ls)
 
 	fid := uuid.NewString()
 	ls.publish(&trafficv1.Flow{Id: fid, Authority: "example.com", Method: "GET"}, true)

@@ -16,7 +16,7 @@ func (s carrierTestSession) Feed(turn decoders.Turn, _ string) ([]decoders.Messa
 }
 func (carrierTestSession) Close() error { return nil }
 
-func TestPushFlowsRoutesSameNameRegistrationsByTransport(t *testing.T) {
+func TestPushedRoutesSameNameRegistrationsByTransport(t *testing.T) {
 	var registrations []decoders.RemoteRegistration
 	for transport, carrier := range map[trafficv1.DecoderTransport]string{
 		trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP: "tcp",
@@ -36,18 +36,18 @@ func TestPushFlowsRoutesSameNameRegistrationsByTransport(t *testing.T) {
 	restore := decoders.OnlyDecoder("shared")
 	defer restore()
 	ctx := context.Background()
-	st, sid := queryTestStore(t)
-	defer st.Close()
-	ing := &Ingest{st: st, hub: newLiveHub()}
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	tcp := pushedTCP("tcp", "shared.test", "192.0.2.44:443", map[string]string{tlsSNIKey: "shared.test"})
 	ws := &trafficv1.Flow{Id: "ws", Protocol: "HTTP/1.1", Authority: "shared.test", HasMessages: true}
-	if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{tcp, ws}},
-		{SessionId: sid, Messages: []*trafficv1.Message{
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{tcp, ws}},
+		{Messages: []*trafficv1.Message{
 			pushPipelineMessage("tcp", "binary", "MAGIC!payload", 10, true),
 			pushPipelineMessage("ws", "binary", "MAGIC!payload", 20, true),
 		}},
-	}}); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	for _, carrier := range []string{"tcp", "ws"} {

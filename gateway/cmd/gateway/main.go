@@ -39,8 +39,8 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlsfp"
 )
 
-// shutdownTimeout bounds the whole teardown. Quitting the viewer must not be able to hang
-// on something that will not finish; past this, what is left is forced.
+// Sources and services share this budget; canceled recording handlers get a fresh
+// budget before their dependencies can be closed (ADR-0019).
 const shutdownTimeout = 3 * time.Minute
 
 // gracefulStopTimeout bounds how long `serve` lets in-flight RPCs finish on shutdown
@@ -281,8 +281,8 @@ func serve() {
 		if connDeadline.After(deadline) {
 			connDeadline = deadline
 		}
-		if !shutdownStep("closing client connections", connDeadline, s.GracefulStop) {
-			forceStop(s)
+		if !shutdownStep("closing client connections", connDeadline, s.GracefulStop) && !forceStop(s) {
+			log.Fatal("shutdown incomplete: recording handlers did not finish; open sessions require manual recovery")
 		}
 	}()
 	log.Printf("gateway listening on %s (live decode: %v, tshark verify: %v, update check: %v)",
@@ -304,13 +304,12 @@ func newGRPCServer() *grpc.Server {
 		grpc.ChainStreamInterceptor(server.RecoveryStreamInterceptor))
 }
 
-// forceStop closes every connection once the graceful stop has run out of time. It gets
-// its own bound, even past the shutdown deadline: skipping it would leave Serve running.
-func forceStop(s *grpc.Server) {
+// Cancellation stops idle streams, not accepted recording work. Keep dependencies
+// alive for a separate drain budget; a timeout is a failed shutdown, not permission
+// to close storage under a finalizer (ADR-0019).
+func forceStop(s *grpc.Server) bool {
 	log.Printf("shutdown: forcing connections closed")
-	if !shutdownStep("waiting for cancelled calls to return", time.Now().Add(gracefulStopTimeout), s.Stop) {
-		log.Printf("shutdown: closing the store with calls still running")
-	}
+	return shutdownStep("waiting for recording finalization", time.Now().Add(shutdownTimeout), s.Stop)
 }
 
 // runFused is the one-command mode: start the gateway in-process and run the viewer in the
@@ -405,7 +404,7 @@ func runFused() {
 	// The teardown is narrated and bounded: the terminal is ours again but nothing here used to print, so a
 	// slow teardown looked identical to a hang.
 	deadline := time.Now().Add(shutdownTimeout)
-	log.Printf("shutting down (up to %s)…", shutdownTimeout)
+	log.Printf("shutting down (up to %s, plus recording finalization)…", shutdownTimeout)
 	if mgr != nil {
 		shutdownStep("stopping capture sources", deadline, mgr.Close)
 	}
@@ -416,7 +415,10 @@ func runFused() {
 		// GracefulStop waits for every in-flight RPC, and a follow stream never returns on
 		// its own — so without a bound, one reader that will not let go hangs the exit.
 		if !shutdownStep("closing client connections", deadline, s.GracefulStop) {
-			forceStop(s)
+			if !forceStop(s) {
+				log.Fatal("shutdown incomplete: recording handlers did not finish; open sessions require manual recovery")
+			}
+			deadline = time.Now().Add(gracefulStopTimeout)
 		}
 	}
 	if decoderHost != nil {

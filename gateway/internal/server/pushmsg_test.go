@@ -2,16 +2,12 @@ package server
 
 import (
 	"context"
-	"io"
 	"testing"
-
-	"google.golang.org/grpc/metadata"
 
 	"github.com/google/uuid"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
-	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 )
 
 type pushWSSession struct{}
@@ -26,73 +22,57 @@ func (pushWSSession) Feed(turn decoders.Turn, _ string) ([]decoders.Message, err
 }
 func (pushWSSession) Close() error { return nil }
 
-// fakePushStream is a minimal grpc.ClientStreamingServer[FlowBatch, PushAck] that replays
-// a fixed set of batches, then EOF.
-type fakePushStream struct {
-	ctx     context.Context
-	batches []*trafficv1.FlowBatch
-	i       int
-	ack     *trafficv1.PushAck
-}
-
-func (f *fakePushStream) Recv() (*trafficv1.FlowBatch, error) {
-	if f.i >= len(f.batches) {
-		return nil, io.EOF
-	}
-	b := f.batches[f.i]
-	f.i++
-	return b, nil
-}
-func (f *fakePushStream) SendAndClose(a *trafficv1.PushAck) error { f.ack = a; return nil }
-func (f *fakePushStream) Context() context.Context                { return f.ctx }
-func (f *fakePushStream) SetHeader(metadata.MD) error             { return nil }
-func (f *fakePushStream) SendHeader(metadata.MD) error            { return nil }
-func (f *fakePushStream) SetTrailer(metadata.MD)                  {}
-func (f *fakePushStream) SendMsg(any) error                       { return nil }
-func (f *fakePushStream) RecvMsg(any) error                       { return nil }
-
-// TestPushFlowsWithMessages checks the mitmproxy push path persists WebSocket/raw-TCP
-// messages carried alongside their parent flow (all connection types).
-func TestPushFlowsWithMessages(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(ctx, t.TempDir())
+func openPushed(t *testing.T, ing *Ingest) string {
+	t.Helper()
+	s, err := ing.openCapture(context.Background(), flowsBeginFrame().GetBegin())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(st.Close)
+	return s.id
+}
 
-	sid := uuid.NewString()
-	if err := st.CreateSession(ctx, store.NewSession{
-		ID: sid, Source: "mitmproxy",
-		Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
-	}); err != nil {
-		t.Fatal(err)
+func sendBatch(ctx context.Context, ing *Ingest, sid string, batch *trafficv1.FlowBatch) error {
+	rt := ing.hub.runtime(sid)
+	if rt == nil {
+		return errCaptureClosed
 	}
+	return rt.accept(ctx, &trafficv1.CaptureRequest{Msg: &trafficv1.CaptureRequest_Batch{Batch: batch}})
+}
 
+func sendBatches(ctx context.Context, ing *Ingest, sid string, batches []*trafficv1.FlowBatch) error {
+	for _, batch := range batches {
+		if err := sendBatch(ctx, ing, sid, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestPushedWithMessages checks the mitmproxy push path persists WebSocket/raw-TCP
+// messages carried alongside their parent flow (all connection types).
+func TestPushedWithMessages(t *testing.T) {
+	ctx := context.Background()
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	fid := uuid.NewString()
-	ing := &Ingest{st: st, hub: newLiveHub()}
-	stream := &fakePushStream{
-		ctx: ctx,
-		batches: []*trafficv1.FlowBatch{
-			// Batch 1: the WebSocket upgrade flow.
-			{SessionId: sid, Flows: []*trafficv1.Flow{
-				{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.example.com", HasMessages: true},
-			}},
-			// Batch 2: two frames on that flow (client binary, server binary).
-			{SessionId: sid, Messages: []*trafficv1.Message{
-				{Id: uuid.NewString(), FlowId: fid, FromClient: true, Opcode: "binary",
-					Payload: &trafficv1.Body{Size: 3, Content: &trafficv1.Body_Inline{Inline: []byte("req")}}},
-				{Id: uuid.NewString(), FlowId: fid, FromClient: false, Opcode: "binary",
-					Payload: &trafficv1.Body{Size: 4, Content: &trafficv1.Body_Inline{Inline: []byte("resp")}}},
-			}},
-		},
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		// Batch 1: the WebSocket upgrade flow.
+		{Flows: []*trafficv1.Flow{
+			{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.example.com", HasMessages: true},
+		}},
+		// Batch 2: two frames on that flow (client binary, server binary).
+		{Messages: []*trafficv1.Message{
+			{Id: uuid.NewString(), FlowId: fid, FromClient: true, Opcode: "binary",
+				Payload: &trafficv1.Body{Size: 3, Content: &trafficv1.Body_Inline{Inline: []byte("req")}}},
+			{Id: uuid.NewString(), FlowId: fid, FromClient: false, Opcode: "binary",
+				Payload: &trafficv1.Body{Size: 4, Content: &trafficv1.Body_Inline{Inline: []byte("resp")}}},
+		}},
+	}); err != nil {
+		t.Fatalf("sendBatch: %v", err)
 	}
-
-	if err := ing.PushFlows(stream); err != nil {
-		t.Fatalf("PushFlows: %v", err)
-	}
-	if stream.ack.GetAccepted() != 3 { // 1 flow + 2 messages
-		t.Errorf("accepted = %d, want 3", stream.ack.GetAccepted())
+	if n, err := st.CountFlows(ctx, sid); err != nil || n != 1 {
+		t.Fatalf("flow count = %d, err=%v, want 1", n, err)
 	}
 
 	msgs, err := st.ListMessages(ctx, sid, fid)
@@ -110,38 +90,25 @@ func TestPushFlowsWithMessages(t *testing.T) {
 	}
 }
 
-func TestPushFlowsCustomWSDecode(t *testing.T) {
+func TestPushedCustomWSDecode(t *testing.T) {
 	installPushedDecoder(t, &trafficv1.DecoderDescriptor{Name: "pushws-test",
 		Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
 		Match:     []*trafficv1.DecoderMatchRules{{Host: []string{"ws.custom.test"}}}},
 		func(decoders.ConnMeta) decoders.Session { return pushWSSession{} })
 	ctx := context.Background()
-	st, err := store.Open(ctx, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(st.Close)
-
-	sid := uuid.NewString()
-	if err := st.CreateSession(ctx, store.NewSession{
-		ID: sid, Source: "mitmproxy",
-		Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	fid := uuid.NewString()
-	ing := &Ingest{st: st, hub: newLiveHub()}
-	stream := &fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-		{SessionId: sid, Flows: []*trafficv1.Flow{
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
+		{Flows: []*trafficv1.Flow{
 			{Id: fid, Protocol: "HTTP/1.1", Authority: "ws.custom.test", HasMessages: true},
 		}},
-		{SessionId: sid, Messages: []*trafficv1.Message{
+		{Messages: []*trafficv1.Message{
 			{Id: uuid.NewString(), FlowId: fid, FromClient: true, Opcode: "binary",
 				Payload: &trafficv1.Body{Size: 5, Content: &trafficv1.Body_Inline{Inline: []byte("hello")}}},
 		}},
-	}}
-	if err := ing.PushFlows(stream); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -163,43 +130,30 @@ func TestPushFlowsCustomWSDecode(t *testing.T) {
 	}
 }
 
-// TestPushFlowsUpsertsOnRepush covers the request-then-response push: a flow pushed
+// TestPushedUpsertsOnRepush covers the request-then-response push: a flow pushed
 // request-first (in-flight, no status) and again on response must upsert to one flow at
 // its final state, not duplicate or conflict.
-func TestPushFlowsUpsertsOnRepush(t *testing.T) {
+func TestPushedUpsertsOnRepush(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(st.Close)
-
-	sid := uuid.NewString()
-	if err := st.CreateSession(ctx, store.NewSession{
-		ID: sid, Source: "mitmproxy",
-		Status: trafficv1.SessionStatus_SESSION_STATUS_DECODING,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	sid := openPushed(t, ing)
 	fid := uuid.NewString()
-	ing := &Ingest{st: st, hub: newLiveHub()}
-	stream := &fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
+	if err := sendBatches(ctx, ing, sid, []*trafficv1.FlowBatch{
 		// Request seen: in-flight, no status yet.
-		{SessionId: sid, Flows: []*trafficv1.Flow{{
+		{Flows: []*trafficv1.Flow{{
 			Id: fid, Method: "GET", Authority: "ex.com", Path: "/x", Protocol: "HTTP/1.1",
 			RequestHeaders: []*trafficv1.Header{{Name: "a", Value: "1"}},
 		}}},
 		// Response arrives: same id, now with status + duration.
-		{SessionId: sid, Flows: []*trafficv1.Flow{{
+		{Flows: []*trafficv1.Flow{{
 			Id: fid, Method: "GET", Authority: "ex.com", Path: "/x", Protocol: "HTTP/1.1",
 			Status: 200, DurationMicros: 5000,
 			RequestHeaders:  []*trafficv1.Header{{Name: "a", Value: "1"}},
 			ResponseHeaders: []*trafficv1.Header{{Name: "b", Value: "2"}},
 		}}},
-	}}
-	if err := ing.PushFlows(stream); err != nil {
-		t.Fatalf("PushFlows: %v", err)
+	}); err != nil {
+		t.Fatalf("sendBatch: %v", err)
 	}
 
 	flows, err := st.ListFlows(ctx, sid)

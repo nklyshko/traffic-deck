@@ -532,6 +532,29 @@ func TestFailedResetPreservesActiveEnvironment(t *testing.T) {
 	}
 }
 
+func TestInvalidConfigKeepsValidatedActiveHost(t *testing.T) {
+	w, _ := fixture(t)
+	ctx := context.Background()
+	first, err := w.Add(ctx, "existing-decoder>=0.1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(w.home, "decoders.toml"), `editable = ["../decoder"]`, 0600)
+	if _, err := w.Sync(ctx, false); err == nil {
+		t.Fatal("invalid configuration synced")
+	}
+	selected, err := w.Select(ctx)
+	if err != nil || selected.Status != StatusPending || selected.EnvID != first.EnvID || len(selected.Argv) == 0 || selected.Argv[0] != first.Argv[0] || len(selected.Diagnostics) == 0 {
+		t.Fatalf("selection after invalid edit = %+v, %v", selected, err)
+	}
+	if err := os.Remove(first.Argv[0]); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := w.Select(ctx); err == nil || selected.Status != StatusUnavailable || len(selected.Argv) != 0 {
+		t.Fatalf("broken host selected: %+v, %v", selected, err)
+	}
+}
+
 func TestFailedSyncLeavesActiveAndDesiredConfiguration(t *testing.T) {
 	for _, mode := range []string{"sync", "check", "probe-exit", "probe-json", "probe-diagnostics", "probe-diagnostics-exit", "probe-contract", "probe-missing-entry-point"} {
 		t.Run(mode, func(t *testing.T) {

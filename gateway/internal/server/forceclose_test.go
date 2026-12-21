@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -12,12 +14,11 @@ import (
 	"google.golang.org/grpc/status"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
+	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 )
 
-// TestForceCloseSessionGuards covers the guards: a missing session is NotFound, and an
-// already-finalized session is refused.
 func TestForceCloseSessionGuards(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, t.TempDir())
@@ -25,70 +26,118 @@ func TestForceCloseSessionGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
-	ing := &Ingest{st: st}
+	ing := &Ingest{st: st, hub: newLiveHub()}
 
 	if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: uuid.NewString()}); status.Code(err) != codes.NotFound {
 		t.Errorf("missing session: code=%v", status.Code(err))
 	}
-	for _, term := range []trafficv1.SessionStatus{
+	for _, initial := range []trafficv1.SessionStatus{
+		trafficv1.SessionStatus_SESSION_STATUS_UNSPECIFIED,
+		trafficv1.SessionStatus_SESSION_STATUS_DECODING,
 		trafficv1.SessionStatus_SESSION_STATUS_CLOSED,
 		trafficv1.SessionStatus_SESSION_STATUS_ERROR,
 	} {
 		sid := uuid.NewString()
-		if err := st.CreateSession(ctx, store.NewSession{ID: sid, Source: "import", Status: term}); err != nil {
+		if err := st.CreateSession(ctx, store.NewSession{ID: sid, Source: "import", Status: initial}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.FailedPrecondition {
-			t.Errorf("already %v: code=%v", term, status.Code(err))
+		req := &trafficv1.CloseSessionRequest{SessionId: sid, Metadata: map[string]string{"source": "changed"}}
+		if _, err := ing.ForceCloseSession(ctx, req); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("force close %v: %v", initial, err)
+		}
+		sess, err := st.GetSession(ctx, sid)
+		if err != nil || sess.GetStatus() != initial || sess.GetMetadata()["source"] != "" {
+			t.Fatalf("rejected close changed %v: %v, %v", initial, sess, err)
 		}
 	}
 }
 
-func TestForceCloseSessionToleratesOldBundle(t *testing.T) {
-	t.Run("open", func(t *testing.T) {
-		testForceCloseOldBundle(t, trafficv1.SessionStatus_SESSION_STATUS_OPEN, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, codes.OK)
-	})
-	t.Run("decoding", func(t *testing.T) {
-		testForceCloseOldBundle(t, trafficv1.SessionStatus_SESSION_STATUS_DECODING, trafficv1.SessionStatus_SESSION_STATUS_ERROR, codes.Internal)
-	})
+type failOnceStatStore struct {
+	objstore.Store
+	key string
 }
 
-func testForceCloseOldBundle(t *testing.T, initial, want trafficv1.SessionStatus, wantCode codes.Code) {
-	t.Helper()
+func (s *failOnceStatStore) Stat(key string) (objstore.FileInfo, error) {
+	if key == s.key {
+		s.key = ""
+		return objstore.FileInfo{}, errors.New("injected stat failure")
+	}
+	return s.Store.Stat(key)
+}
+
+func TestCaptureFileInspection(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	sid := uuid.NewString()
+	const sid = "inspect"
+	for _, tc := range []struct {
+		name, key string
+		prune     bool
+	}{
+		{"pcap", pcapKey(sid), false},
+		{"keylog", keylogKey(sid), false},
+		{"before pruning", pcapKey(sid), true},
+		{"missing files", "", true},
+		{"empty files", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPushErrorTestEnv(t, sid)
+			if tc.prune {
+				if err := env.st.SetSessionMetadata(ctx, sid, map[string]string{pidsCaptureKey: "42"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.key != "" {
+				if err := env.ing.obj.WriteAt(tc.key, []byte("kept"), 0); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.name == "empty files" {
+				for _, key := range []string{pcapKey(sid), keylogKey(sid)} {
+					if err := env.ing.obj.WriteAt(key, nil, 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			env.ing.obj = &failOnceStatStore{env.ing.obj, tc.key}
+			summary, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid})
+			if tc.key == "" {
+				if err != nil || summary.GetSession().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+					t.Fatalf("close = %v, %v", summary, err)
+				}
+				return
+			}
+			if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "injected stat failure") {
+				t.Errorf("close = %v, want inspection failure", err)
+			}
+			sess, err := env.st.GetSession(ctx, sid)
+			if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR || !strings.Contains(sess.GetMetadata()[ingestErrorKey], "injected stat failure") {
+				t.Errorf("session = %v, %v; want ERROR with diagnostic", sess, err)
+			}
+			if fi, err := env.ing.obj.Stat(tc.key); err != nil || fi.Size != 4 {
+				t.Errorf("stored file = %v, %v", fi, err)
+			}
+		})
+	}
+}
 
-	st1, err := store.Open(ctx, dir)
+func TestForceCloseReportsBatchWriteFailure(t *testing.T) {
+	ctx := context.Background()
+	const sid = "batch"
+	env := newPushErrorTestEnv(t, sid)
+	db, err := sql.Open("sqlite", filepath.Join(env.root, "catalog.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st1.CreateSession(ctx, store.NewSession{ID: sid, Source: "mitmproxy", Status: initial}); err != nil {
+	defer db.Close()
+	// Fail before decode, while the catalog still permits terminal status writes.
+	if _, err := db.Exec(`CREATE TRIGGER fail_sizes BEFORE UPDATE OF pcap_bytes ON sessions
+		BEGIN SELECT RAISE(ABORT, 'injected size failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	st1.Close()
-	writeOldFlowsBundle(t, dir, sid) // overwrite the bundle with a pre-columns schema
-
-	st2, err := store.Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Internal {
+		t.Errorf("force close = %v, want Internal", err)
 	}
-	t.Cleanup(st2.Close)
-	obj, err := objstore.NewFSStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ing := &Ingest{st: st2, obj: obj, hub: newLiveHub()}
-
-	if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != wantCode {
-		t.Fatalf("force close = %v, want %v", err, wantCode)
-	}
-	got, err := st2.GetSession(ctx, sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.GetStatus() != want {
-		t.Errorf("status = %v, want %v", got.GetStatus(), want)
+	sess, err := env.st.GetSession(ctx, sid)
+	if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		t.Fatalf("status = %v, err = %v, want ERROR", sess.GetStatus(), err)
 	}
 }
 
@@ -109,7 +158,7 @@ func TestForceClosePreservesPartialImport(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Fail only the importer's successful close, leaving its ERROR write and a stale zero-count fallback possible.
+	// Fail only the importer's successful close, allowing its ERROR write to retain committed rows.
 	db, err := sql.Open("sqlite", filepath.Join(env.root, "catalog.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -133,11 +182,93 @@ func TestForceClosePreservesPartialImport(t *testing.T) {
 	}
 }
 
+func TestCaptureLookupFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		live, closed bool
+	}{
+		{"batch", false, false}, {"live", true, false}, {"already closed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPushErrorTestEnv(t)
+			mode := trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE
+			if tc.live {
+				mode = trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE
+			}
+			s, err := env.ing.openCapture(ctx, captureBegin(mode).GetBegin())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := s.id
+			ls := env.hub.get(sid)
+			var wantCount uint32
+			if tc.live {
+				defer ls.stopDecode()
+				if err := env.st.CreateAnalysis(ctx, store.NewAnalysis{ID: "a1", SessionID: sid, Engine: "live"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := env.st.InsertFlows(ctx, sid, "a1", []*decode.Flow{{ID: "f1", Method: "GET"}}); err != nil {
+					t.Fatal(err)
+				}
+				ls.stopFlusher() // Keep the second flow pending until the owner encounters the lookup fault.
+				ls.onFlow(&decode.Flow{ID: "pending", Method: "GET"}, true)
+				wantCount = 2
+			}
+			want := trafficv1.SessionStatus_SESSION_STATUS_ERROR
+			if tc.closed {
+				wantCount = 7
+				want = trafficv1.SessionStatus_SESSION_STATUS_CLOSED
+				if err := env.st.FinishSession(ctx, sid, want, 7); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := sql.Open("sqlite", filepath.Join(env.root, "catalog.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			// Break the full lookup while leaving a conditional status update possible.
+			if _, err := db.Exec(`ALTER TABLE session_metadata RENAME TO unavailable`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Internal || env.hub.runtime(sid) == nil || env.hub.get(sid) != ls {
+				t.Fatalf("failed administrative lookup disturbed owner: %v", err)
+			}
+			if _, err := env.ing.finishCapture(sid); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "session_metadata") {
+				t.Fatalf("owner lookup = %v", err)
+			}
+			if env.hub.runtime(sid) != nil || env.hub.get(sid) != nil {
+				t.Error("capture still registered")
+			}
+			if ls != nil && ls.finalStatus() != want {
+				t.Errorf("subscriber status = %v, want %v", ls.finalStatus(), want)
+			}
+			if tc.live {
+				wantRows := 2
+				if tc.closed {
+					wantRows = 1
+				}
+				if n, err := env.st.CountFlows(ctx, sid); err != nil || n != wantRows {
+					t.Errorf("bundle rows = %d, %v; want %d", n, err, wantRows)
+				}
+			}
+			if _, err := db.Exec(`ALTER TABLE unavailable RENAME TO session_metadata`); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := env.st.GetSession(ctx, sid)
+			if err != nil || sess.GetStatus() != want || sess.GetClosedAtUnixMs() == 0 || sess.GetFlowCount() != wantCount {
+				t.Fatalf("session = %v, %v", sess, err)
+			}
+		})
+	}
+}
+
 func TestForceCloseCanceledLookupLeavesLiveSessionRunning(t *testing.T) {
 	const sid = "cancel-force-close"
 	env := newPushErrorTestEnv(t)
 	ls := newFlushSession(t, env.st, sid)
-	env.hub.sessions[sid] = ls
+	env.hub.attach(sid, ls)
 	ls.startFlusher()
 	defer ls.stopDecode()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -156,10 +287,6 @@ func TestForceCloseCanceledLookupLeavesLiveSessionRunning(t *testing.T) {
 	}
 }
 
-// A session is finalized once. A client that closes the session and then drops its upload
-// stream reaches finalizeSession a second time (the broken stream auto-finalizes); on a
-// captured session that second pass would run a tshark batch decode and store a second
-// analysis. And while one finalize runs, another (or a force close) must not start.
 func TestASessionIsFinalizedOnce(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -182,7 +309,7 @@ func TestASessionIsFinalizedOnce(t *testing.T) {
 	}
 
 	sid := open()
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
+	if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid}); err != nil {
 		t.Fatalf("first close: %v", err)
 	}
 	if _, err := ing.finalizeSession(ctx, sid); status.Code(err) != codes.FailedPrecondition {
@@ -190,11 +317,8 @@ func TestASessionIsFinalizedOnce(t *testing.T) {
 	}
 
 	busy := open()
-	ing.beginFinalize(busy)
-	defer ing.endFinalize(busy)
-	if _, err := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: busy}); err != errFinalizing {
-		t.Fatalf("close during a finalize: %v, want errFinalizing", err)
-	}
+	owner, _ := ing.hub.reserve(busy)
+	defer ing.hub.remove(owner)
 	if _, err := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: busy}); err != errFinalizing {
 		t.Fatalf("force close during a finalize: %v, want errFinalizing", err)
 	}
@@ -203,26 +327,50 @@ func TestASessionIsFinalizedOnce(t *testing.T) {
 	}
 }
 
-// writeOldFlowsBundle replaces a session's flows.sqlite with the flows table as it stood
-// before the proxy_* and later columns — the read path now requires them, so opening it
-// trips ErrSchemaOutdated.
-func writeOldFlowsBundle(t *testing.T, dataRoot, sid string) {
-	t.Helper()
-	p := filepath.Join(dataRoot, "sessions", sid, "flows.sqlite")
-	for _, s := range []string{p, p + "-wal", p + "-shm"} {
-		_ = os.Remove(s)
+func TestCaptureSummaryFailureDoesNotUndoCommit(t *testing.T) {
+	env := newPushErrorTestEnv(t)
+	sid := openPushed(t, env.ing)
+	ctx := context.Background()
+	if err := sendBatch(ctx, env.ing, sid, &trafficv1.FlowBatch{Flows: []*trafficv1.Flow{{Id: "saved"}}}); err != nil {
+		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", p)
+	ls := env.hub.get(sid)
+	db, err := sql.Open("sqlite", filepath.Join(env.root, "catalog.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(context.Background(), `CREATE TABLE flows (
-		id TEXT PRIMARY KEY, session_id TEXT, analysis_id TEXT, frame_number INTEGER,
-		ts_micros INTEGER, method TEXT, scheme TEXT, authority TEXT, path TEXT, query TEXT,
-		protocol TEXT, status INTEGER, src_addr TEXT, dst_addr TEXT, user_agent TEXT,
-		content_type TEXT, request_bytes INTEGER, tls_decrypted INTEGER NOT NULL DEFAULT 0,
-		tcp_stream TEXT, h2_stream_id TEXT, req_body_ref TEXT, resp_body_ref TEXT);`); err != nil {
+	// Fail only the summary scan, after the status and count are durable.
+	if _, err := db.Exec(`CREATE TRIGGER break_summary AFTER UPDATE OF status ON sessions
+ WHEN NEW.status = 'SESSION_STATUS_CLOSED' BEGIN UPDATE sessions SET created_at='unreadable' WHERE id=NEW.id; END`); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := env.ing.finishCapture(sid); status.Code(err) != codes.Internal {
+		t.Fatalf("summary error = %v", err)
+	}
+	if _, err := db.Exec(`UPDATE sessions SET created_at=1`); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := env.st.GetSession(ctx, sid)
+	if err != nil || sess.GetFlowCount() != 1 || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || ls.finalStatus() != sess.GetStatus() || env.hub.runtime(sid) != nil {
+		t.Fatalf("durable=%v live=%v err=%v", sess, ls.finalStatus(), err)
+	}
+}
+
+func TestManualRecoveryKeepsCommittedLiveAnalysis(t *testing.T) {
+	const sid = "interrupted"
+	env := newPushErrorTestEnv(t)
+	ls := newFlushSession(t, env.st, sid)
+	ls.onFlow(&decode.Flow{ID: "committed", Method: "GET"}, true)
+	ctx := context.Background()
+	if err := ls.flush(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.ing.obj.WriteAt(pcapKey(sid), []byte("partial pcap"), 0); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := env.ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid})
+	if err != nil || summary.GetSession().GetFlowCount() != 1 || summary.GetSession().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || countAnalysesInBundle(t, env.root, sid) != 1 {
+		t.Fatalf("recovery=%v err=%v", summary, err)
 	}
 }

@@ -9,6 +9,7 @@ import threading
 import time
 
 import grpc
+import pytest
 
 from capture_android.source import AndroidBrowserSource, sources
 from capture_sdk import source as harness
@@ -42,6 +43,7 @@ class FakeBackend:
         self.started = []      # (package, label, params)
         self.released = 0
         self._n = 0
+        self.active: dict[str, threading.Event] = {}
 
     def provision_options(self):
         return list(self.options)
@@ -66,8 +68,11 @@ class FakeBackend:
     def start(self, package, label, params, on_session, stop_event):
         self._n += 1
         self.started.append((package, label, dict(params)))
-        on_session(f"android-sess-{self._n}")
+        sid = f"android-sess-{self._n}"
+        self.active[sid] = stop_event
+        on_session(sid)
         stop_event.wait(timeout=5)  # "run" until stopped
+        self.active.pop(sid, None)
 
     def release(self):
         self.released += 1
@@ -208,6 +213,50 @@ def test_provisioning_state_is_shared_so_both_report_it():
     assert srcs["android-browser"].provisioning is False
 
 
+def test_start_capture_waits_for_async_provisioning():
+    class SlowBackend(FakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.gate = threading.Event()
+
+        def provision(self, action, *, show_window=False):
+            self.gate.wait(timeout=5)
+            super().provision(action, show_window=show_window)
+
+    b = SlowBackend()
+    src = two_sources(b)["android"]
+    src.describe({"provision": "attach:phone"})
+    done = threading.Event()
+
+    def start():
+        src.start_capture("app", {"provision": "attach:phone", "package": "com.a"})
+        done.set()
+
+    threading.Thread(target=start, daemon=True).start()
+    assert not done.wait(0.05)
+    b.gate.set()
+    assert done.wait(2), "StartCapture did not finish provisioning"
+    assert b.active, "backend capture did not start"
+    assert b.started[0][0] == "com.a"
+    b.active["android-sess-1"].set()
+    src.stop_capture("android-sess-1")
+
+
+def test_start_capture_reports_a_failed_provision_without_waiting_for_the_timeout():
+    class FailingBackend(FakeBackend):
+        def provision(self, action, *, show_window=False):
+            raise RuntimeError("device failed to boot")
+
+    src = two_sources(FailingBackend())["android"]
+    src.describe({"provision": "attach:phone"})
+    for _ in range(100):
+        if not src.provisioning:
+            break
+        time.sleep(0.005)
+    with pytest.raises(RuntimeError, match="device failed to boot"):
+        src.start_capture("app", {"provision": "attach:phone", "package": "com.a"})
+
+
 def test_describe_package_is_free_text_when_nothing_is_listed():
     b = FakeBackend()
     b.packages = []
@@ -224,11 +273,17 @@ def test_each_source_tells_the_backend_its_own_method():
     these two tools rather than one with a switch."""
     b = FakeBackend()
     srcs = two_sources(b)
+    for src in srcs.values():
+        describe_provisioned(src)
     srcs["android"].start_capture("app", {"package": "com.a"})
     srcs["android-browser"].start_capture("web", {"package": "com.android.chrome"})
 
     methods = [params["method"] for _, _, params in b.started]
     assert methods == ["frida", "proxy"]
+    for event in list(b.active.values()):
+        event.set()
+    srcs["android"].stop_capture("android-sess-1")
+    srcs["android-browser"].stop_capture("android-sess-2")
 
 
 def test_start_and_stop_through_the_served_harness():
@@ -298,8 +353,8 @@ def test_a_backend_that_fails_before_opening_is_reported_at_once():
 
 
 def test_stop_capture_waits_for_the_session_to_close():
-    """Stop returns only once the capture has finished tearing down (its CloseSession has
-    run) — not while a detached capture is still racing to close. This is the fix for
+    """Stop returns only once the capture has finished tearing down and finalized
+    the session — not while a detached capture is still racing to close. This is the fix for
     Android sessions stranded open on Stop / app exit; the same synchronous wait lets the
     served harness' _shutdown finish closing sessions before the source process exits."""
     torn_down = threading.Event()
@@ -309,7 +364,7 @@ def test_stop_capture_waits_for_the_session_to_close():
             self.started.append((package, label, dict(params)))
             on_session("android-sess-1")
             stop_event.wait()   # run until stopped
-            time.sleep(0.2)     # simulate teardown + CloseSession after the stop request
+            time.sleep(0.2)     # simulate teardown + finalization after the stop request
             torn_down.set()
 
     src = two_sources(SlowCloseBackend())["android"]

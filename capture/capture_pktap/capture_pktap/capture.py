@@ -93,7 +93,7 @@ class PktapCapture(ChromeCapture):
         # Signalling the root-owned tcpdump must not race an as_user window, from
         # stop_capture or from the watcher thread that saw the browser close. Only this step:
         # the browser runs as the user, so stopping it needs no root, and holding the lock
-        # through the browser's exit, the upload drain and CloseSession blocked describe and
+        # through the browser's exit, the final upload drain blocked describe and
         # start for as long as a close took.
         with privdrop.PRIV_LOCK:
             super()._stop_backend()
@@ -149,8 +149,7 @@ class PktapCapture(ChromeCapture):
 
     def open_metadata(self) -> dict[str, str]:
         # The process name the kernel filter matches, which is what explains a capture that
-        # recorded nothing. excluded_pids is deliberately absent: capture_command fills it
-        # after the session is already open.
+        # recorded nothing. excluded_pids is deliberately absent: it describes unrelated processes.
         return super().open_metadata() | {
             mk.PKTAP_PROC: self.proc_name,
             mk.CAPTURE_ISOLATED: "true",

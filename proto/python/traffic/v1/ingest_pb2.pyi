@@ -17,25 +17,6 @@ CAPTURE_MODE_UNSPECIFIED: CaptureMode
 CAPTURE_MODE_STREAMING_LIVE: CaptureMode
 CAPTURE_MODE_BATCH_ON_CLOSE: CaptureMode
 
-class OpenSessionRequest(_message.Message):
-    __slots__ = ("label", "shape", "metadata", "source")
-    class MetadataEntry(_message.Message):
-        __slots__ = ("key", "value")
-        KEY_FIELD_NUMBER: _ClassVar[int]
-        VALUE_FIELD_NUMBER: _ClassVar[int]
-        key: str
-        value: str
-        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
-    LABEL_FIELD_NUMBER: _ClassVar[int]
-    SHAPE_FIELD_NUMBER: _ClassVar[int]
-    METADATA_FIELD_NUMBER: _ClassVar[int]
-    SOURCE_FIELD_NUMBER: _ClassVar[int]
-    label: str
-    shape: _common_pb2.SourceShape
-    metadata: _containers.ScalarMap[str, str]
-    source: str
-    def __init__(self, label: _Optional[str] = ..., shape: _Optional[_Union[_common_pb2.SourceShape, str]] = ..., metadata: _Optional[_Mapping[str, str]] = ..., source: _Optional[str] = ...) -> None: ...
-
 class SessionHandle(_message.Message):
     __slots__ = ("session_id", "max_chunk_bytes")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
@@ -44,81 +25,77 @@ class SessionHandle(_message.Message):
     max_chunk_bytes: int
     def __init__(self, session_id: _Optional[str] = ..., max_chunk_bytes: _Optional[int] = ...) -> None: ...
 
-class FileMeta(_message.Message):
-    __slots__ = ("name", "expected_size")
-    NAME_FIELD_NUMBER: _ClassVar[int]
-    EXPECTED_SIZE_FIELD_NUMBER: _ClassVar[int]
-    name: str
-    expected_size: int
-    def __init__(self, name: _Optional[str] = ..., expected_size: _Optional[int] = ...) -> None: ...
-
-class UploadBegin(_message.Message):
-    __slots__ = ("session_id", "upload_id", "pcap", "keylog", "mode")
-    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
-    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
-    PCAP_FIELD_NUMBER: _ClassVar[int]
-    KEYLOG_FIELD_NUMBER: _ClassVar[int]
+class CaptureBegin(_message.Message):
+    __slots__ = ("label", "source", "metadata", "mode", "shape")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
-    session_id: str
-    upload_id: str
-    pcap: FileMeta
-    keylog: FileMeta
+    SHAPE_FIELD_NUMBER: _ClassVar[int]
+    label: str
+    source: str
+    metadata: _containers.ScalarMap[str, str]
     mode: CaptureMode
-    def __init__(self, session_id: _Optional[str] = ..., upload_id: _Optional[str] = ..., pcap: _Optional[_Union[FileMeta, _Mapping]] = ..., keylog: _Optional[_Union[FileMeta, _Mapping]] = ..., mode: _Optional[_Union[CaptureMode, str]] = ...) -> None: ...
+    shape: _common_pb2.SourceShape
+    def __init__(self, label: _Optional[str] = ..., source: _Optional[str] = ..., metadata: _Optional[_Mapping[str, str]] = ..., mode: _Optional[_Union[CaptureMode, str]] = ..., shape: _Optional[_Union[_common_pb2.SourceShape, str]] = ...) -> None: ...
 
-class DataChunk(_message.Message):
-    __slots__ = ("kind", "offset", "payload")
+class CaptureData(_message.Message):
+    __slots__ = ("kind", "payload")
     KIND_FIELD_NUMBER: _ClassVar[int]
-    OFFSET_FIELD_NUMBER: _ClassVar[int]
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     kind: _common_pb2.FileKind
-    offset: int
     payload: bytes
-    def __init__(self, kind: _Optional[_Union[_common_pb2.FileKind, str]] = ..., offset: _Optional[int] = ..., payload: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, kind: _Optional[_Union[_common_pb2.FileKind, str]] = ..., payload: _Optional[bytes] = ...) -> None: ...
 
-class UploadEnd(_message.Message):
-    __slots__ = ("upload_id",)
-    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
-    upload_id: str
-    def __init__(self, upload_id: _Optional[str] = ...) -> None: ...
+class CaptureEnd(_message.Message):
+    __slots__ = ("metadata",)
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    metadata: _containers.ScalarMap[str, str]
+    def __init__(self, metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
-class CaptureChunk(_message.Message):
-    __slots__ = ("begin", "data", "end")
+class CaptureRequest(_message.Message):
+    __slots__ = ("begin", "data", "end", "batch")
     BEGIN_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
     END_FIELD_NUMBER: _ClassVar[int]
-    begin: UploadBegin
-    data: DataChunk
-    end: UploadEnd
-    def __init__(self, begin: _Optional[_Union[UploadBegin, _Mapping]] = ..., data: _Optional[_Union[DataChunk, _Mapping]] = ..., end: _Optional[_Union[UploadEnd, _Mapping]] = ...) -> None: ...
+    BATCH_FIELD_NUMBER: _ClassVar[int]
+    begin: CaptureBegin
+    data: CaptureData
+    end: CaptureEnd
+    batch: FlowBatch
+    def __init__(self, begin: _Optional[_Union[CaptureBegin, _Mapping]] = ..., data: _Optional[_Union[CaptureData, _Mapping]] = ..., end: _Optional[_Union[CaptureEnd, _Mapping]] = ..., batch: _Optional[_Union[FlowBatch, _Mapping]] = ...) -> None: ...
 
-class UploadAck(_message.Message):
-    __slots__ = ("upload_id", "pcap_received", "keylog_received")
-    UPLOAD_ID_FIELD_NUMBER: _ClassVar[int]
-    PCAP_RECEIVED_FIELD_NUMBER: _ClassVar[int]
-    KEYLOG_RECEIVED_FIELD_NUMBER: _ClassVar[int]
-    upload_id: str
-    pcap_received: int
-    keylog_received: int
-    def __init__(self, upload_id: _Optional[str] = ..., pcap_received: _Optional[int] = ..., keylog_received: _Optional[int] = ...) -> None: ...
+class CaptureResponse(_message.Message):
+    __slots__ = ("opened", "closed")
+    OPENED_FIELD_NUMBER: _ClassVar[int]
+    CLOSED_FIELD_NUMBER: _ClassVar[int]
+    opened: SessionHandle
+    closed: SessionSummary
+    def __init__(self, opened: _Optional[_Union[SessionHandle, _Mapping]] = ..., closed: _Optional[_Union[SessionSummary, _Mapping]] = ...) -> None: ...
 
 class FlowBatch(_message.Message):
-    __slots__ = ("session_id", "flows", "messages", "closed_flow_ids")
-    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    __slots__ = ("flows", "messages", "closed_flow_ids")
     FLOWS_FIELD_NUMBER: _ClassVar[int]
     MESSAGES_FIELD_NUMBER: _ClassVar[int]
     CLOSED_FLOW_IDS_FIELD_NUMBER: _ClassVar[int]
-    session_id: str
     flows: _containers.RepeatedCompositeFieldContainer[_common_pb2.Flow]
     messages: _containers.RepeatedCompositeFieldContainer[_common_pb2.Message]
     closed_flow_ids: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, session_id: _Optional[str] = ..., flows: _Optional[_Iterable[_Union[_common_pb2.Flow, _Mapping]]] = ..., messages: _Optional[_Iterable[_Union[_common_pb2.Message, _Mapping]]] = ..., closed_flow_ids: _Optional[_Iterable[str]] = ...) -> None: ...
-
-class PushAck(_message.Message):
-    __slots__ = ("accepted",)
-    ACCEPTED_FIELD_NUMBER: _ClassVar[int]
-    accepted: int
-    def __init__(self, accepted: _Optional[int] = ...) -> None: ...
+    def __init__(self, flows: _Optional[_Iterable[_Union[_common_pb2.Flow, _Mapping]]] = ..., messages: _Optional[_Iterable[_Union[_common_pb2.Message, _Mapping]]] = ..., closed_flow_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class CloseSessionRequest(_message.Message):
     __slots__ = ("session_id", "metadata")

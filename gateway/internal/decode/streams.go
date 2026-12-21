@@ -8,7 +8,6 @@ package decode
 
 import (
 	"context"
-	"os/exec"
 	"regexp"
 	"strings"
 
@@ -27,6 +26,9 @@ func HasCustomDecoders() bool { return len(decoders.All()) > 0 }
 func decodeCustomStreams(ctx context.Context, tsharkPath, pcapPath, keylogPath string, st *stitcher) {
 	httpStreams := httpStreamSet(st.ds)
 	for tcp, info := range st.streamMeta {
+		if ctx.Err() != nil {
+			return
+		}
 		if httpStreams[tcp] {
 			// tshark already dissected this connection as HTTP/HTTP2/WebSocket. A raw-TCP
 			// decoder claims connections by host (the mobile app's raw-TLS transport has no
@@ -207,7 +209,7 @@ func followTLSRaw(ctx context.Context, tsharkPath, pcapPath, keylogPath, tlsStre
 		args = append(args, "-o", "tls.keylog_file:"+keylogPath)
 	}
 	args = append(args, "-q", "-z", "follow,tls,raw,"+tlsStream)
-	out, err := exec.CommandContext(ctx, tsharkPath, args...).Output()
+	out, err := tsharkCommand(ctx, tsharkPath, args...).Output()
 	if err != nil {
 		return nil, err
 	}

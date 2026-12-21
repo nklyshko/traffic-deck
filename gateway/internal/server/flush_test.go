@@ -179,6 +179,62 @@ func TestFlushReleasedFlowSurvivesReflush(t *testing.T) {
 	}
 }
 
+type afterFlowCommit struct {
+	*store.Store
+	after func()
+}
+
+func (s afterFlowCommit) InsertFlowWrites(ctx context.Context, sid, aid string, writes []store.FlowWrite) (int, error) {
+	n, err := s.Store.InsertFlowWrites(ctx, sid, aid, writes)
+	if err == nil {
+		s.after()
+	}
+	return n, err
+}
+
+func TestFlushAckPreservesNewerRequestBody(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("publishBeforeAck=%t", before), func(t *testing.T) {
+			ctx := t.Context()
+			env := newPushErrorTestEnv(t)
+			ls := newFlushSession(t, env.st, "s")
+			// HTTP/2 can finish the response before the last request DATA arrives.
+			f := &decode.Flow{ID: "f", Protocol: "HTTP/2", Method: "POST", Status: 200, BodyDone: true, ResponseBody: []byte("reply")}
+			ls.onFlow(f, true)
+			if err := ls.flush(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			ls.sink = afterFlowCommit{env.st, func() {
+				f.RequestBody = []byte("late request")
+				f.RequestBytes = uint64(len(f.RequestBody))
+				if before {
+					ls.onFlow(f, false)
+					return
+				}
+				// Split onFlow at its unlock so the old flush acknowledges before publish marks it dirty.
+				ls.mu.Lock()
+				ls.dflows[f.ID] = copyFlow(f)
+				ls.mu.Unlock()
+			}}
+			if err := ls.flush(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			ls.sink = env.st
+			if !before {
+				ls.publish(flowToProto(f), false)
+			}
+			if err := env.ing.persistLive(ctx, "s", ls, nil); err != nil {
+				t.Fatal(err)
+			}
+			out := &fakeBodyStream{ctx: ctx}
+			err := NewViewer(env.st, env.hub).GetBody(&trafficv1.GetBodyRequest{SessionId: "s", FlowId: f.ID}, out)
+			if err != nil || string(out.data) != "late request" {
+				t.Fatalf("persisted request = %q, err = %v", out.data, err)
+			}
+		})
+	}
+}
+
 // TestFlushWebSocketMessages is ADR-0011 §4: frames are written and dropped from the hub,
 // leaving a bounded tail rather than the whole conversation.
 func TestFlushWebSocketMessages(t *testing.T) {
@@ -542,7 +598,7 @@ func TestPeriodicFlushFailureClosesSubscribersAndHub(t *testing.T) {
 	ls := newFlushSession(t, st, sid)
 	ls.sink = failingSink{}
 	ls.onFlushErr = ing.onFlushError
-	hub.sessions[sid] = ls
+	hub.attach(sid, ls)
 	ls.startFlusher()
 
 	stream := &collectStream{ctx: ctx}
@@ -580,8 +636,7 @@ func TestPeriodicFlushFailureClosesSubscribersAndHub(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("stopCapture was not called")
 	}
-	waitFor(t, func() bool { return ing.beginFinalize(sid) == nil })
-	ing.endFinalize(sid)
+	waitFor(t, func() bool { return hub.runtime(sid) == nil })
 }
 
 type cancelOnLookupContext struct {
@@ -607,7 +662,7 @@ func testFlushFailureDuringCloseLookup(t *testing.T, force bool) {
 	const sid = "s-close-race"
 	env := newPushErrorTestEnv(t)
 	ls := newFlushSession(t, env.st, sid)
-	env.hub.sessions[sid] = ls
+	env.hub.attach(sid, ls)
 	ls.onFlushErr = env.ing.onFlushError
 	var stops atomic.Int32
 	env.ing.stopCapture = func(context.Context, string) error {
@@ -636,8 +691,8 @@ func testFlushFailureDuringCloseLookup(t *testing.T, force bool) {
 			}
 		})}
 		if force {
-			if _, err := env.ing.ForceCloseSession(lookup, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Internal {
-				t.Fatalf("force close = %v, want Internal", err)
+			if _, err := env.ing.ForceCloseSession(lookup, &trafficv1.CloseSessionRequest{SessionId: sid}); status.Code(err) != codes.Aborted && status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("force close = %v, want competing close", err)
 			}
 		} else if _, err := env.ing.finalizeSession(lookup, sid); status.Code(err) != codes.Canceled {
 			t.Fatalf("close = %v, want Canceled", err)
@@ -657,16 +712,17 @@ func TestFlushFailurePreservesCompetingTerminalResult(t *testing.T) {
 	const sid = "s-close-won"
 	env := newPushErrorTestEnv(t)
 	ls := newFlushSession(t, env.st, sid)
-	env.hub.sessions[sid] = ls
+	env.hub.attach(sid, ls)
 	close(ls.flushDone)
-	env.ing.beginFinalize(sid)
+	owner := env.hub.runtime(sid)
+	owner.stop()
 	env.ing.onFlushError(sid, errSinkFull)
-	env.hub.drain(sid)
+	ls.stopDecode()
 	ctx := context.Background()
 	if err := env.st.FinishSession(ctx, sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED, 0); err != nil {
 		t.Fatal(err)
 	}
-	env.ing.endFinalize(sid)
+	env.ing.complete(owner)
 	waitFor(t, func() bool { return env.hub.get(sid) == nil })
 	sess, err := env.st.GetSession(ctx, sid)
 	if err != nil || sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
@@ -688,7 +744,7 @@ func TestLiveClosePersistsDirtyFlowAfterCallerCancellation(t *testing.T) {
 	const sid = "s-live-cancel"
 	env := newPushErrorTestEnv(t)
 	ls := newFlushSession(t, env.st, sid)
-	env.hub.sessions[sid] = ls
+	env.hub.attach(sid, ls)
 	// No periodic writer: only the final flush can persist this flow.
 	close(ls.flushDone)
 	ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com"}, true)
@@ -719,7 +775,7 @@ type slowLocalPathStore struct {
 }
 
 func (s slowLocalPathStore) LocalPath(string) (string, bool) {
-	time.Sleep(pushPersistTimeout + time.Second)
+	time.Sleep(persistenceTimeout + time.Second)
 	return "", false
 }
 
@@ -730,7 +786,7 @@ func TestLiveCloseExcludesSlowFileWorkFromPersistenceDeadline(t *testing.T) {
 			ctx := context.Background()
 			env := newPushErrorTestEnv(t)
 			ls := newFlushSession(t, env.st, sid)
-			env.hub.sessions[sid] = ls
+			env.hub.attach(sid, ls)
 			close(ls.flushDone)
 			ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com"}, true)
 			if _, err := env.ing.obj.Put(pcapKey(sid), bytes.NewReader([]byte("pcap"))); err != nil {
@@ -741,7 +797,7 @@ func TestLiveCloseExcludesSlowFileWorkFromPersistenceDeadline(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				env.ing.tsharkVerify = true
+				env.ing.verifyTimeout = time.Minute
 			}
 			env.ing.obj = slowLocalPathStore{env.ing.obj}
 			synctest.Test(t, func(t *testing.T) {
@@ -750,7 +806,7 @@ func TestLiveCloseExcludesSlowFileWorkFromPersistenceDeadline(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if time.Since(start) <= pushPersistTimeout {
+				if time.Since(start) <= persistenceTimeout {
 					t.Fatalf("did not exercise slow %s", phase)
 				}
 				if sess := summary.GetSession(); sess.GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED || sess.GetFlowCount() != 1 {
@@ -785,7 +841,7 @@ func TestFinalFlushFailureNotifiesErrorNotClosed(t *testing.T) {
 	ls := newFlushSession(t, st, sid)
 	ls.sink = failingSink{}
 	ls.onFlushErr = ing.onFlushError
-	hub.sessions[sid] = ls
+	hub.attach(sid, ls)
 	ls.startFlusher()
 
 	if _, err := obj.Put(pcapKey(sid), bytes.NewReader([]byte("non-empty-pcap"))); err != nil {
@@ -801,9 +857,9 @@ func TestFinalFlushFailureNotifiesErrorNotClosed(t *testing.T) {
 
 	ls.onFlow(&decode.Flow{ID: "f1", Method: "GET", Authority: "example.com", Status: 200, BodyDone: true}, true)
 
-	_, closeErr := ing.CloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid})
+	_, closeErr := ing.ForceCloseSession(ctx, &trafficv1.CloseSessionRequest{SessionId: sid})
 	if closeErr == nil || !strings.Contains(closeErr.Error(), errSinkFull.Error()) {
-		t.Fatalf("CloseSession err = %v, want %q", closeErr, errSinkFull.Error())
+		t.Fatalf("ForceCloseSession err = %v, want %q", closeErr, errSinkFull.Error())
 	}
 
 	assertTerminalErrorStream(t, stream, done)
@@ -816,5 +872,19 @@ func TestFinalFlushFailureNotifiesErrorNotClosed(t *testing.T) {
 	}
 	if hub.get(sid) != nil {
 		t.Fatal("session remained in hub after final flush failure")
+	}
+}
+
+func TestStoppingOwnerIncludesLateFlusherFailure(t *testing.T) {
+	env := newPushErrorTestEnv(t)
+	const sid = "late-flusher"
+	ls := newFlushSession(t, env.st, sid)
+	ls.onFlushErr = env.ing.onFlushError
+	env.hub.attach(sid, ls)
+	owner := env.hub.runtime(sid)
+	go func() { <-ls.stopFlush; ls.failFlush(errSinkFull); close(ls.flushDone) }()
+	_, err := env.ing.finish(owner)
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), errSinkFull.Error()) || ls.finalStatus() != trafficv1.SessionStatus_SESSION_STATUS_ERROR {
+		t.Fatalf("completion=%v status=%v", err, ls.finalStatus())
 	}
 }

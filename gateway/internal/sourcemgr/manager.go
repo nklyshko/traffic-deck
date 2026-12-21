@@ -164,7 +164,7 @@ func resolveLauncher(name, capDir string) []string {
 }
 
 // New returns a manager over the given registry. gatewayAddr is where spawned sources
-// connect back for IngestService (OpenSession/UploadCapture).
+// connect back for IngestService (Capture).
 func New(gatewayAddr string, specs map[string]Spec) *Manager {
 	m := &Manager{
 		gatewayAddr: gatewayAddr,

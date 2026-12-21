@@ -3,6 +3,10 @@ phone, emulators and AVDs coexist, and which serial each choice ends up on."""
 
 from __future__ import annotations
 
+import signal
+import subprocess
+import threading
+
 import pytest
 
 from capture_android import androidbackend
@@ -126,6 +130,12 @@ def test_a_booted_emulator_still_serves_its_running_emulator_choice(monkeypatch)
     assert not b.serves(f"attach:{PHONE.serial}")
 
 
+def test_unprovisioned_start_never_falls_back_to_frida_17(monkeypatch):
+    b = backend(monkeypatch, [PHONE])
+    with pytest.raises(RuntimeError, match="not provisioned"):
+        b.start("com.example", "test", {"method": "frida"}, lambda _sid: None, threading.Event())
+
+
 def test_relay_session_forwards_remaining_lines_to_stderr(capsys):
     import io
     import time
@@ -145,6 +155,59 @@ def test_relay_session_forwards_remaining_lines_to_stderr(capsys):
         time.sleep(0.01)
     assert seen == ["abc-123"]
     assert "[frida] hooked SSL_new" in err
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_startup_timeout_reaps_partial_setup_once(monkeypatch, stuck):
+    signals, announced = [], []
+    stopping = threading.Event()
+    cleaned = threading.Event()
+
+    class Child:
+        pid = 1234
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            send(self.pid, signal.SIGKILL)
+            self.returncode = -signal.SIGKILL
+
+        def wait(self, timeout):
+            if signals[-1] == signal.SIGKILL:
+                self.returncode = -signal.SIGKILL
+            elif stuck or not cleaned.wait(2):
+                raise subprocess.TimeoutExpired("headless", timeout)
+            else:
+                self.returncode = 0
+            return self.returncode
+
+    def output():
+        yield "device rules installed\n"
+        assert stopping.wait(2)
+        yield "SESSION too-late\n"
+        if not stuck and signals == [signal.SIGINT]:
+            cleaned.set()
+
+    def send(pid, sig):
+        signals.append(sig)
+        stopping.set()
+
+    child = Child()
+    child.stdout = output()
+    monkeypatch.setattr(androidbackend, "_SESSION_GRACE", 0.05)
+    monkeypatch.setattr(androidbackend.frida_env, "python_cmd", lambda *args: ["headless"])
+    monkeypatch.setattr(androidbackend.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(androidbackend.os, "kill", send)
+    monkeypatch.setattr(androidbackend.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(androidbackend.os, "killpg", send)
+    b = backend(monkeypatch, [PHONE])
+    b._release = "10"
+    b.start("app", "test", {"frida": "test"}, announced.append, threading.Event())
+    assert signals == ([signal.SIGINT, signal.SIGTERM, signal.SIGKILL] if stuck else [signal.SIGINT])
+    assert cleaned.is_set() == (not stuck)
+    assert not announced
 
 
 def test_package_pids_matches_main_and_child_processes_only():

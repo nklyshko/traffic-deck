@@ -119,7 +119,13 @@ class RealAndroidBackend:
         method = params.get("method") or "frida"
         # Client and frida-server versions must match, so the capture runs under the version
         # chosen for this device. The proxy method loads no frida at all.
-        fver = None if method == "proxy" else params.get("frida") or self.frida_versions()[1]
+        fver = None if method == "proxy" else params.get("frida")
+        if method != "proxy":
+            if not self._release:
+                # recommended("") selects v17; on an unprovisioned Android <= 11 that is a
+                # guaranteed client/server mismatch, not a usable default.
+                raise RuntimeError("device is not provisioned; finish Describe before StartCapture")
+            fver = fver or self.frida_versions()[1]
         cmd = frida_env.python_cmd("capture_android.headless", fver)
         cmd += ["--method", method, "--package", package, "--gateway", self._gateway]
         if self._serial:
@@ -144,11 +150,12 @@ class RealAndroidBackend:
         finally:
             self._reap(proc)
 
-    @staticmethod
-    def _relay_session(proc, on_session) -> None:
+    @classmethod
+    def _relay_session(cls, proc, on_session) -> None:
         """Read the subprocess's stdout until it prints its session id (SESSION <id>), then
         keep passing it to the module's log, so its pipe never fills."""
-        if (sid := read_session_id(proc, grace=_SESSION_GRACE)) is not None:
+        sid = read_session_id(proc, grace=_SESSION_GRACE, on_timeout=lambda: cls._reap(proc))
+        if sid is not None:
             on_session(sid)
         def relay() -> None:
             for line in proc.stdout:
@@ -160,7 +167,7 @@ class RealAndroidBackend:
     def _reap(proc) -> None:
         """Bring the (detached) capture process down and wait for it to finish, so its
         session is closed on the gateway before we return. A single SIGINT asks the headless
-        run to wind down gracefully — stop tcpdump/frida, drain the upload, CloseSession (see
+        run to wind down gracefully — stop tcpdump/frida, drain and finish the stream (see
         capture_sdk.shutdown.GracefulInterrupt) — then we wait.
 
         The SIGINT goes to `proc` alone, NOT its process group. Under `uv run` (a checkout) uv

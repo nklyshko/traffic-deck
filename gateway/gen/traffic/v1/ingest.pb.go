@@ -70,78 +70,6 @@ func (CaptureMode) EnumDescriptor() ([]byte, []int) {
 	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{0}
 }
 
-type OpenSessionRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	Label string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
-	// How this source delivers its capture. The gateway acts on this once, here: a
-	// FLOWS session is registered live immediately, since it has no upload to start it.
-	Shape    SourceShape       `protobuf:"varint,2,opt,name=shape,proto3,enum=traffic.v1.SourceShape" json:"shape,omitempty"`
-	Metadata map[string]string `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// The tool opening the session ("chrome", "mitmproxy", a module's name), recorded as
-	// the session's provenance. See Session.source.
-	Source        string `protobuf:"bytes,4,opt,name=source,proto3" json:"source,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *OpenSessionRequest) Reset() {
-	*x = OpenSessionRequest{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[0]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *OpenSessionRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*OpenSessionRequest) ProtoMessage() {}
-
-func (x *OpenSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[0]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use OpenSessionRequest.ProtoReflect.Descriptor instead.
-func (*OpenSessionRequest) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{0}
-}
-
-func (x *OpenSessionRequest) GetLabel() string {
-	if x != nil {
-		return x.Label
-	}
-	return ""
-}
-
-func (x *OpenSessionRequest) GetShape() SourceShape {
-	if x != nil {
-		return x.Shape
-	}
-	return SourceShape_SOURCE_SHAPE_UNSPECIFIED
-}
-
-func (x *OpenSessionRequest) GetMetadata() map[string]string {
-	if x != nil {
-		return x.Metadata
-	}
-	return nil
-}
-
-func (x *OpenSessionRequest) GetSource() string {
-	if x != nil {
-		return x.Source
-	}
-	return ""
-}
-
 type SessionHandle struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -152,7 +80,7 @@ type SessionHandle struct {
 
 func (x *SessionHandle) Reset() {
 	*x = SessionHandle{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[1]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -164,7 +92,7 @@ func (x *SessionHandle) String() string {
 func (*SessionHandle) ProtoMessage() {}
 
 func (x *SessionHandle) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[1]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -177,7 +105,7 @@ func (x *SessionHandle) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionHandle.ProtoReflect.Descriptor instead.
 func (*SessionHandle) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{1}
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *SessionHandle) GetSessionId() string {
@@ -194,29 +122,34 @@ func (x *SessionHandle) GetMaxChunkBytes() uint32 {
 	return 0
 }
 
-type FileMeta struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	ExpectedSize  uint64                 `protobuf:"varint,2,opt,name=expected_size,json=expectedSize,proto3" json:"expected_size,omitempty"`
+type CaptureBegin struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Label    string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
+	Source   string                 `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	Metadata map[string]string      `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Required for PCAP; must be unspecified for FLOWS.
+	Mode CaptureMode `protobuf:"varint,4,opt,name=mode,proto3,enum=traffic.v1.CaptureMode" json:"mode,omitempty"`
+	// Required even for an empty session: the gateway selects a recorder before opened.
+	Shape         SourceShape `protobuf:"varint,5,opt,name=shape,proto3,enum=traffic.v1.SourceShape" json:"shape,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *FileMeta) Reset() {
-	*x = FileMeta{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[2]
+func (x *CaptureBegin) Reset() {
+	*x = CaptureBegin{}
+	mi := &file_traffic_v1_ingest_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *FileMeta) String() string {
+func (x *CaptureBegin) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*FileMeta) ProtoMessage() {}
+func (*CaptureBegin) ProtoMessage() {}
 
-func (x *FileMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[2]
+func (x *CaptureBegin) ProtoReflect() protoreflect.Message {
+	mi := &file_traffic_v1_ingest_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -227,127 +160,69 @@ func (x *FileMeta) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use FileMeta.ProtoReflect.Descriptor instead.
-func (*FileMeta) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{2}
+// Deprecated: Use CaptureBegin.ProtoReflect.Descriptor instead.
+func (*CaptureBegin) Descriptor() ([]byte, []int) {
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *FileMeta) GetName() string {
+func (x *CaptureBegin) GetLabel() string {
 	if x != nil {
-		return x.Name
+		return x.Label
 	}
 	return ""
 }
 
-func (x *FileMeta) GetExpectedSize() uint64 {
+func (x *CaptureBegin) GetSource() string {
 	if x != nil {
-		return x.ExpectedSize
-	}
-	return 0
-}
-
-// First frame of an UploadCapture stream.
-type UploadBegin struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	UploadId      string                 `protobuf:"bytes,2,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
-	Pcap          *FileMeta              `protobuf:"bytes,3,opt,name=pcap,proto3" json:"pcap,omitempty"`
-	Keylog        *FileMeta              `protobuf:"bytes,4,opt,name=keylog,proto3" json:"keylog,omitempty"`
-	Mode          CaptureMode            `protobuf:"varint,5,opt,name=mode,proto3,enum=traffic.v1.CaptureMode" json:"mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *UploadBegin) Reset() {
-	*x = UploadBegin{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *UploadBegin) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*UploadBegin) ProtoMessage() {}
-
-func (x *UploadBegin) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use UploadBegin.ProtoReflect.Descriptor instead.
-func (*UploadBegin) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *UploadBegin) GetSessionId() string {
-	if x != nil {
-		return x.SessionId
+		return x.Source
 	}
 	return ""
 }
 
-func (x *UploadBegin) GetUploadId() string {
+func (x *CaptureBegin) GetMetadata() map[string]string {
 	if x != nil {
-		return x.UploadId
-	}
-	return ""
-}
-
-func (x *UploadBegin) GetPcap() *FileMeta {
-	if x != nil {
-		return x.Pcap
+		return x.Metadata
 	}
 	return nil
 }
 
-func (x *UploadBegin) GetKeylog() *FileMeta {
-	if x != nil {
-		return x.Keylog
-	}
-	return nil
-}
-
-func (x *UploadBegin) GetMode() CaptureMode {
+func (x *CaptureBegin) GetMode() CaptureMode {
 	if x != nil {
 		return x.Mode
 	}
 	return CaptureMode_CAPTURE_MODE_UNSPECIFIED
 }
 
-// A run of bytes for one of the two files, at a byte offset (ordering + resume).
-type DataChunk struct {
+func (x *CaptureBegin) GetShape() SourceShape {
+	if x != nil {
+		return x.Shape
+	}
+	return SourceShape_SOURCE_SHAPE_UNSPECIFIED
+}
+
+type CaptureData struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Kind          FileKind               `protobuf:"varint,1,opt,name=kind,proto3,enum=traffic.v1.FileKind" json:"kind,omitempty"`
-	Offset        uint64                 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *DataChunk) Reset() {
-	*x = DataChunk{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[4]
+func (x *CaptureData) Reset() {
+	*x = CaptureData{}
+	mi := &file_traffic_v1_ingest_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *DataChunk) String() string {
+func (x *CaptureData) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*DataChunk) ProtoMessage() {}
+func (*CaptureData) ProtoMessage() {}
 
-func (x *DataChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[4]
+func (x *CaptureData) ProtoReflect() protoreflect.Message {
+	mi := &file_traffic_v1_ingest_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -358,54 +233,48 @@ func (x *DataChunk) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use DataChunk.ProtoReflect.Descriptor instead.
-func (*DataChunk) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{4}
+// Deprecated: Use CaptureData.ProtoReflect.Descriptor instead.
+func (*CaptureData) Descriptor() ([]byte, []int) {
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *DataChunk) GetKind() FileKind {
+func (x *CaptureData) GetKind() FileKind {
 	if x != nil {
 		return x.Kind
 	}
 	return FileKind_FILE_KIND_UNSPECIFIED
 }
 
-func (x *DataChunk) GetOffset() uint64 {
-	if x != nil {
-		return x.Offset
-	}
-	return 0
-}
-
-func (x *DataChunk) GetPayload() []byte {
+func (x *CaptureData) GetPayload() []byte {
 	if x != nil {
 		return x.Payload
 	}
 	return nil
 }
 
-type UploadEnd struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UploadId      string                 `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+type CaptureEnd struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Final findings such as browser PIDs are only known once recording stops.
+	Metadata      map[string]string `protobuf:"bytes,1,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *UploadEnd) Reset() {
-	*x = UploadEnd{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[5]
+func (x *CaptureEnd) Reset() {
+	*x = CaptureEnd{}
+	mi := &file_traffic_v1_ingest_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *UploadEnd) String() string {
+func (x *CaptureEnd) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*UploadEnd) ProtoMessage() {}
+func (*CaptureEnd) ProtoMessage() {}
 
-func (x *UploadEnd) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[5]
+func (x *CaptureEnd) ProtoReflect() protoreflect.Message {
+	mi := &file_traffic_v1_ingest_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -416,45 +285,46 @@ func (x *UploadEnd) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use UploadEnd.ProtoReflect.Descriptor instead.
-func (*UploadEnd) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{5}
+// Deprecated: Use CaptureEnd.ProtoReflect.Descriptor instead.
+func (*CaptureEnd) Descriptor() ([]byte, []int) {
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{3}
 }
 
-func (x *UploadEnd) GetUploadId() string {
+func (x *CaptureEnd) GetMetadata() map[string]string {
 	if x != nil {
-		return x.UploadId
+		return x.Metadata
 	}
-	return ""
+	return nil
 }
 
-type CaptureChunk struct {
+type CaptureRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Msg:
 	//
-	//	*CaptureChunk_Begin
-	//	*CaptureChunk_Data
-	//	*CaptureChunk_End
-	Msg           isCaptureChunk_Msg `protobuf_oneof:"msg"`
+	//	*CaptureRequest_Begin
+	//	*CaptureRequest_Data
+	//	*CaptureRequest_End
+	//	*CaptureRequest_Batch
+	Msg           isCaptureRequest_Msg `protobuf_oneof:"msg"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *CaptureChunk) Reset() {
-	*x = CaptureChunk{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[6]
+func (x *CaptureRequest) Reset() {
+	*x = CaptureRequest{}
+	mi := &file_traffic_v1_ingest_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *CaptureChunk) String() string {
+func (x *CaptureRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*CaptureChunk) ProtoMessage() {}
+func (*CaptureRequest) ProtoMessage() {}
 
-func (x *CaptureChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[6]
+func (x *CaptureRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_traffic_v1_ingest_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -465,91 +335,108 @@ func (x *CaptureChunk) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use CaptureChunk.ProtoReflect.Descriptor instead.
-func (*CaptureChunk) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{6}
+// Deprecated: Use CaptureRequest.ProtoReflect.Descriptor instead.
+func (*CaptureRequest) Descriptor() ([]byte, []int) {
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{4}
 }
 
-func (x *CaptureChunk) GetMsg() isCaptureChunk_Msg {
+func (x *CaptureRequest) GetMsg() isCaptureRequest_Msg {
 	if x != nil {
 		return x.Msg
 	}
 	return nil
 }
 
-func (x *CaptureChunk) GetBegin() *UploadBegin {
+func (x *CaptureRequest) GetBegin() *CaptureBegin {
 	if x != nil {
-		if x, ok := x.Msg.(*CaptureChunk_Begin); ok {
+		if x, ok := x.Msg.(*CaptureRequest_Begin); ok {
 			return x.Begin
 		}
 	}
 	return nil
 }
 
-func (x *CaptureChunk) GetData() *DataChunk {
+func (x *CaptureRequest) GetData() *CaptureData {
 	if x != nil {
-		if x, ok := x.Msg.(*CaptureChunk_Data); ok {
+		if x, ok := x.Msg.(*CaptureRequest_Data); ok {
 			return x.Data
 		}
 	}
 	return nil
 }
 
-func (x *CaptureChunk) GetEnd() *UploadEnd {
+func (x *CaptureRequest) GetEnd() *CaptureEnd {
 	if x != nil {
-		if x, ok := x.Msg.(*CaptureChunk_End); ok {
+		if x, ok := x.Msg.(*CaptureRequest_End); ok {
 			return x.End
 		}
 	}
 	return nil
 }
 
-type isCaptureChunk_Msg interface {
-	isCaptureChunk_Msg()
+func (x *CaptureRequest) GetBatch() *FlowBatch {
+	if x != nil {
+		if x, ok := x.Msg.(*CaptureRequest_Batch); ok {
+			return x.Batch
+		}
+	}
+	return nil
 }
 
-type CaptureChunk_Begin struct {
-	Begin *UploadBegin `protobuf:"bytes,1,opt,name=begin,proto3,oneof"`
+type isCaptureRequest_Msg interface {
+	isCaptureRequest_Msg()
 }
 
-type CaptureChunk_Data struct {
-	Data *DataChunk `protobuf:"bytes,2,opt,name=data,proto3,oneof"`
+type CaptureRequest_Begin struct {
+	Begin *CaptureBegin `protobuf:"bytes,1,opt,name=begin,proto3,oneof"`
 }
 
-type CaptureChunk_End struct {
-	End *UploadEnd `protobuf:"bytes,3,opt,name=end,proto3,oneof"`
+type CaptureRequest_Data struct {
+	Data *CaptureData `protobuf:"bytes,2,opt,name=data,proto3,oneof"`
 }
 
-func (*CaptureChunk_Begin) isCaptureChunk_Msg() {}
-
-func (*CaptureChunk_Data) isCaptureChunk_Msg() {}
-
-func (*CaptureChunk_End) isCaptureChunk_Msg() {}
-
-type UploadAck struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	UploadId       string                 `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
-	PcapReceived   uint64                 `protobuf:"varint,2,opt,name=pcap_received,json=pcapReceived,proto3" json:"pcap_received,omitempty"`
-	KeylogReceived uint64                 `protobuf:"varint,3,opt,name=keylog_received,json=keylogReceived,proto3" json:"keylog_received,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+type CaptureRequest_End struct {
+	End *CaptureEnd `protobuf:"bytes,3,opt,name=end,proto3,oneof"`
 }
 
-func (x *UploadAck) Reset() {
-	*x = UploadAck{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[7]
+type CaptureRequest_Batch struct {
+	Batch *FlowBatch `protobuf:"bytes,4,opt,name=batch,proto3,oneof"`
+}
+
+func (*CaptureRequest_Begin) isCaptureRequest_Msg() {}
+
+func (*CaptureRequest_Data) isCaptureRequest_Msg() {}
+
+func (*CaptureRequest_End) isCaptureRequest_Msg() {}
+
+func (*CaptureRequest_Batch) isCaptureRequest_Msg() {}
+
+type CaptureResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Msg:
+	//
+	//	*CaptureResponse_Opened
+	//	*CaptureResponse_Closed
+	Msg           isCaptureResponse_Msg `protobuf_oneof:"msg"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CaptureResponse) Reset() {
+	*x = CaptureResponse{}
+	mi := &file_traffic_v1_ingest_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *UploadAck) String() string {
+func (x *CaptureResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*UploadAck) ProtoMessage() {}
+func (*CaptureResponse) ProtoMessage() {}
 
-func (x *UploadAck) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[7]
+func (x *CaptureResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_traffic_v1_ingest_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -560,38 +447,57 @@ func (x *UploadAck) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use UploadAck.ProtoReflect.Descriptor instead.
-func (*UploadAck) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{7}
+// Deprecated: Use CaptureResponse.ProtoReflect.Descriptor instead.
+func (*CaptureResponse) Descriptor() ([]byte, []int) {
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *UploadAck) GetUploadId() string {
+func (x *CaptureResponse) GetMsg() isCaptureResponse_Msg {
 	if x != nil {
-		return x.UploadId
+		return x.Msg
 	}
-	return ""
+	return nil
 }
 
-func (x *UploadAck) GetPcapReceived() uint64 {
+func (x *CaptureResponse) GetOpened() *SessionHandle {
 	if x != nil {
-		return x.PcapReceived
+		if x, ok := x.Msg.(*CaptureResponse_Opened); ok {
+			return x.Opened
+		}
 	}
-	return 0
+	return nil
 }
 
-func (x *UploadAck) GetKeylogReceived() uint64 {
+func (x *CaptureResponse) GetClosed() *SessionSummary {
 	if x != nil {
-		return x.KeylogReceived
+		if x, ok := x.Msg.(*CaptureResponse_Closed); ok {
+			return x.Closed
+		}
 	}
-	return 0
+	return nil
 }
+
+type isCaptureResponse_Msg interface {
+	isCaptureResponse_Msg()
+}
+
+type CaptureResponse_Opened struct {
+	Opened *SessionHandle `protobuf:"bytes,1,opt,name=opened,proto3,oneof"`
+}
+
+type CaptureResponse_Closed struct {
+	Closed *SessionSummary `protobuf:"bytes,2,opt,name=closed,proto3,oneof"`
+}
+
+func (*CaptureResponse_Opened) isCaptureResponse_Msg() {}
+
+func (*CaptureResponse_Closed) isCaptureResponse_Msg() {}
 
 // Already-decoded flows (mitmproxy path) pushed for live view. A batch may carry flows,
 // WebSocket/raw-TCP messages (each message's flow_id references a pushed flow), and/or
 // ids of flows whose underlying TCP or WebSocket connection has closed.
 type FlowBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	Flows         []*Flow                `protobuf:"bytes,2,rep,name=flows,proto3" json:"flows,omitempty"`
 	Messages      []*Message             `protobuf:"bytes,3,rep,name=messages,proto3" json:"messages,omitempty"`
 	ClosedFlowIds []string               `protobuf:"bytes,4,rep,name=closed_flow_ids,json=closedFlowIds,proto3" json:"closed_flow_ids,omitempty"`
@@ -601,7 +507,7 @@ type FlowBatch struct {
 
 func (x *FlowBatch) Reset() {
 	*x = FlowBatch{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[8]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -613,7 +519,7 @@ func (x *FlowBatch) String() string {
 func (*FlowBatch) ProtoMessage() {}
 
 func (x *FlowBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[8]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -626,14 +532,7 @@ func (x *FlowBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FlowBatch.ProtoReflect.Descriptor instead.
 func (*FlowBatch) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{8}
-}
-
-func (x *FlowBatch) GetSessionId() string {
-	if x != nil {
-		return x.SessionId
-	}
-	return ""
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *FlowBatch) GetFlows() []*Flow {
@@ -657,66 +556,17 @@ func (x *FlowBatch) GetClosedFlowIds() []string {
 	return nil
 }
 
-type PushAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Accepted      uint32                 `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PushAck) Reset() {
-	*x = PushAck{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[9]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PushAck) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PushAck) ProtoMessage() {}
-
-func (x *PushAck) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[9]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PushAck.ProtoReflect.Descriptor instead.
-func (*PushAck) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{9}
-}
-
-func (x *PushAck) GetAccepted() uint32 {
-	if x != nil {
-		return x.Accepted
-	}
-	return 0
-}
-
 type CloseSessionRequest struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	// What the source learned while capturing and could not know at OpenSession, merged
-	// into the session's metadata before it is finalized. OpenSession metadata states
-	// intent ("prune this capture"); this states findings — the macOS per-process source
-	// reports the pids its browser's network process actually used, which only exist once
-	// the browser has been launched, and can grow if it replaces that process mid-capture.
-	Metadata      map[string]string `protobuf:"bytes,2,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Metadata      map[string]string      `protobuf:"bytes,2,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CloseSessionRequest) Reset() {
 	*x = CloseSessionRequest{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[10]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -728,7 +578,7 @@ func (x *CloseSessionRequest) String() string {
 func (*CloseSessionRequest) ProtoMessage() {}
 
 func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[10]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -741,7 +591,7 @@ func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseSessionRequest.ProtoReflect.Descriptor instead.
 func (*CloseSessionRequest) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{10}
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CloseSessionRequest) GetSessionId() string {
@@ -767,7 +617,7 @@ type SessionSummary struct {
 
 func (x *SessionSummary) Reset() {
 	*x = SessionSummary{}
-	mi := &file_traffic_v1_ingest_proto_msgTypes[11]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -779,7 +629,7 @@ func (x *SessionSummary) String() string {
 func (*SessionSummary) ProtoMessage() {}
 
 func (x *SessionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_traffic_v1_ingest_proto_msgTypes[11]
+	mi := &file_traffic_v1_ingest_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -792,7 +642,7 @@ func (x *SessionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionSummary.ProtoReflect.Descriptor instead.
 func (*SessionSummary) Descriptor() ([]byte, []int) {
-	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{11}
+	return file_traffic_v1_ingest_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *SessionSummary) GetSession() *Session {
@@ -807,52 +657,44 @@ var File_traffic_v1_ingest_proto protoreflect.FileDescriptor
 const file_traffic_v1_ingest_proto_rawDesc = "" +
 	"\n" +
 	"\x17traffic/v1/ingest.proto\x12\n" +
-	"traffic.v1\x1a\x17traffic/v1/common.proto\"\xf8\x01\n" +
-	"\x12OpenSessionRequest\x12\x14\n" +
-	"\x05label\x18\x01 \x01(\tR\x05label\x12-\n" +
-	"\x05shape\x18\x02 \x01(\x0e2\x17.traffic.v1.SourceShapeR\x05shape\x12H\n" +
-	"\bmetadata\x18\x03 \x03(\v2,.traffic.v1.OpenSessionRequest.MetadataEntryR\bmetadata\x12\x16\n" +
-	"\x06source\x18\x04 \x01(\tR\x06source\x1a;\n" +
-	"\rMetadataEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
+	"traffic.v1\x1a\x17traffic/v1/common.proto\"j\n" +
 	"\rSessionHandle\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12&\n" +
-	"\x0fmax_chunk_bytes\x18\x02 \x01(\rR\rmaxChunkBytes\"C\n" +
-	"\bFileMeta\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
-	"\rexpected_size\x18\x02 \x01(\x04R\fexpectedSize\"\xce\x01\n" +
-	"\vUploadBegin\x12\x1d\n" +
+	"\x0fmax_chunk_bytes\x18\x02 \x01(\rR\rmaxChunkBytesJ\x04\b\x03\x10\x04R\fupload_token\"\x99\x02\n" +
+	"\fCaptureBegin\x12\x14\n" +
+	"\x05label\x18\x01 \x01(\tR\x05label\x12\x16\n" +
+	"\x06source\x18\x02 \x01(\tR\x06source\x12B\n" +
+	"\bmetadata\x18\x03 \x03(\v2&.traffic.v1.CaptureBegin.MetadataEntryR\bmetadata\x12+\n" +
+	"\x04mode\x18\x04 \x01(\x0e2\x17.traffic.v1.CaptureModeR\x04mode\x12-\n" +
+	"\x05shape\x18\x05 \x01(\x0e2\x17.traffic.v1.SourceShapeR\x05shape\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"Q\n" +
+	"\vCaptureData\x12(\n" +
+	"\x04kind\x18\x01 \x01(\x0e2\x14.traffic.v1.FileKindR\x04kind\x12\x18\n" +
+	"\apayload\x18\x02 \x01(\fR\apayload\"\x8b\x01\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
-	"\tupload_id\x18\x02 \x01(\tR\buploadId\x12(\n" +
-	"\x04pcap\x18\x03 \x01(\v2\x14.traffic.v1.FileMetaR\x04pcap\x12,\n" +
-	"\x06keylog\x18\x04 \x01(\v2\x14.traffic.v1.FileMetaR\x06keylog\x12+\n" +
-	"\x04mode\x18\x05 \x01(\x0e2\x17.traffic.v1.CaptureModeR\x04mode\"g\n" +
-	"\tDataChunk\x12(\n" +
-	"\x04kind\x18\x01 \x01(\x0e2\x14.traffic.v1.FileKindR\x04kind\x12\x16\n" +
-	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x18\n" +
-	"\apayload\x18\x03 \x01(\fR\apayload\"(\n" +
-	"\tUploadEnd\x12\x1b\n" +
-	"\tupload_id\x18\x01 \x01(\tR\buploadId\"\x9e\x01\n" +
-	"\fCaptureChunk\x12/\n" +
-	"\x05begin\x18\x01 \x01(\v2\x17.traffic.v1.UploadBeginH\x00R\x05begin\x12+\n" +
-	"\x04data\x18\x02 \x01(\v2\x15.traffic.v1.DataChunkH\x00R\x04data\x12)\n" +
-	"\x03end\x18\x03 \x01(\v2\x15.traffic.v1.UploadEndH\x00R\x03endB\x05\n" +
-	"\x03msg\"v\n" +
-	"\tUploadAck\x12\x1b\n" +
-	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12#\n" +
-	"\rpcap_received\x18\x02 \x01(\x04R\fpcapReceived\x12'\n" +
-	"\x0fkeylog_received\x18\x03 \x01(\x04R\x0ekeylogReceived\"\xab\x01\n" +
-	"\tFlowBatch\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\x12&\n" +
+	"CaptureEnd\x12@\n" +
+	"\bmetadata\x18\x01 \x03(\v2$.traffic.v1.CaptureEnd.MetadataEntryR\bmetadata\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd3\x01\n" +
+	"\x0eCaptureRequest\x120\n" +
+	"\x05begin\x18\x01 \x01(\v2\x18.traffic.v1.CaptureBeginH\x00R\x05begin\x12-\n" +
+	"\x04data\x18\x02 \x01(\v2\x17.traffic.v1.CaptureDataH\x00R\x04data\x12*\n" +
+	"\x03end\x18\x03 \x01(\v2\x16.traffic.v1.CaptureEndH\x00R\x03end\x12-\n" +
+	"\x05batch\x18\x04 \x01(\v2\x15.traffic.v1.FlowBatchH\x00R\x05batchB\x05\n" +
+	"\x03msg\"\x83\x01\n" +
+	"\x0fCaptureResponse\x123\n" +
+	"\x06opened\x18\x01 \x01(\v2\x19.traffic.v1.SessionHandleH\x00R\x06opened\x124\n" +
+	"\x06closed\x18\x02 \x01(\v2\x1a.traffic.v1.SessionSummaryH\x00R\x06closedB\x05\n" +
+	"\x03msg\"\x9e\x01\n" +
+	"\tFlowBatch\x12&\n" +
 	"\x05flows\x18\x02 \x03(\v2\x10.traffic.v1.FlowR\x05flows\x12/\n" +
 	"\bmessages\x18\x03 \x03(\v2\x13.traffic.v1.MessageR\bmessages\x12&\n" +
-	"\x0fclosed_flow_ids\x18\x04 \x03(\tR\rclosedFlowIds\"%\n" +
-	"\aPushAck\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\rR\baccepted\"\xbc\x01\n" +
+	"\x0fclosed_flow_ids\x18\x04 \x03(\tR\rclosedFlowIdsJ\x04\b\x01\x10\x02R\n" +
+	"session_id\"\xbc\x01\n" +
 	"\x13CloseSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12I\n" +
@@ -865,12 +707,9 @@ const file_traffic_v1_ingest_proto_rawDesc = "" +
 	"\vCaptureMode\x12\x1c\n" +
 	"\x18CAPTURE_MODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bCAPTURE_MODE_STREAMING_LIVE\x10\x01\x12\x1f\n" +
-	"\x1bCAPTURE_MODE_BATCH_ON_CLOSE\x10\x022\xf7\x02\n" +
-	"\rIngestService\x12H\n" +
-	"\vOpenSession\x12\x1e.traffic.v1.OpenSessionRequest\x1a\x19.traffic.v1.SessionHandle\x12B\n" +
-	"\rUploadCapture\x12\x18.traffic.v1.CaptureChunk\x1a\x15.traffic.v1.UploadAck(\x01\x129\n" +
-	"\tPushFlows\x12\x15.traffic.v1.FlowBatch\x1a\x13.traffic.v1.PushAck(\x01\x12K\n" +
-	"\fCloseSession\x12\x1f.traffic.v1.CloseSessionRequest\x1a\x1a.traffic.v1.SessionSummary\x12P\n" +
+	"\x1bCAPTURE_MODE_BATCH_ON_CLOSE\x10\x022\xa9\x01\n" +
+	"\rIngestService\x12F\n" +
+	"\aCapture\x12\x1a.traffic.v1.CaptureRequest\x1a\x1b.traffic.v1.CaptureResponse(\x010\x01\x12P\n" +
 	"\x11ForceCloseSession\x12\x1f.traffic.v1.CloseSessionRequest\x1a\x1a.traffic.v1.SessionSummaryB\xa9\x01\n" +
 	"\x0ecom.traffic.v1B\vIngestProtoP\x01ZAgithub.com/nklyshko/traffic-deck/gateway/gen/traffic/v1;trafficv1\xa2\x02\x03TXX\xaa\x02\n" +
 	"Traffic.V1\xca\x02\n" +
@@ -889,58 +728,52 @@ func file_traffic_v1_ingest_proto_rawDescGZIP() []byte {
 }
 
 var file_traffic_v1_ingest_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_traffic_v1_ingest_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_traffic_v1_ingest_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_traffic_v1_ingest_proto_goTypes = []any{
 	(CaptureMode)(0),            // 0: traffic.v1.CaptureMode
-	(*OpenSessionRequest)(nil),  // 1: traffic.v1.OpenSessionRequest
-	(*SessionHandle)(nil),       // 2: traffic.v1.SessionHandle
-	(*FileMeta)(nil),            // 3: traffic.v1.FileMeta
-	(*UploadBegin)(nil),         // 4: traffic.v1.UploadBegin
-	(*DataChunk)(nil),           // 5: traffic.v1.DataChunk
-	(*UploadEnd)(nil),           // 6: traffic.v1.UploadEnd
-	(*CaptureChunk)(nil),        // 7: traffic.v1.CaptureChunk
-	(*UploadAck)(nil),           // 8: traffic.v1.UploadAck
-	(*FlowBatch)(nil),           // 9: traffic.v1.FlowBatch
-	(*PushAck)(nil),             // 10: traffic.v1.PushAck
-	(*CloseSessionRequest)(nil), // 11: traffic.v1.CloseSessionRequest
-	(*SessionSummary)(nil),      // 12: traffic.v1.SessionSummary
-	nil,                         // 13: traffic.v1.OpenSessionRequest.MetadataEntry
-	nil,                         // 14: traffic.v1.CloseSessionRequest.MetadataEntry
-	(SourceShape)(0),            // 15: traffic.v1.SourceShape
-	(FileKind)(0),               // 16: traffic.v1.FileKind
-	(*Flow)(nil),                // 17: traffic.v1.Flow
-	(*Message)(nil),             // 18: traffic.v1.Message
-	(*Session)(nil),             // 19: traffic.v1.Session
+	(*SessionHandle)(nil),       // 1: traffic.v1.SessionHandle
+	(*CaptureBegin)(nil),        // 2: traffic.v1.CaptureBegin
+	(*CaptureData)(nil),         // 3: traffic.v1.CaptureData
+	(*CaptureEnd)(nil),          // 4: traffic.v1.CaptureEnd
+	(*CaptureRequest)(nil),      // 5: traffic.v1.CaptureRequest
+	(*CaptureResponse)(nil),     // 6: traffic.v1.CaptureResponse
+	(*FlowBatch)(nil),           // 7: traffic.v1.FlowBatch
+	(*CloseSessionRequest)(nil), // 8: traffic.v1.CloseSessionRequest
+	(*SessionSummary)(nil),      // 9: traffic.v1.SessionSummary
+	nil,                         // 10: traffic.v1.CaptureBegin.MetadataEntry
+	nil,                         // 11: traffic.v1.CaptureEnd.MetadataEntry
+	nil,                         // 12: traffic.v1.CloseSessionRequest.MetadataEntry
+	(SourceShape)(0),            // 13: traffic.v1.SourceShape
+	(FileKind)(0),               // 14: traffic.v1.FileKind
+	(*Flow)(nil),                // 15: traffic.v1.Flow
+	(*Message)(nil),             // 16: traffic.v1.Message
+	(*Session)(nil),             // 17: traffic.v1.Session
 }
 var file_traffic_v1_ingest_proto_depIdxs = []int32{
-	15, // 0: traffic.v1.OpenSessionRequest.shape:type_name -> traffic.v1.SourceShape
-	13, // 1: traffic.v1.OpenSessionRequest.metadata:type_name -> traffic.v1.OpenSessionRequest.MetadataEntry
-	3,  // 2: traffic.v1.UploadBegin.pcap:type_name -> traffic.v1.FileMeta
-	3,  // 3: traffic.v1.UploadBegin.keylog:type_name -> traffic.v1.FileMeta
-	0,  // 4: traffic.v1.UploadBegin.mode:type_name -> traffic.v1.CaptureMode
-	16, // 5: traffic.v1.DataChunk.kind:type_name -> traffic.v1.FileKind
-	4,  // 6: traffic.v1.CaptureChunk.begin:type_name -> traffic.v1.UploadBegin
-	5,  // 7: traffic.v1.CaptureChunk.data:type_name -> traffic.v1.DataChunk
-	6,  // 8: traffic.v1.CaptureChunk.end:type_name -> traffic.v1.UploadEnd
-	17, // 9: traffic.v1.FlowBatch.flows:type_name -> traffic.v1.Flow
-	18, // 10: traffic.v1.FlowBatch.messages:type_name -> traffic.v1.Message
-	14, // 11: traffic.v1.CloseSessionRequest.metadata:type_name -> traffic.v1.CloseSessionRequest.MetadataEntry
-	19, // 12: traffic.v1.SessionSummary.session:type_name -> traffic.v1.Session
-	1,  // 13: traffic.v1.IngestService.OpenSession:input_type -> traffic.v1.OpenSessionRequest
-	7,  // 14: traffic.v1.IngestService.UploadCapture:input_type -> traffic.v1.CaptureChunk
-	9,  // 15: traffic.v1.IngestService.PushFlows:input_type -> traffic.v1.FlowBatch
-	11, // 16: traffic.v1.IngestService.CloseSession:input_type -> traffic.v1.CloseSessionRequest
-	11, // 17: traffic.v1.IngestService.ForceCloseSession:input_type -> traffic.v1.CloseSessionRequest
-	2,  // 18: traffic.v1.IngestService.OpenSession:output_type -> traffic.v1.SessionHandle
-	8,  // 19: traffic.v1.IngestService.UploadCapture:output_type -> traffic.v1.UploadAck
-	10, // 20: traffic.v1.IngestService.PushFlows:output_type -> traffic.v1.PushAck
-	12, // 21: traffic.v1.IngestService.CloseSession:output_type -> traffic.v1.SessionSummary
-	12, // 22: traffic.v1.IngestService.ForceCloseSession:output_type -> traffic.v1.SessionSummary
-	18, // [18:23] is the sub-list for method output_type
-	13, // [13:18] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	10, // 0: traffic.v1.CaptureBegin.metadata:type_name -> traffic.v1.CaptureBegin.MetadataEntry
+	0,  // 1: traffic.v1.CaptureBegin.mode:type_name -> traffic.v1.CaptureMode
+	13, // 2: traffic.v1.CaptureBegin.shape:type_name -> traffic.v1.SourceShape
+	14, // 3: traffic.v1.CaptureData.kind:type_name -> traffic.v1.FileKind
+	11, // 4: traffic.v1.CaptureEnd.metadata:type_name -> traffic.v1.CaptureEnd.MetadataEntry
+	2,  // 5: traffic.v1.CaptureRequest.begin:type_name -> traffic.v1.CaptureBegin
+	3,  // 6: traffic.v1.CaptureRequest.data:type_name -> traffic.v1.CaptureData
+	4,  // 7: traffic.v1.CaptureRequest.end:type_name -> traffic.v1.CaptureEnd
+	7,  // 8: traffic.v1.CaptureRequest.batch:type_name -> traffic.v1.FlowBatch
+	1,  // 9: traffic.v1.CaptureResponse.opened:type_name -> traffic.v1.SessionHandle
+	9,  // 10: traffic.v1.CaptureResponse.closed:type_name -> traffic.v1.SessionSummary
+	15, // 11: traffic.v1.FlowBatch.flows:type_name -> traffic.v1.Flow
+	16, // 12: traffic.v1.FlowBatch.messages:type_name -> traffic.v1.Message
+	12, // 13: traffic.v1.CloseSessionRequest.metadata:type_name -> traffic.v1.CloseSessionRequest.MetadataEntry
+	17, // 14: traffic.v1.SessionSummary.session:type_name -> traffic.v1.Session
+	5,  // 15: traffic.v1.IngestService.Capture:input_type -> traffic.v1.CaptureRequest
+	8,  // 16: traffic.v1.IngestService.ForceCloseSession:input_type -> traffic.v1.CloseSessionRequest
+	6,  // 17: traffic.v1.IngestService.Capture:output_type -> traffic.v1.CaptureResponse
+	9,  // 18: traffic.v1.IngestService.ForceCloseSession:output_type -> traffic.v1.SessionSummary
+	17, // [17:19] is the sub-list for method output_type
+	15, // [15:17] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_traffic_v1_ingest_proto_init() }
@@ -949,10 +782,15 @@ func file_traffic_v1_ingest_proto_init() {
 		return
 	}
 	file_traffic_v1_common_proto_init()
-	file_traffic_v1_ingest_proto_msgTypes[6].OneofWrappers = []any{
-		(*CaptureChunk_Begin)(nil),
-		(*CaptureChunk_Data)(nil),
-		(*CaptureChunk_End)(nil),
+	file_traffic_v1_ingest_proto_msgTypes[4].OneofWrappers = []any{
+		(*CaptureRequest_Begin)(nil),
+		(*CaptureRequest_Data)(nil),
+		(*CaptureRequest_End)(nil),
+		(*CaptureRequest_Batch)(nil),
+	}
+	file_traffic_v1_ingest_proto_msgTypes[5].OneofWrappers = []any{
+		(*CaptureResponse_Opened)(nil),
+		(*CaptureResponse_Closed)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -960,7 +798,7 @@ func file_traffic_v1_ingest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_traffic_v1_ingest_proto_rawDesc), len(file_traffic_v1_ingest_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   14,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

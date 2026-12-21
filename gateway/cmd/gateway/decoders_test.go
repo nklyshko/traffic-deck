@@ -590,6 +590,9 @@ func TestCLIDecodersTestExitsNonZeroOnWebSocketFailures(t *testing.T) {
 			if stdout.Len() == 0 {
 				t.Fatalf("expected decoded message JSON on stdout, got empty (stderr=%s)", stderr.String())
 			}
+			if strings.Contains(stderr.String(), "decoder host stream failed") {
+				t.Fatalf("successful replay reported a decoder host failure during shutdown:\n%s", stderr.String())
+			}
 		})
 	}
 }

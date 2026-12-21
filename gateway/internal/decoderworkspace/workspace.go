@@ -554,13 +554,11 @@ func syncRequiredLaunch(ver, desired, msg string) Launch {
 
 // Select performs no builds, downloads, Python invocations, or writes.
 func (w *Workspace) Select(_ context.Context) (Launch, error) {
-	_, d, err := readConfig(w.home)
-	if err != nil {
-		return Launch{Status: StatusUnavailable}, err
-	}
-	desired, _, err := declarationState(d)
-	if err != nil {
-		return Launch{Status: StatusUnavailable}, err
+	// Invalid edits block sync, not an independently validated active generation.
+	_, d, configErr := readConfig(w.home)
+	var desired string
+	if configErr == nil {
+		desired, _, configErr = declarationState(d)
 	}
 	ver := w.buildVersion()
 	sourceDigest, err := w.devSourceDigest()
@@ -590,7 +588,7 @@ func (w *Workspace) Select(_ context.Context) (Launch, error) {
 			staleMsg = "installed TrafficDeck prefix moved; run trafficdeck decoders sync"
 		}
 		if staleMsg != "" {
-			if !d.custom() {
+			if configErr == nil && !d.custom() {
 				return w.builtinLaunch(ver, desired)
 			}
 			return syncRequiredLaunch(ver, desired, staleMsg), nil
@@ -599,18 +597,24 @@ func (w *Workspace) Select(_ context.Context) (Launch, error) {
 			return Launch{Version: ver, EnvID: active.EnvID, DesiredHash: desired, Status: StatusUnavailable},
 				fmt.Errorf("selected decoder environment unavailable: %w", err)
 		}
-		status := StatusReady
-		if desired != active.DesiredHash {
-			status = StatusPending
-		}
-		return Launch{
+		launch := Launch{
 			Argv:        hostArgv(python),
 			Version:     ver,
 			EnvID:       active.EnvID,
-			Status:      status,
+			Status:      StatusReady,
 			DesiredHash: desired,
 			ActiveHash:  active.DesiredHash,
-		}, nil
+		}
+		if configErr != nil || desired != active.DesiredHash {
+			launch.Status = StatusPending
+		}
+		if configErr != nil {
+			launch.Diagnostics = []string{"pending configuration: check decoders.toml and run trafficdeck decoders sync"}
+		}
+		return launch, nil
+	}
+	if configErr != nil {
+		return Launch{Version: ver, Status: StatusUnavailable}, configErr
 	}
 	if !os.IsNotExist(activeErr) {
 		return Launch{Version: ver, DesiredHash: desired, Status: StatusUnavailable}, activeErr

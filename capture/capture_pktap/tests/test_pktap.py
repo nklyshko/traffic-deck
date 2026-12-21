@@ -479,7 +479,7 @@ def _other_thread_gets_priv_lock():
 
 
 def test_only_signalling_tcpdump_holds_the_priv_lock(monkeypatch):
-    # Holding PRIV_LOCK through the whole stop (upload drain, CloseSession) blocked describe
+    # Holding PRIV_LOCK through the whole stop (upload drain, finalization) blocked describe
     # and start for as long as a close took. Only the signalling step needs it.
     from capture_pktap.capture import PktapCapture
     from capture_sdk.livecapture import KeylogCapture

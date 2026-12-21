@@ -212,14 +212,11 @@ def _capture(argv) -> None:
                 cap.wait(interrupt.event)
             finally:
                 try:
-                    ack, summary = cap.stop()
-                    if ack:
-                        print(f"uploaded pcap={ack.pcap_received}B keylog={ack.keylog_received}B",
-                              flush=True)
-                    if summary:
-                        print(f"closed session {sid}: {summary.session.flow_count} flows", flush=True)
+                    session = cap.stop().session
+                    print(f"captured pcap={session.pcap_bytes}B keylog={session.keylog_bytes}B", flush=True)
+                    print(f"closed session {sid}: {session.flow_count} flows", flush=True)
                 except KeyboardInterrupt:
-                    print("aborted — session left open (gateway closes it on timeout)", flush=True)
+                    print("aborted — capture stream disconnected", flush=True)
                     raise
     except KeyboardInterrupt:
         sys.exit(130)

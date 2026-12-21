@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_group TEXT NOT NULL DEFAULT ''    -- free-text group label for organizing sessions
 );
 
--- Opaque per-session metadata supplied by the capture source at OpenSession (e.g.
+-- Opaque per-session metadata supplied by the capture source at CaptureBegin (e.g.
 -- viewer.columns declaring the viewer's default table columns). A side table so
 -- existing catalogs keep reading cleanly (it's just empty for them).
 CREATE TABLE IF NOT EXISTS session_metadata (

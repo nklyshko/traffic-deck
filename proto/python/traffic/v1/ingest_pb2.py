@@ -25,47 +25,45 @@ _sym_db = _symbol_database.Default()
 from traffic.v1 import common_pb2 as traffic_dot_v1_dot_common__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x17traffic/v1/ingest.proto\x12\ntraffic.v1\x1a\x17traffic/v1/common.proto\"\xcc\x01\n\x12OpenSessionRequest\x12\r\n\x05label\x18\x01 \x01(\t\x12&\n\x05shape\x18\x02 \x01(\x0e\x32\x17.traffic.v1.SourceShape\x12>\n\x08metadata\x18\x03 \x03(\x0b\x32,.traffic.v1.OpenSessionRequest.MetadataEntry\x12\x0e\n\x06source\x18\x04 \x01(\t\x1a/\n\rMetadataEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"<\n\rSessionHandle\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x17\n\x0fmax_chunk_bytes\x18\x02 \x01(\r\"/\n\x08\x46ileMeta\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x15\n\rexpected_size\x18\x02 \x01(\x04\"\xa5\x01\n\x0bUploadBegin\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x11\n\tupload_id\x18\x02 \x01(\t\x12\"\n\x04pcap\x18\x03 \x01(\x0b\x32\x14.traffic.v1.FileMeta\x12$\n\x06keylog\x18\x04 \x01(\x0b\x32\x14.traffic.v1.FileMeta\x12%\n\x04mode\x18\x05 \x01(\x0e\x32\x17.traffic.v1.CaptureMode\"P\n\tDataChunk\x12\"\n\x04kind\x18\x01 \x01(\x0e\x32\x14.traffic.v1.FileKind\x12\x0e\n\x06offset\x18\x02 \x01(\x04\x12\x0f\n\x07payload\x18\x03 \x01(\x0c\"\x1e\n\tUploadEnd\x12\x11\n\tupload_id\x18\x01 \x01(\t\"\x8c\x01\n\x0c\x43\x61ptureChunk\x12(\n\x05\x62\x65gin\x18\x01 \x01(\x0b\x32\x17.traffic.v1.UploadBeginH\x00\x12%\n\x04\x64\x61ta\x18\x02 \x01(\x0b\x32\x15.traffic.v1.DataChunkH\x00\x12$\n\x03\x65nd\x18\x03 \x01(\x0b\x32\x15.traffic.v1.UploadEndH\x00\x42\x05\n\x03msg\"N\n\tUploadAck\x12\x11\n\tupload_id\x18\x01 \x01(\t\x12\x15\n\rpcap_received\x18\x02 \x01(\x04\x12\x17\n\x0fkeylog_received\x18\x03 \x01(\x04\"\x80\x01\n\tFlowBatch\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x1f\n\x05\x66lows\x18\x02 \x03(\x0b\x32\x10.traffic.v1.Flow\x12%\n\x08messages\x18\x03 \x03(\x0b\x32\x13.traffic.v1.Message\x12\x17\n\x0f\x63losed_flow_ids\x18\x04 \x03(\t\"\x1b\n\x07PushAck\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x01 \x01(\r\"\x9b\x01\n\x13\x43loseSessionRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12?\n\x08metadata\x18\x02 \x03(\x0b\x32-.traffic.v1.CloseSessionRequest.MetadataEntry\x1a/\n\rMetadataEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"6\n\x0eSessionSummary\x12$\n\x07session\x18\x01 \x01(\x0b\x32\x13.traffic.v1.Session*m\n\x0b\x43\x61ptureMode\x12\x1c\n\x18\x43\x41PTURE_MODE_UNSPECIFIED\x10\x00\x12\x1f\n\x1b\x43\x41PTURE_MODE_STREAMING_LIVE\x10\x01\x12\x1f\n\x1b\x43\x41PTURE_MODE_BATCH_ON_CLOSE\x10\x02\x32\xf7\x02\n\rIngestService\x12H\n\x0bOpenSession\x12\x1e.traffic.v1.OpenSessionRequest\x1a\x19.traffic.v1.SessionHandle\x12\x42\n\rUploadCapture\x12\x18.traffic.v1.CaptureChunk\x1a\x15.traffic.v1.UploadAck(\x01\x12\x39\n\tPushFlows\x12\x15.traffic.v1.FlowBatch\x1a\x13.traffic.v1.PushAck(\x01\x12K\n\x0c\x43loseSession\x12\x1f.traffic.v1.CloseSessionRequest\x1a\x1a.traffic.v1.SessionSummary\x12P\n\x11\x46orceCloseSession\x12\x1f.traffic.v1.CloseSessionRequest\x1a\x1a.traffic.v1.SessionSummaryb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x17traffic/v1/ingest.proto\x12\ntraffic.v1\x1a\x17traffic/v1/common.proto\"P\n\rSessionHandle\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12\x17\n\x0fmax_chunk_bytes\x18\x02 \x01(\rJ\x04\x08\x03\x10\x04R\x0cupload_token\"\xe7\x01\n\x0c\x43\x61ptureBegin\x12\r\n\x05label\x18\x01 \x01(\t\x12\x0e\n\x06source\x18\x02 \x01(\t\x12\x38\n\x08metadata\x18\x03 \x03(\x0b\x32&.traffic.v1.CaptureBegin.MetadataEntry\x12%\n\x04mode\x18\x04 \x01(\x0e\x32\x17.traffic.v1.CaptureMode\x12&\n\x05shape\x18\x05 \x01(\x0e\x32\x17.traffic.v1.SourceShape\x1a/\n\rMetadataEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"B\n\x0b\x43\x61ptureData\x12\"\n\x04kind\x18\x01 \x01(\x0e\x32\x14.traffic.v1.FileKind\x12\x0f\n\x07payload\x18\x02 \x01(\x0c\"u\n\nCaptureEnd\x12\x36\n\x08metadata\x18\x01 \x03(\x0b\x32$.traffic.v1.CaptureEnd.MetadataEntry\x1a/\n\rMetadataEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"\xba\x01\n\x0e\x43\x61ptureRequest\x12)\n\x05\x62\x65gin\x18\x01 \x01(\x0b\x32\x18.traffic.v1.CaptureBeginH\x00\x12\'\n\x04\x64\x61ta\x18\x02 \x01(\x0b\x32\x17.traffic.v1.CaptureDataH\x00\x12%\n\x03\x65nd\x18\x03 \x01(\x0b\x32\x16.traffic.v1.CaptureEndH\x00\x12&\n\x05\x62\x61tch\x18\x04 \x01(\x0b\x32\x15.traffic.v1.FlowBatchH\x00\x42\x05\n\x03msg\"s\n\x0f\x43\x61ptureResponse\x12+\n\x06opened\x18\x01 \x01(\x0b\x32\x19.traffic.v1.SessionHandleH\x00\x12,\n\x06\x63losed\x18\x02 \x01(\x0b\x32\x1a.traffic.v1.SessionSummaryH\x00\x42\x05\n\x03msg\"~\n\tFlowBatch\x12\x1f\n\x05\x66lows\x18\x02 \x03(\x0b\x32\x10.traffic.v1.Flow\x12%\n\x08messages\x18\x03 \x03(\x0b\x32\x13.traffic.v1.Message\x12\x17\n\x0f\x63losed_flow_ids\x18\x04 \x03(\tJ\x04\x08\x01\x10\x02R\nsession_id\"\x9b\x01\n\x13\x43loseSessionRequest\x12\x12\n\nsession_id\x18\x01 \x01(\t\x12?\n\x08metadata\x18\x02 \x03(\x0b\x32-.traffic.v1.CloseSessionRequest.MetadataEntry\x1a/\n\rMetadataEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"6\n\x0eSessionSummary\x12$\n\x07session\x18\x01 \x01(\x0b\x32\x13.traffic.v1.Session*m\n\x0b\x43\x61ptureMode\x12\x1c\n\x18\x43\x41PTURE_MODE_UNSPECIFIED\x10\x00\x12\x1f\n\x1b\x43\x41PTURE_MODE_STREAMING_LIVE\x10\x01\x12\x1f\n\x1b\x43\x41PTURE_MODE_BATCH_ON_CLOSE\x10\x02\x32\xa9\x01\n\rIngestService\x12\x46\n\x07\x43\x61pture\x12\x1a.traffic.v1.CaptureRequest\x1a\x1b.traffic.v1.CaptureResponse(\x01\x30\x01\x12P\n\x11\x46orceCloseSession\x12\x1f.traffic.v1.CloseSessionRequest\x1a\x1a.traffic.v1.SessionSummaryb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'traffic.v1.ingest_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_OPENSESSIONREQUEST_METADATAENTRY']._loaded_options = None
-  _globals['_OPENSESSIONREQUEST_METADATAENTRY']._serialized_options = b'8\001'
+  _globals['_CAPTUREBEGIN_METADATAENTRY']._loaded_options = None
+  _globals['_CAPTUREBEGIN_METADATAENTRY']._serialized_options = b'8\001'
+  _globals['_CAPTUREEND_METADATAENTRY']._loaded_options = None
+  _globals['_CAPTUREEND_METADATAENTRY']._serialized_options = b'8\001'
   _globals['_CLOSESESSIONREQUEST_METADATAENTRY']._loaded_options = None
   _globals['_CLOSESESSIONREQUEST_METADATAENTRY']._serialized_options = b'8\001'
-  _globals['_CAPTUREMODE']._serialized_start=1261
-  _globals['_CAPTUREMODE']._serialized_end=1370
-  _globals['_OPENSESSIONREQUEST']._serialized_start=65
-  _globals['_OPENSESSIONREQUEST']._serialized_end=269
-  _globals['_OPENSESSIONREQUEST_METADATAENTRY']._serialized_start=222
-  _globals['_OPENSESSIONREQUEST_METADATAENTRY']._serialized_end=269
-  _globals['_SESSIONHANDLE']._serialized_start=271
-  _globals['_SESSIONHANDLE']._serialized_end=331
-  _globals['_FILEMETA']._serialized_start=333
-  _globals['_FILEMETA']._serialized_end=380
-  _globals['_UPLOADBEGIN']._serialized_start=383
-  _globals['_UPLOADBEGIN']._serialized_end=548
-  _globals['_DATACHUNK']._serialized_start=550
-  _globals['_DATACHUNK']._serialized_end=630
-  _globals['_UPLOADEND']._serialized_start=632
-  _globals['_UPLOADEND']._serialized_end=662
-  _globals['_CAPTURECHUNK']._serialized_start=665
-  _globals['_CAPTURECHUNK']._serialized_end=805
-  _globals['_UPLOADACK']._serialized_start=807
-  _globals['_UPLOADACK']._serialized_end=885
-  _globals['_FLOWBATCH']._serialized_start=888
-  _globals['_FLOWBATCH']._serialized_end=1016
-  _globals['_PUSHACK']._serialized_start=1018
-  _globals['_PUSHACK']._serialized_end=1045
-  _globals['_CLOSESESSIONREQUEST']._serialized_start=1048
-  _globals['_CLOSESESSIONREQUEST']._serialized_end=1203
-  _globals['_CLOSESESSIONREQUEST_METADATAENTRY']._serialized_start=222
-  _globals['_CLOSESESSIONREQUEST_METADATAENTRY']._serialized_end=269
-  _globals['_SESSIONSUMMARY']._serialized_start=1205
-  _globals['_SESSIONSUMMARY']._serialized_end=1259
-  _globals['_INGESTSERVICE']._serialized_start=1373
-  _globals['_INGESTSERVICE']._serialized_end=1748
+  _globals['_CAPTUREMODE']._serialized_start=1215
+  _globals['_CAPTUREMODE']._serialized_end=1324
+  _globals['_SESSIONHANDLE']._serialized_start=64
+  _globals['_SESSIONHANDLE']._serialized_end=144
+  _globals['_CAPTUREBEGIN']._serialized_start=147
+  _globals['_CAPTUREBEGIN']._serialized_end=378
+  _globals['_CAPTUREBEGIN_METADATAENTRY']._serialized_start=331
+  _globals['_CAPTUREBEGIN_METADATAENTRY']._serialized_end=378
+  _globals['_CAPTUREDATA']._serialized_start=380
+  _globals['_CAPTUREDATA']._serialized_end=446
+  _globals['_CAPTUREEND']._serialized_start=448
+  _globals['_CAPTUREEND']._serialized_end=565
+  _globals['_CAPTUREEND_METADATAENTRY']._serialized_start=331
+  _globals['_CAPTUREEND_METADATAENTRY']._serialized_end=378
+  _globals['_CAPTUREREQUEST']._serialized_start=568
+  _globals['_CAPTUREREQUEST']._serialized_end=754
+  _globals['_CAPTURERESPONSE']._serialized_start=756
+  _globals['_CAPTURERESPONSE']._serialized_end=871
+  _globals['_FLOWBATCH']._serialized_start=873
+  _globals['_FLOWBATCH']._serialized_end=999
+  _globals['_CLOSESESSIONREQUEST']._serialized_start=1002
+  _globals['_CLOSESESSIONREQUEST']._serialized_end=1157
+  _globals['_CLOSESESSIONREQUEST_METADATAENTRY']._serialized_start=331
+  _globals['_CLOSESESSIONREQUEST_METADATAENTRY']._serialized_end=378
+  _globals['_SESSIONSUMMARY']._serialized_start=1159
+  _globals['_SESSIONSUMMARY']._serialized_end=1213
+  _globals['_INGESTSERVICE']._serialized_start=1327
+  _globals['_INGESTSERVICE']._serialized_end=1496
 # @@protoc_insertion_point(module_scope)

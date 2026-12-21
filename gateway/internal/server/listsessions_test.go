@@ -7,7 +7,6 @@ import (
 	"github.com/google/uuid"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
-	"github.com/nklyshko/traffic-deck/gateway/internal/store"
 )
 
 func sessionByID(list *trafficv1.SessionList, id string) *trafficv1.Session {
@@ -24,25 +23,11 @@ func sessionByID(list *trafficv1.SessionList, id string) *trafficv1.Session {
 // the count would stay 0 until the session closes (the mitmproxy symptom).
 func TestListSessionsLiveFlowCount(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(st.Close)
+	env := newPushErrorTestEnv(t)
+	ing, st := env.ing, env.st
+	viewer := NewViewer(st, env.hub)
 
-	hub := newLiveHub()
-	ing := &Ingest{st: st, hub: hub}
-	viewer := NewViewer(st, hub)
-
-	// Open a mitmproxy session (status OPEN, passive live session registered).
-	handle, err := ing.OpenSession(ctx, &trafficv1.OpenSessionRequest{
-		Label: "mitm", Source: "mitmproxy",
-		Shape: trafficv1.SourceShape_SOURCE_SHAPE_FLOWS,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid := handle.GetSessionId()
+	sid := openPushed(t, ing)
 
 	// Before any flow: open session, count 0.
 	list, err := viewer.ListSessions(ctx, &trafficv1.ListSessionsRequest{})
@@ -55,10 +40,8 @@ func TestListSessionsLiveFlowCount(t *testing.T) {
 
 	// Push two flows across two batches — the count must reflect them while still open.
 	push := func(flows ...*trafficv1.Flow) {
-		if err := ing.PushFlows(&fakePushStream{ctx: ctx, batches: []*trafficv1.FlowBatch{
-			{SessionId: sid, Flows: flows},
-		}}); err != nil {
-			t.Fatalf("PushFlows: %v", err)
+		if err := sendBatch(ctx, ing, sid, &trafficv1.FlowBatch{Flows: flows}); err != nil {
+			t.Fatalf("sendBatch: %v", err)
 		}
 	}
 	push(&trafficv1.Flow{Id: uuid.NewString(), Protocol: "HTTP/1.1", Authority: "a.test"})

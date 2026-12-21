@@ -3,7 +3,7 @@ TLS-key-logging program and record the interface it talks on.
 
 [KeylogCapture][capture_sdk.livecapture.KeylogCapture] owns one capture's machinery: open
 a gateway session, start dumpcap, launch the program, stream the pcap + key.log over
-`UploadCapture`, and tear it all down on stop. A tool subclasses it and implements
+`Capture`, and tear it all down on stop. A tool subclasses it and implements
 [launch][capture_sdk.livecapture.KeylogCapture.launch] — the only genuinely
 program-specific step (Chrome takes a `--ssl-key-log-file` flag, Firefox reads the
 `SSLKEYLOGFILE` environment variable, and each has its own profile flags).
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import abc
 import collections
+from contextlib import suppress
 import math
 import os
 import queue
@@ -34,7 +35,7 @@ from capture_sdk import metadata_keys as mk
 from capture_sdk.proto import common_pb2 as cp
 from capture_sdk.proto import ingest_pb2 as ip
 from capture_sdk.proto import ingest_pb2_grpc as ig
-from capture_sdk.upload import SENTINEL, capture_chunks
+from capture_sdk.upload import UploadThread
 from capture_sdk.viewer import PCAP_VIEWER_COLUMNS
 
 #: How long to give the capture backend to fail before assuming it started. One that cannot
@@ -79,12 +80,13 @@ def _stderr_thread(stderr, kept: collections.deque) -> None:
         pass
 
 
-def wait_for_stop(proc: subprocess.Popen, duration: float | None, stop: threading.Event) -> None:
+def wait_for_stop(proc: subprocess.Popen, duration: float | None, stop: threading.Event,
+                  external: threading.Event | None = None) -> None:
     """Block until `proc` exits, `duration` elapses, or a stop is requested. Polls so the
     request is seen promptly without a handler having to raise — keeping teardown intact."""
     deadline = (time.monotonic() + duration) if duration else None
     while proc.poll() is None:
-        if stop.is_set() or (deadline and time.monotonic() >= deadline):
+        if stop.is_set() or (external and external.is_set()) or (deadline and time.monotonic() >= deadline):
             break
         time.sleep(0.2)
 
@@ -133,9 +135,9 @@ def _keylog_thread(path: str, q: queue.Queue, stop: threading.Event) -> None:
             b = f.read()
             if b:
                 q.put(("keylog", b))
-            elif stop.is_set():
+            if stop.is_set():
                 break
-            else:
+            if not b:
                 time.sleep(0.1)
         if b := f.read():
             q.put(("keylog", b))
@@ -178,8 +180,7 @@ class KeylogCapture(abc.ABC):
         self._proc: subprocess.Popen | None = None  # the launched program; None until launch()
         self._stop = threading.Event()
         self._q: queue.Queue = queue.Queue()
-        self._ack: dict = {}
-        self._stopped = False
+        self._stop_result: ip.SessionSummary | BaseException | None = None
         self._teardown_lock = threading.Lock()
 
     # --- implement this ------------------------------------------------------
@@ -199,7 +200,7 @@ class KeylogCapture(abc.ABC):
         return cmd
 
     def open_metadata(self) -> dict[str, str]:
-        """How this capture was configured, recorded on the session at `OpenSession`.
+        """How this capture was configured, recorded on the session at `CaptureBegin`.
 
         A bundle otherwise says what was captured and never how it was produced: which
         browser, which profile, whether anything was asked to auto-stop. Those are known
@@ -215,9 +216,9 @@ class KeylogCapture(abc.ABC):
         return md
 
     def close_metadata(self) -> dict[str, str]:
-        """Metadata to attach to `CloseSession` — what this capture learned while running.
+        """Metadata to attach to `CaptureEnd` — what this capture learned while running.
 
-        The metadata passed at `OpenSession` states intent, and has to: the gateway needs it
+        The metadata passed at `CaptureBegin` states intent, and has to: the gateway needs it
         before any packets arrive. This is the other half, for facts that only exist once
         the capture is under way and may still change during it — the macOS per-process
         source reports the pids its browser's network process used, which it discovers by
@@ -258,16 +259,22 @@ class KeylogCapture(abc.ABC):
                 os.close(dfd)
         self.keylog = os.path.join(keydir, "key.log")
 
-        self._chan = grpc.insecure_channel(self.gateway)
-        self._ing = ig.IngestServiceStub(self._chan)
-        handle = self._ing.OpenSession(ip.OpenSessionRequest(
+        begin = ip.CaptureBegin(
             label=self.label, source=self.name, shape=cp.SOURCE_SHAPE_PCAP,
+            mode=ip.CAPTURE_MODE_STREAMING_LIVE,
             metadata={mk.VIEWER_COLUMNS: PCAP_VIEWER_COLUMNS,
-                      mk.CAPTURE_IFACE: iface, **self.open_metadata()}))
-        self.session_id = handle.session_id
-        max_chunk = handle.max_chunk_bytes or (1 << 20)
-
+                      mk.CAPTURE_IFACE: iface, **self.open_metadata()})
         dump_cmd = self.capture_command(iface)
+        self._chan = grpc.insecure_channel(self.gateway)
+        try:
+            self._ut = UploadThread(ig.IngestServiceStub(self._chan), begin, self._q, self._stop)
+            self._ut.start()
+            self.session_id = self._ut.handle.session_id
+        except BaseException:
+            self._chan.close()
+            shutil.rmtree(keydir, ignore_errors=True)
+            raise
+
         # stderr is captured rather than discarded or merely inherited: it is the only
         # place a capture backend says why it produced nothing (a bad filter, a device it
         # cannot open, an unsupported link type). Discarding it turned every such failure
@@ -275,7 +282,11 @@ class KeylogCapture(abc.ABC):
         # watching the terminal this source was started in, which for a serve-mode source
         # started by hand under sudo is nobody. The lines are echoed on as well as kept,
         # so they still reach this source's log when supervised.
-        self._dump = subprocess.Popen(dump_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self._dump = subprocess.Popen(dump_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except BaseException:
+            self._abort_start()
+            raise
         self._dump_err: collections.deque[str] = collections.deque(maxlen=_MAX_KEPT_STDERR)
         self._et = threading.Thread(target=_stderr_thread, args=(self._dump.stderr, self._dump_err),
                                     daemon=True)
@@ -287,13 +298,9 @@ class KeylogCapture(abc.ABC):
         self._rt.start()
         self._kt.start()
 
-        def upload():
-            self._ack["ack"] = self._ing.UploadCapture(
-                capture_chunks(self.session_id, self._q, max_chunk, upload_id=self.name))
-        self._ut = threading.Thread(target=upload, daemon=True)
-        self._ut.start()
-
         try:
+            if self._ut.error is not None:
+                raise self._ut.error
             self._proc = self.launch(self.keylog)
         except BaseException:
             # dumpcap, the reader/keylog threads and the upload are all already running. If
@@ -301,7 +308,8 @@ class KeylogCapture(abc.ABC):
             # down and close the session — otherwise a whole-interface capture would stream
             # to an open session forever with no way to stop it (serve mode never registered
             # this capture, so nothing else can).
-            self.stop()
+            with suppress(Exception):
+                self.stop()
             raise
 
     def _fail_if_program_died(self) -> None:
@@ -320,7 +328,8 @@ class KeylogCapture(abc.ABC):
 
         Torn down through `stop`, so nothing keeps recording and the session is closed
         rather than left open."""
-        time.sleep(_LAUNCH_GRACE)
+        if self._stop.wait(_LAUNCH_GRACE) and self._ut.error is not None:
+            self.stop()
         if self._proc.poll() is None:
             return
         rc = self._proc.returncode
@@ -351,41 +360,54 @@ class KeylogCapture(abc.ABC):
         self._stop.set()
         self._et.join(timeout=1)
         why = " ".join(line.strip() for line in self._dump_err if line.strip())
-        try:
-            self._ing.CloseSession(ip.CloseSessionRequest(session_id=self.session_id))
-        except grpc.RpcError:
-            pass  # the capture already failed; a failed cleanup must not mask why
-        finally:
-            self._chan.close()
+        self._abort_start()
         raise CaptureBackendFailed(
             f"{os.path.basename(cmd[0])} exited immediately (status "
             f"{self._dump.returncode}) and captured nothing"
             + (f": {why}" if why else " without saying why"))
 
+    def _abort_start(self) -> None:
+        try:
+            self._ut.finish()
+        except Exception:
+            pass  # A failed drain must not mask the original startup failure.
+        finally:
+            self._chan.close()
+            shutil.rmtree(os.path.dirname(self.keylog), ignore_errors=True)
+
     def wait(self, stop_event: threading.Event | None = None) -> None:
         """Block until the program exits, the duration elapses, or `stop_event` (or an
         internal request_stop) is set."""
-        wait_for_stop(self._proc, self.duration, stop_event or self._stop)
+        wait_for_stop(self._proc, self.duration, self._stop, stop_event)
 
     def request_stop(self) -> None:
         """Ask a `wait` in progress to return (without tearing down)."""
         self._stop.set()
 
+    def cancel_finalization(self) -> None:
+        """Abandon the gateway wait without taking the lock held by stop()."""
+        self._ut.cancel_finalization()
+
     def _stop_recording(self) -> None:
         """The part of stop that signals the processes: the program, then the capture
         backend."""
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        try:
+            if self._proc is not None and self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+        except BaseException:
+            with suppress(Exception):
+                self._stop_backend()
+            raise
         self._stop_backend()
 
     def _stop_backend(self) -> None:
         """Stop the capture backend. Kept apart because it is the only step a privileged
         subclass must serialize (pktap's root-owned tcpdump); waiting on the program before
-        it, and the upload drain and CloseSession after, can take half a minute."""
+        it, and the final upload drain, can take half a minute."""
         self._stop.set()
         self._dump.terminate()
         try:
@@ -393,28 +415,31 @@ class KeylogCapture(abc.ABC):
         except subprocess.TimeoutExpired:
             self._dump.kill()
 
-    def stop(self) -> tuple:
+    def stop(self) -> ip.SessionSummary:
         """Stop the program + dumpcap first (so nothing keeps recording), then drain the
         upload and close the session. Idempotent — safe to call from both the stop path and
-        a watcher that saw the program exit. Returns (ack, summary), each possibly None."""
+        a watcher that saw the program exit. Returns the final session summary."""
         with self._teardown_lock:
-            if self._stopped:
-                return self._ack.get("ack"), getattr(self, "_summary", None)
-            self._stopped = True
+            # A late worker response must not change a timeout already reported to the owner.
+            if self._stop_result is None:
+                try:
+                    self._stop_result = self._finish_capture()
+                except BaseException as exc:
+                    self._stop_result = exc
+                    raise
+            if isinstance(self._stop_result, BaseException):
+                raise self._stop_result
+            return self._stop_result
 
-        self._stop_recording()
-        self._rt.join(timeout=5)
-        self._kt.join(timeout=5)
-        self._q.put(SENTINEL)
-        self._ut.join(timeout=30)
-        ack = self._ack.get("ack")
+    def _finish_capture(self) -> ip.SessionSummary:
         try:
-            self._summary = self._ing.CloseSession(ip.CloseSessionRequest(
-                session_id=self.session_id, metadata=self.close_metadata()))
+            with self._ut.closing(self._chan):
+                self._stop_recording()
+                self._rt.join(timeout=5)
+                self._kt.join(timeout=5)
+                return self._ut.finish(self.close_metadata())
         finally:
-            self._chan.close()
             # The key-log holds live TLS secrets; delete its directory once the capture is
             # over rather than leaving it in a temp dir indefinitely.
             if self.keylog:
                 shutil.rmtree(os.path.dirname(self.keylog), ignore_errors=True)
-        return ack, self._summary

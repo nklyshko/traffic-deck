@@ -11,7 +11,7 @@ since they do not depend on this package — keep those in step with this file.
 
 from __future__ import annotations
 
-# --- session metadata (set at OpenSession / CloseSession) ---------------------------------
+# --- session metadata (set at CaptureBegin / CaptureEnd) ---------------------------------
 
 #: The viewer's default flow-table columns, comma-separated (see capture_sdk.viewer).
 VIEWER_COLUMNS = "viewer.columns"

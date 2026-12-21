@@ -22,7 +22,7 @@ key here is visible to a person or agent.
 | `viewer.columns` | capture tools (`VIEWER_COLUMNS`) | TUI | Default extra flow-table columns, comma-separated. |
 | `capture.iface` | `capture_sdk` live capture | nothing by name | Interface a pcap capture recorded on. |
 | `capture.duration_s` | `capture_sdk` live capture, Android | nothing by name | Requested auto-stop, seconds. |
-| `capture.pids` | macOS pktap source, at CloseSession | gateway (`pidsCaptureKey`) | Pids the browser used; the gateway prunes the pcap to them. |
+| `capture.pids` | macOS pktap source, at CaptureEnd | gateway (`pidsCaptureKey`) | Pids the browser used; the gateway prunes the pcap to them. |
 | `capture.isolated` | Android per-app capture, macOS pktap source (`CAPTURE_ISOLATED`) | gateway (`captureIsolatedKey`) | `true` when packet capture isolates traffic to the target app/process, so undecoded connections are recorded as hidden flows in addition to the undecoded index. |
 | `undecoded.indexed` | gateway native decoder (`store.UndecodedIndexedKey`) | gateway | `true` when the capture recorded its undecoded-connection index, so an empty index means nothing went undecoded rather than never looked. The counts are not stored: `ListUndecodedConnections` takes them from the index. |
 | `browser.binary`, `browser.profile`, `browser.url`, `browser.extra_args` | browser sources (`capture_sdk.browser.launch_metadata`) | nothing by name | The browser binary, the profile it ran with, the URL it opened and any extra arguments. `browser.*` rather than per browser, so captures from different browsers compare key for key. |

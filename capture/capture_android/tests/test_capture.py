@@ -10,6 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from capture_sdk.proto import common_pb2 as cp
+from capture_sdk.proto import ingest_pb2 as ip
+
 
 @pytest.fixture
 def capture_mod(monkeypatch):
@@ -147,6 +150,10 @@ class _FakeStdout:
 class _FakeTcpdump:
     def __init__(self) -> None:
         self.stdout = _FakeStdout()
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
 
     def terminate(self) -> None:
         self.stdout.close()
@@ -175,22 +182,22 @@ class _FakeIngestStub:
     def __init__(self, on_upload_drain=None) -> None:
         self.on_upload_drain = on_upload_drain
 
-    def OpenSession(self, _req):
-        return SimpleNamespace(session_id="sess-1", max_chunk_bytes=1 << 20)
-
-    def UploadCapture(self, chunks):
-        for _ in chunks:
+    def Capture(self, chunks):
+        begin = next(chunks).begin
+        assert begin.shape == cp.SOURCE_SHAPE_PCAP
+        assert begin.mode == ip.CAPTURE_MODE_STREAMING_LIVE
+        assert begin.source == "android"
+        yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="sess-1", max_chunk_bytes=1 << 20))
+        for frame in chunks:
             pass
+        assert frame.HasField("end")
         if self.on_upload_drain is not None:
             self.on_upload_drain()
-        return SimpleNamespace(pcap_received=128, keylog_received=0)
-
-    def CloseSession(self, _req):
-        return SimpleNamespace(session=SimpleNamespace(flow_count=1))
+        yield ip.CaptureResponse(closed=ip.SessionSummary(session={"id": "sess-1", "flow_count": 1, "pcap_bytes": 128}))
 
 
 def _patch_capture_deps(monkeypatch, capture, device: _FakeDevice, stub: _FakeIngestStub, pids_fn):
-    monkeypatch.setattr(capture.grpc, "insecure_channel", lambda _gw: object())
+    monkeypatch.setattr(capture.grpc, "insecure_channel", lambda _gw: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(capture.ig, "IngestServiceStub", lambda _ch: stub)
     monkeypatch.setattr(capture, "frida_device", lambda _serial: device)
     monkeypatch.setattr(capture, "package_pids", lambda _adb, _pkg: pids_fn())
@@ -207,6 +214,149 @@ class _NoopCtx:
 
     def __exit__(self, *args):
         return False
+
+
+@pytest.mark.parametrize("failure", ["first rule", "second rule", "tcpdump", "target", None])
+def test_capture_readiness(monkeypatch, capture_mod, failure):
+    adb, device = _FakeAdb(), _FakeDevice()
+    events, installed, removed = [], [], []
+    stub = _FakeIngestStub(lambda: events.append("drained"))
+    _patch_capture_deps(monkeypatch, capture_mod, device, stub, lambda: [123])
+    error = RuntimeError(failure)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    def rule(cmd, check=True):
+        if " -A " in cmd:
+            if (failure == "first rule" and not installed) or (failure == "second rule" and len(installed) == 1):
+                raise error
+            installed.append(cmd)
+        elif " -D " in cmd:
+            removed.append(cmd.replace(" -D ", " -A "))
+
+    adb.sh_root = rule
+    if failure == "tcpdump":
+        monkeypatch.setattr(capture_mod.subprocess, "Popen", fail)
+    device.on_attach = fail if failure == "target" else lambda pid: events.append("attached")
+    stop = threading.Event()
+    stop.set()
+
+    def run():
+        return capture_mod.run_capture(adb, "com.example.app", attach=True, stop_event=stop,
+                                       on_session=events.append, log=lambda _: None)
+
+    if failure:
+        with pytest.raises(RuntimeError) as exc:
+            run()
+        assert exc.value is error
+        assert events == ["drained"]
+    else:
+        assert run().session_id == "sess-1"
+        assert events == ["attached", "sess-1", "drained"]
+    assert removed == installed
+    assert not device.callbacks
+
+
+def test_startup_interrupt_removes_partial_setup(monkeypatch, capture_mod):
+    adb, interrupt = _FakeAdb(), _NoopCtx()
+    commands, announced = [], []
+    drained = threading.Event()
+    _patch_capture_deps(monkeypatch, capture_mod, _FakeDevice(), _FakeIngestStub(drained.set), lambda: [123])
+    monkeypatch.setattr(capture_mod, "GracefulInterrupt", lambda: interrupt)
+
+    def rule(cmd, check=True):
+        commands.append(cmd)
+        interrupt.stopping = True
+
+    adb.sh_root = rule
+    with pytest.raises(RuntimeError, match="stopped during startup"):
+        capture_mod.run_capture(adb, "com.example.app", attach=True, on_session=announced.append, log=lambda _: None)
+    assert len(commands) == 2 and commands[1] == commands[0].replace(" -A ", " -D ")
+    assert not announced and drained.is_set()
+
+
+@pytest.mark.parametrize("failure, message", [
+    ("exit", "status 1"), ("eof", "EOF"), ("read", "read failed"),
+    ("late exit", "status 0"), ("late eof", "EOF"),
+])
+def test_recorder_failure(monkeypatch, capture_mod, failure, message):
+    device, dump = _FakeDevice(), _FakeTcpdump()
+    announced = []
+    _patch_capture_deps(monkeypatch, capture_mod, device, _FakeIngestStub(), lambda: [123])
+    monkeypatch.setattr(capture_mod.subprocess, "Popen", lambda *a, **kw: dump)
+    if failure == "exit":
+        dump.returncode = 1
+    elif failure in ("eof", "read"):
+        reading = threading.Event()
+        reader = None
+
+        def read(_):
+            nonlocal reader
+            reader = threading.current_thread()
+            reading.set()
+            if failure == "read":
+                raise OSError("read failed")
+            return b""
+
+        def connect(_):
+            assert reading.wait(2)
+            reader.join(timeout=2)
+            return device
+
+        dump.stdout.read1 = read
+        monkeypatch.setattr(capture_mod, "frida_device", connect)
+
+    def ready(sid):
+        announced.append(sid)
+        if failure == "late exit":
+            dump.returncode = 0
+        elif failure == "late eof":
+            dump.stdout.close()
+
+    def cleanup_failed():
+        dump.stdout.close()
+        raise OSError("secondary cleanup error")
+
+    if failure == "late eof":
+        dump.terminate = cleanup_failed
+    with pytest.raises((RuntimeError, OSError), match=message):
+        capture_mod.run_capture(_FakeAdb(), "com.example.app", attach=True, duration=1,
+                                on_session=ready, log=lambda _: None)
+    assert announced == (["sess-1"] if failure.startswith("late") else [])
+    assert not device.callbacks
+
+
+@pytest.mark.parametrize("fail_terminate", [False, True])
+def test_teardown_failure_aborts_upload(monkeypatch, capture_mod, fail_terminate):
+    adb, dump = _FakeAdb(), _FakeTcpdump()
+    closed, released = threading.Event(), threading.Event()
+    stub = _FakeIngestStub(released.set)
+    _patch_capture_deps(monkeypatch, capture_mod, _FakeDevice(), stub, lambda: [123])
+    monkeypatch.setattr(capture_mod.grpc, "insecure_channel", lambda _: SimpleNamespace(close=closed.set))
+    monkeypatch.setattr(capture_mod.subprocess, "Popen", lambda *a, **kw: dump)
+    monkeypatch.setattr(capture_mod.UploadThread, "finish", lambda _: pytest.fail("unexpected drain"))
+    removed = []
+
+    def terminate():
+        dump.stdout.close()
+        if fail_terminate:
+            raise OSError("terminate failed")
+
+    def rule(cmd, check=True):
+        if " -D " in cmd:
+            removed.append(cmd)
+            if len(removed) == 1:
+                raise OSError("adb failed")
+
+    dump.terminate = terminate
+    adb.sh_root = rule
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(OSError, match="terminate failed" if fail_terminate else "adb failed"):
+        capture_mod.run_capture(adb, "com.example.app", attach=True, stop_event=stop, log=lambda _: None)
+    assert closed.is_set() and released.wait(2)
+    assert len(removed) == 3
 
 
 def test_attach_teardown_disables_gating_and_detaches_before_removing_handler_and_draining(monkeypatch, capture_mod):
@@ -450,3 +600,92 @@ def test_teardown_ignores_unrelated_pending_child(monkeypatch, capture_mod):
     assert 7777 not in device.paused_children
     assert 8888 not in device.resumed_children
     assert device.paused_children == {8888: 9999}
+
+
+def test_upload_failure_stops_android_capture(monkeypatch, capture_mod):
+    device = _FakeDevice()
+    stub = _FakeIngestStub()
+    _patch_capture_deps(monkeypatch, capture_mod, device, stub, lambda: [1001])
+    active = threading.Event()
+    device.on_script_load = lambda script: active.set()
+    failure = RuntimeError("upload disconnected")
+
+    def upload(chunks):
+        next(chunks)
+        yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="sess-1", max_chunk_bytes=1024))
+        assert active.wait(3)
+        raise failure
+
+    monkeypatch.setattr(stub, "Capture", upload)
+    external = threading.Event()
+    watchdog = threading.Timer(5, external.set)
+    watchdog.start()
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            capture_mod.run_capture(_FakeAdb(), "com.example.app", attach=True,
+                                    stop_event=external, log=lambda _m: None)
+    finally:
+        watchdog.cancel()
+    assert caught.value is failure
+    assert not external.is_set()
+    assert device.sessions and all(session.detached for session in device.sessions)
+
+
+@pytest.mark.parametrize("fail_at,expected", [
+    ("connect", []),
+    ("spawn", ["connect"]),
+    ("resume", ["connect", "spawn", "kill"]),
+    ("url", ["connect", "spawn", "resume", "kill"]),
+])
+def test_upload_rejection_interrupts_startup(monkeypatch, capture_mod, fail_at, expected):
+    device = _FakeDevice()
+    adb = _FakeAdb()
+    stub = _FakeIngestStub()
+    _patch_capture_deps(monkeypatch, capture_mod, device, stub, lambda: [])
+    rejected = threading.Event()
+    failure = RuntimeError("upload rejected")
+    calls = []
+    start = capture_mod.UploadThread.start
+
+    def upload(chunks):
+        next(chunks)
+        yield ip.CaptureResponse(opened=ip.SessionHandle(session_id="sess-1", max_chunk_bytes=1024))
+        assert rejected.wait(3)
+        raise failure
+
+    def reject_before(step):
+        if step == fail_at:
+            rejected.set()
+            assert worker.stop_event.wait(3)
+
+    worker = None
+
+    def start_upload(thread):
+        nonlocal worker
+        worker = thread
+        start(thread)
+        reject_before("connect")
+
+    def connect(serial):
+        calls.append("connect")
+        reject_before("spawn")
+        return device
+
+    def resume(pid):
+        calls.append("resume")
+        reject_before("url")
+
+    monkeypatch.setattr(stub, "Capture", upload)
+    monkeypatch.setattr(capture_mod.UploadThread, "start", start_upload)
+    monkeypatch.setattr(capture_mod, "frida_device", connect)
+    device.spawn = lambda args: calls.append("spawn") or 42
+    device.on_script_load = lambda script: reject_before("resume")
+    device.resume = resume
+    device.kill = lambda pid: calls.append("kill")
+    adb.shell = lambda cmd: calls.append("url")
+
+    with pytest.raises(RuntimeError) as caught:
+        capture_mod.run_capture(adb, "com.example.app", url="https://example.invalid/", log=lambda _: None)
+    assert caught.value is failure
+    assert calls == expected
+    assert all(session.detached for session in device.sessions)

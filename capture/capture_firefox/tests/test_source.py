@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 
 import grpc
+import pytest
 
 from capture_firefox import source as firefox_source
 from capture_firefox.source import FirefoxSource
@@ -125,7 +126,8 @@ class FakeCapture:
         return None, None
 
 
-def test_start_stop_through_the_served_harness(monkeypatch):
+@pytest.mark.parametrize("fail_drain", [False, True])
+def test_start_stop_through_the_served_harness(monkeypatch, fail_drain):
     # Drive the real path (StartCapture -> Status -> StopCapture over gRPC) so the harness's
     # session tracking is exercised; only the actual browser/dumpcap is faked.
     FakeCapture.instances.clear()
@@ -149,9 +151,23 @@ def test_start_stop_through_the_served_harness(monkeypatch):
         assert st.state == ctl.SOURCE_STATE_CAPTURING
         assert list(st.active_sessions) == ["sess-1"]
 
-        stub.StopCapture(ctl.StopCaptureRequest(session_id="sess-1"))
+        request = ctl.StopCaptureRequest(session_id="sess-1")
+        if fail_drain:
+            def fail_after_stop():
+                FakeCapture.stop(cap)
+                raise RuntimeError("upload drain failed")
+
+            monkeypatch.setattr(cap, "stop", fail_after_stop)
+            with pytest.raises(grpc.RpcError) as caught:
+                stub.StopCapture(request)
+            assert caught.value.code() == grpc.StatusCode.INTERNAL
+            assert "upload drain failed" in caught.value.details()
+        else:
+            stub.StopCapture(request)
         assert cap.stopped
-        assert stub.Status(ctl.StatusRequest()).state == ctl.SOURCE_STATE_READY
+        st = stub.Status(ctl.StatusRequest())
+        assert not st.active_sessions
+        assert st.state == ctl.SOURCE_STATE_READY
     finally:
         chan.close()
         server.stop(None)

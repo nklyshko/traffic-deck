@@ -87,7 +87,7 @@ class GatewayClient:
         return self._ingest
 
     async def force_close_session(self, session_id: str) -> None:
-        """Finalize a session stuck open (capture died without CloseSession)."""
+        """Finalize a session stuck open after a gateway crash."""
         await self._ing().ForceCloseSession(ingest_pb2.CloseSessionRequest(session_id=session_id))
 
     async def close(self) -> None:

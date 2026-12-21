@@ -13,7 +13,7 @@ That is for a module whose tools share one expensive resource: Android offers pe
 capture and browser capture as two sources over one emulator, booted once. Requests carry
 the source name, so a single-source tool needs no change.
 
-The control plane only lives here; the *data* plane (OpenSession/UploadCapture/PushFlows)
+The control plane only lives here; the *data* plane (`Capture`)
 stays in the tool, exactly as the standalone CLI already does it — `start_capture` opens
 the session and returns its id while capture continues in the background.
 """
@@ -21,6 +21,7 @@ the session and returns its id while capture continues in the background.
 from __future__ import annotations
 
 import abc
+import logging
 import signal
 import threading
 from concurrent import futures
@@ -87,12 +88,15 @@ class CaptureSource(abc.ABC):
 
     @abc.abstractmethod
     def start_capture(self, label: str, params: Mapping[str, str]) -> str:
-        """Open a session (IngestService.OpenSession), begin capturing in the background,
+        """Open a session via `Capture`, begin capturing in the background,
         and return the session id. The harness records it as live."""
 
     @abc.abstractmethod
     def stop_capture(self, session_id: str) -> None:
         """Stop the capture and close its session. A keep_warm source stays running."""
+
+    def cancel_finalization(self, session_id: str) -> None:
+        """Abandon a pending summary wait if the source supports cancellation."""
 
     def release(self) -> None:
         """Drop any warm resource. Default no-op. Teardown follows provisioning ownership:
@@ -130,15 +134,55 @@ class CaptureSource(abc.ABC):
         with self._lock:
             active = sorted(self._active)
         for sid in active:
-            try:
-                self.stop_capture(sid)
-            except Exception:  # noqa: BLE001 — keep tearing the rest down
-                pass
+            for action in (self.cancel_finalization, self.stop_capture):
+                try:
+                    action(sid)
+                except Exception:  # noqa: BLE001 — keep tearing the rest down
+                    pass
             self.session_ended(sid)
         try:
             self.release()
         except Exception:  # noqa: BLE001
             pass
+
+
+class BrowserSource(CaptureSource):
+    def __init__(self) -> None:
+        super().__init__()
+        self._caps = {}
+
+    def _start_browser(self, cap) -> str:
+        sid = cap.start()
+        with self._lock:
+            self._caps[sid] = cap
+        threading.Thread(target=self._watch, args=(sid, cap), daemon=True).start()
+        return sid
+
+    def _watch(self, sid, cap) -> None:
+        cap.wait()
+        try:
+            self.stop_capture(sid)
+        except Exception:
+            logging.exception("capture %s failed", sid)
+
+    def cancel_finalization(self, session_id: str) -> None:
+        with self._lock:
+            cap = self._caps.get(session_id)
+        if cap is not None:
+            cap.cancel_finalization()
+
+    def stop_capture(self, session_id: str) -> None:
+        # The RPC and watcher share cap.stop()'s result. Keep it reachable for cancellation.
+        with self._lock:
+            cap = self._caps.get(session_id)
+        if cap is not None:
+            try:
+                cap.request_stop()
+                cap.stop()
+            finally:
+                with self._lock:
+                    self._caps.pop(session_id, None)
+                self.session_ended(session_id)
 
 
 class _Servicer(sp_grpc.CaptureSourceServiceServicer):
@@ -206,6 +250,12 @@ class _Servicer(sp_grpc.CaptureSourceServiceServicer):
 
     def StopCapture(self, request, context):
         src = self._owner(request.session_id)
+        # On normal completion the capture is already unregistered when this runs.
+        def abandon_wait():
+            src.cancel_finalization(request.session_id)
+
+        if not context.add_callback(abandon_wait):
+            abandon_wait()
         try:
             src.stop_capture(request.session_id)
         except Exception as exc:  # noqa: BLE001

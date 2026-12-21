@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import abc
 import threading
+import time
 from typing import Mapping, Protocol
 
 from capture_sdk import source
@@ -97,6 +98,7 @@ class _Device:
         self.provisioning = False
         self._lock = threading.Lock()
         self._started = False
+        self._action = ""
         self._error: str | None = None
         self._sources: list[source.CaptureSource] = []
 
@@ -134,6 +136,7 @@ class _Device:
                 raise RuntimeError(err)  # surfaced once; the next Describe restarts it
             if not self._started:
                 self._started = True
+                self._action = action
                 self.provisioning = True
                 threading.Thread(target=self._run, args=(action, show_window),
                                  daemon=True).start()
@@ -161,6 +164,33 @@ class _Device:
             raise RuntimeError("a capture is running on this device — stop it first")
         self.release(src)
 
+    @property
+    def action(self) -> str:
+        return self._action
+
+    def wait_until_settled(self, action: str, *, show_window: bool, timeout: float) -> None:
+        """Provision synchronously if needed, then wait for an in-flight provision so
+        StartCapture cannot read half-finished backend state (notably Android release)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.provisioned and not self.provisioning:
+                self.start_provisioning(action, show_window=show_window)
+            with self._lock:
+                if self.provisioning and action != self._action:
+                    raise RuntimeError("another device is being provisioned; wait for it to finish")
+                error = self._error
+                if error is not None:
+                    self._error = None
+                    self._started = False
+                elif self._started and not self.provisioning:
+                    if self.provisioned:
+                        return
+                    self._started = False
+            if error is not None:
+                raise RuntimeError(error)
+            time.sleep(0.05)
+        raise RuntimeError("device provisioning did not finish in time")
+
     def release(self, src: source.CaptureSource) -> None:
         if self.busy_apart_from(src):
             return  # someone else is still capturing on it — not ours to take down
@@ -187,12 +217,12 @@ class _AndroidSource(source.CaptureSource):
         super().__init__()
         self._gateway = gateway
         # session id -> (stop, closed): set `stop` to ask the capture to wind down; `closed`
-        # is set by the capture thread once teardown + CloseSession has finished, so a stop is
+        # is set by the capture thread once teardown and finalization finish, so a stop is
         # synchronous (the caller waits for the session to actually close).
         self._captures: dict[str, tuple[threading.Event, threading.Event]] = {}
         self._caps_lock = threading.Lock()
         # How long stop_capture waits for the capture to finish closing its session before
-        # giving up. Comfortably covers the headless teardown (upload drain + CloseSession);
+        # giving up. Comfortably covers the headless teardown (upload drain + finalization);
         # the gateway's own shutdown grace is set larger still, so a viewer-driven quit doesn't
         # SIGKILL a source mid-close. See gateway sourcemgr.sourceShutdownGrace.
         self._stop_timeout = 25.0
@@ -225,6 +255,15 @@ class _AndroidSource(source.CaptureSource):
         """The capture options this source offers, the device being up."""
 
     def start_capture(self, label: str, params: Mapping[str, str]) -> str:
+        action = params.get("provision") or self._device.action
+        if not action:
+            raise ValueError("no device or emulator selected")
+        if self._device.provisioned and not self._backend.serves(action):
+            self._device.switch_away(self)
+        # StartCapture is also valid directly after a provisioning Describe: wait for that
+        # attempt (or start it here) rather than letting the backend guess the Android version.
+        self._device.wait_until_settled(
+            action, show_window=params.get("show_window") == "true", timeout=120)
         package = params.get("package")
         if not package:
             raise ValueError("no app package selected")
@@ -243,6 +282,8 @@ class _AndroidSource(source.CaptureSource):
         failure: list[BaseException] = []
 
         def on_session(sid: str) -> None:
+            if stop.is_set():
+                return
             holder["sid"] = sid
             opened.set()
             settled.set()
@@ -265,8 +306,7 @@ class _AndroidSource(source.CaptureSource):
                 settled.set()
 
         threading.Thread(target=run, daemon=True).start()
-        settled.wait(timeout=120)
-        if not opened.is_set():
+        if not settled.wait(timeout=120) or not opened.is_set():
             stop.set()  # never opened — make sure the run thread unwinds
             if failure:
                 raise RuntimeError(f"capture did not start: {failure[0]}") from failure[0]
@@ -285,7 +325,7 @@ class _AndroidSource(source.CaptureSource):
         stop.set()  # keep_warm: the capture ends, the emulator stays up
         # Wait for the capture to actually finish closing its gateway session, so a
         # viewer's Stop (and shutdown's _shutdown) returns only once the session is closed —
-        # not while the detached headless is still racing to CloseSession. Bounded, since the
+        # not while the detached headless is still finalizing the session. Bounded, since the
         # backend escalates SIGINT→SIGTERM→SIGKILL if the capture won't wind down.
         if not closed.wait(timeout=self._stop_timeout):
             pass  # gave up waiting; the backend's escalation still tears the process down
