@@ -72,8 +72,6 @@ type wsPushState struct {
 	dirty bool
 }
 
-// isPushedWebSocket reports whether a pushed flow represents an upgraded WebSocket
-// connection rather than another message-bearing transport (raw TCP, UDP, etc.).
 func isPushedWebSocket(pf *trafficv1.Flow) bool {
 	if !pf.GetHasMessages() {
 		return false

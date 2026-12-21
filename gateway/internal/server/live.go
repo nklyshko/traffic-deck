@@ -245,6 +245,22 @@ func (ls *liveSession) flow(id string) *trafficv1.Flow {
 	return nil
 }
 
+// liveSnapshot returns immutable copies of a flow's retained decode state and live proto
+// under one lock, so a concurrent flush releasing bodies cannot race with a reader.
+func (ls *liveSession) liveSnapshot(id string) (*decode.Flow, *trafficv1.Flow) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	var df *decode.Flow
+	if d := ls.dflows[id]; d != nil {
+		df = copyFlow(d)
+	}
+	var lf *trafficv1.Flow
+	if f := ls.flows[id]; f != nil {
+		lf = proto.Clone(f).(*trafficv1.Flow)
+	}
+	return df, lf
+}
+
 // liveFlows returns clones of the flows published so far, in arrival order — the
 // in-memory counterpart of store.ListFlows, for reading a session that is still open.
 func (ls *liveSession) liveFlows() []*trafficv1.Flow {

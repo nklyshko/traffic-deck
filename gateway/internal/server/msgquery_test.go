@@ -331,6 +331,42 @@ func TestStreamMessagesDeliversAuthoritativeTerminalStatus(t *testing.T) {
 	}
 }
 
+func TestStreamMessagesAfterUnregister(t *testing.T) {
+	for _, want := range []trafficv1.SessionStatus{
+		trafficv1.SessionStatus_SESSION_STATUS_CLOSED,
+		trafficv1.SessionStatus_SESSION_STATUS_ERROR,
+	} {
+		t.Run(want.String(), func(t *testing.T) {
+			st, sid, fid := msgFixture(t)
+			hub := newLiveHub()
+			hub.startPassive(sid)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := st.FinishSession(ctx, sid, want, 1); err != nil {
+				t.Fatal(err)
+			}
+			hub.stopWithStatus(sid, want)
+			for _, follow := range []bool{false, true} {
+				s := &collectMsgStream{ctx: ctx}
+				if err := NewViewer(st, hub).StreamMessages(&trafficv1.StreamMessagesRequest{
+					SessionId: sid, FlowId: fid, Follow: follow}, s); err != nil {
+					t.Fatal(err)
+				}
+				if got := s.added(); !equalStrings(got, []string{"m1", "m2", "m3"}) {
+					t.Fatalf("follow=%v: backfill = %v", follow, got)
+				}
+				if !follow && len(s.events) != 3 {
+					t.Fatalf("expected backfill only, got %v", s.events)
+				}
+				if follow && (len(s.events) != 4 || s.events[3].GetSessionEvent().GetSessionId() != sid ||
+					s.events[3].GetSessionEvent().GetStatus() != want) {
+					t.Fatalf("expected backfill then one terminal %v, got %v", want, s.events)
+				}
+			}
+		})
+	}
+}
+
 func TestStreamMessagesFinishedLiveInstanceBackfillsAndCompletes(t *testing.T) {
 	for _, want := range []trafficv1.SessionStatus{
 		trafficv1.SessionStatus_SESSION_STATUS_CLOSED,

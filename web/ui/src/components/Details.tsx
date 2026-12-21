@@ -8,6 +8,7 @@ import { formatBytes, num, preciseDuration, reasonPhrase } from '../lib/format'
 import { useSetting } from '../lib/settings'
 import { toHex } from '../lib/tlshello'
 import type { Annotations, Body, Comment, Flow, Header } from '../lib/types'
+import { mergeLiveFlow } from '../lib/window'
 import { canDecode } from '../lib/decoder'
 import { IMAGE_MIME, sentAs as sentAsType, sniffImage } from '../lib/image'
 import { DecodeAffordance, Decoded } from './Decode'
@@ -430,7 +431,7 @@ export function DetailsPanel({ session, summary, targets, onClose, onPatch, onDe
   }, [session, summary.id, onPatch])
   useEffect(() => { void reread() }, [reread])
 
-  const f = full ?? summary
+  const f = full ? mergeLiveFlow(full, summary) : summary
   const request = f.requestHeaders ?? []
   const sent = useMemo(() => cookiePairs(f.requestHeaders ?? []), [f.requestHeaders])
   const received = f.responseCookies ?? []

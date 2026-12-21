@@ -381,10 +381,7 @@ func (i *pushedRecording) batch(ctx context.Context, batch *trafficv1.FlowBatch)
 		i.recordWSMeta(pf)
 	}
 
-	// WebSocket / raw-TCP frames: their flow_id references a flow pushed earlier
-	// (same or prior batch), so the parent flow is already persisted. A registered
-	// decoder host session reframes data frames into protocol messages (carrying the original
-	// bytes in Raw); unclaimed frames are stored as-is.
+	// Persist parents before feeding their Messages: decoder state cannot be rolled back.
 	msgs := batch.GetMessages()
 	var decoded []*decode.Message
 	for _, pm := range msgs {

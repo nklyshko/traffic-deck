@@ -61,11 +61,72 @@ func liveFixture(t *testing.T) (*store.Store, *liveHub, *liveSession, string) {
 	return st, hub, ls, sid
 }
 
-// TestListMessagesLive checks that an open session's WebSocket timeline — frames that live
-// only in the hub until close — is served by ListMessages, with annotations attached.
+func liveMessageFixture(t *testing.T) (*store.Store, *liveHub, *liveSession, string) {
+	t.Helper()
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	hub, sid := newLiveHub(), uuid.NewString()
+	ls := newFlushSession(t, st, sid)
+	hub.attach(sid, ls)
+	return st, hub, ls, sid
+}
+
+type messageCommitHook struct {
+	flushSink
+	afterCommit func()
+}
+
+func (s messageCommitHook) InsertMessages(ctx context.Context, sid string, msgs []*decode.Message) (int, error) {
+	n, err := s.flushSink.InsertMessages(ctx, sid, msgs)
+	if err == nil {
+		s.afterCommit()
+	}
+	return n, err
+}
+
+func TestListMessagesAcrossFlush(t *testing.T) {
+	st, hub, ls, sid := liveMessageFixture(t)
+	v := NewViewer(st, hub)
+	ls.onMessage(&decode.Message{ID: "stored", FlowID: "f", TSUnixMicros: 2, FrameNumber: 2, Payload: []byte("hello")})
+	check := func() {
+		t.Helper()
+		for filter, want := range map[string][]string{
+			"":              {"early", "tie", "stored", "late"},
+			"~b bye":        {"late"},
+			"~comment look": {"tie"},
+		} {
+			if got := listIDs(t, v, sid, "f", filter); !equalStrings(got, want) {
+				t.Errorf("filter %q: got %v, want %v", filter, got, want)
+			}
+		}
+	}
+	// A committed batch remains in the hub until the flusher reacquires its lock.
+	ls.sink = messageCommitHook{st, func() {
+		ls.onMessage(&decode.Message{ID: "late", FlowID: "f", TSUnixMicros: 3, Payload: []byte("bye")})
+		ls.onMessage(&decode.Message{ID: "tie", FlowID: "f", TSUnixMicros: 2, FrameNumber: 1})
+		ls.onMessage(&decode.Message{ID: "early", FlowID: "f", TSUnixMicros: 1})
+		if _, err := st.AddComment(t.Context(), sid, "tie", "look here"); err != nil {
+			t.Fatal(err)
+		}
+		check()
+	}}
+	if err := ls.flush(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	ls.sink = st
+	if err := ls.flush(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
 func TestListMessagesLive(t *testing.T) {
 	ctx := context.Background()
-	st, hub, ls, sid := liveFixture(t)
+	st, hub, ls, sid := liveMessageFixture(t)
 
 	fid, other := uuid.NewString(), uuid.NewString()
 	mid := uuid.NewString()
@@ -233,4 +294,88 @@ func TestGetMessageBodyTypedEmptyPayloadAfterClose(t *testing.T) {
 	check("live")
 	hub.stop(sid)
 	check("closed")
+}
+
+func TestQueryAndGetFlowOverlayLiveMessagesAndBodiesAfterFlush(t *testing.T) {
+	ctx := context.Background()
+	st, hub, ls, sid := liveMessageFixture(t)
+	v := NewViewer(st, hub)
+
+	bipID := uuid.NewString()
+	bip := &decode.Flow{
+		ID:           bipID,
+		TSUnixMicros: 100,
+		Protocol:     "BIP",
+		Authority:    "176.235.29.11",
+		HasMessages:  true,
+		RequestBody:  []byte("<stream:stream/>"),
+		ResponseBody: []byte("<stream:features/>"),
+	}
+	ls.onFlow(bip, true)
+	bip.MessageCount++
+	ls.onMessage(&decode.Message{ID: uuid.NewString(), FlowID: bipID, TSUnixMicros: 101, FromClient: true, Opcode: "bip", Payload: []byte("m1")})
+	ls.onFlow(bip, false)
+
+	// A flow flushed before its first message has zero rows in the bundle's messages table.
+	wsID := uuid.NewString()
+	ws := &decode.Flow{
+		ID:           wsID,
+		TSUnixMicros: 200,
+		Protocol:     "HTTP/1.1",
+		Authority:    "ws.example.test",
+		Status:       101,
+		HasMessages:  true,
+	}
+	ls.onFlow(ws, true)
+
+	if err := ls.flush(ctx, false); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	// New messages and raw bytes arrive after the flush, before the next flush cycle.
+	bip.RequestBody = append(bip.RequestBody, []byte("<iq/>")...)
+	bip.MessageCount++
+	ls.onMessage(&decode.Message{ID: uuid.NewString(), FlowID: bipID, TSUnixMicros: 102, FromClient: true, Opcode: "bip", Payload: []byte("m2")})
+	ls.onFlow(bip, false)
+
+	ws.MessageCount++
+	ls.onMessage(&decode.Message{ID: uuid.NewString(), FlowID: wsID, TSUnixMicros: 201, FromClient: false, Opcode: "text", Payload: []byte("hi")})
+	ls.onFlow(ws, false)
+
+	page, err := v.QueryFlows(ctx, &trafficv1.QueryFlowsRequest{SessionId: sid, Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryFlows: %v", err)
+	}
+	byID := map[string]*trafficv1.Flow{}
+	for _, f := range page.GetFlows() {
+		byID[f.GetId()] = f
+	}
+	if got := byID[bipID]; got == nil || !got.GetHasMessages() || got.GetMessageCount() != 2 {
+		t.Fatalf("QueryFlows(bip) = %v, want has_messages=true count=2", got)
+	}
+	if got := byID[wsID]; got == nil || !got.GetHasMessages() || got.GetMessageCount() != 1 {
+		t.Fatalf("QueryFlows(ws) = %v, want has_messages=true count=1", got)
+	}
+
+	gotBip, err := v.GetFlow(ctx, &trafficv1.GetFlowRequest{SessionId: sid, FlowId: bipID})
+	if err != nil {
+		t.Fatalf("GetFlow(bip): %v", err)
+	}
+	if !gotBip.GetHasMessages() || gotBip.GetMessageCount() != 2 {
+		t.Fatalf("GetFlow(bip) messages = (%v, %d), want (true, 2)", gotBip.GetHasMessages(), gotBip.GetMessageCount())
+	}
+	if string(gotBip.GetRequestBody().GetInline()) != "<stream:stream/><iq/>" {
+		t.Fatalf("GetFlow(bip) request body = %q, want live pending bytes", gotBip.GetRequestBody().GetInline())
+	}
+	if string(gotBip.GetResponseBody().GetInline()) != "<stream:features/>" {
+		t.Fatalf("GetFlow(bip) response body = %q, want live pending bytes", gotBip.GetResponseBody().GetInline())
+	}
+
+	gotWS, err := v.GetFlow(ctx, &trafficv1.GetFlowRequest{SessionId: sid, FlowId: wsID})
+	if err != nil {
+		t.Fatalf("GetFlow(ws): %v", err)
+	}
+	if !gotWS.GetHasMessages() || gotWS.GetMessageCount() != 1 {
+		t.Fatalf("GetFlow(ws) messages = (%v, %d), want (true, 1)", gotWS.GetHasMessages(), gotWS.GetMessageCount())
+	}
 }

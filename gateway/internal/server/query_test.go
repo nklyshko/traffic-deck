@@ -478,3 +478,51 @@ func TestQueryFlowsCountsPushedFlowsOnce(t *testing.T) {
 		t.Fatalf("matched = %d, flows = %d, want 3 of each", page.GetMatched(), len(page.GetFlows()))
 	}
 }
+
+func TestStreamFlowsSeedsShownFromPreExistingFlows(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st, sid := queryTestStore(t)
+	defer st.Close()
+
+	hub := newLiveHub()
+	ls := hub.startPassive(sid)
+	v := NewViewer(st, hub)
+
+	// Published before StreamFlows subscribes: QueryFlows already has both rows.
+	ls.publish(&trafficv1.Flow{Id: "bip", Protocol: "BIP", Authority: "176.235.29.11", HasMessages: true}, true)
+	ls.publish(&trafficv1.Flow{Id: "req", Method: "GET", Authority: "api.example.com", Path: "/a"}, true)
+
+	allStream := &collectStream{ctx: ctx}
+	allDone := make(chan error, 1)
+	go func() {
+		allDone <- v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Follow: true}, allStream)
+	}()
+
+	pendingStream := &collectStream{ctx: ctx}
+	pendingDone := make(chan error, 1)
+	go func() {
+		pendingDone <- v.StreamFlows(&trafficv1.StreamFlowsRequest{SessionId: sid, Filter: "~q", Follow: true}, pendingStream)
+	}()
+
+	waitFor(t, func() bool {
+		ls.mu.Lock()
+		defer ls.mu.Unlock()
+		return len(ls.subs) == 2
+	})
+
+	ls.publishMessage(&trafficv1.Message{Id: "m1", FlowId: "bip", Opcode: "bip"})
+	ls.publish(&trafficv1.Flow{Id: "req", Method: "GET", Authority: "api.example.com", Path: "/a", Status: 200}, false)
+
+	waitFor(t, func() bool { return allStream.flowCount() >= 2 && pendingStream.flowCount() >= 2 })
+	cancel()
+	<-allDone
+	<-pendingDone
+
+	if got := allStream.kinds(); len(got) < 2 || got[0] != "updated:bip" || got[1] != "updated:req" {
+		t.Fatalf("unfiltered stream = %v, want updated:bip then updated:req (not duplicate added)", got)
+	}
+	if got := pendingStream.kinds(); len(got) < 2 || got[0] != "updated:bip" || got[1] != "unmatched:req" {
+		t.Fatalf("filtered stream = %v, want updated:bip then unmatched:req for pre-existing flows", got)
+	}
+}

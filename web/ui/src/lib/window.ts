@@ -1,3 +1,4 @@
+import { num } from './format'
 import type { Annotations, Flow } from './types'
 
 export const PAGE_SIZE = 250
@@ -38,4 +39,19 @@ export function patchFlow<T extends object>(cached: T, fresh: T): T {
   delete kept.groupIds
   delete kept.comments
   return { ...kept, ...fresh }
+}
+
+// Keep detail-only fields (headers, bodies, cookies, clientHellos, annotations) from GetFlow
+// while letting live summary updates from StreamFlows advance counts and completion state.
+export function mergeLiveFlow(full: Flow, summary: Flow): Flow {
+  const count = Math.max(num(full.messageCount), num(summary.messageCount))
+  return {
+    ...full,
+    hasMessages: full.hasMessages || summary.hasMessages,
+    messageCount: count || undefined,
+    status: summary.status ?? full.status,
+    error: summary.error ?? full.error,
+    durationMicros: summary.durationMicros ?? full.durationMicros,
+    protocol: summary.protocol ?? full.protocol,
+  }
 }

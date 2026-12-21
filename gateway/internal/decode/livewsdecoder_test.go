@@ -100,13 +100,45 @@ func TestLiveWebSocketCustomDecoder(t *testing.T) {
 	}
 }
 
+func TestWebSocketReaderTurns(t *testing.T) {
+	messages := make(chan string, 8)
+	lt := &liveTCP{
+		onFlow: func(*Flow, bool) {},
+		onMsg:  func(m *Message) { messages <- string(m.Payload) },
+	}
+	h := newHTTPStream(&tcpStream{lt: lt, conn: tlsdecrypt.NewConn(tlsdecrypt.NewKeylog(""), nil)})
+	defer func() { h.close(); lt.wg.Wait() }()
+	want := func(payload string) {
+		t.Helper()
+		select {
+		case got := <-messages:
+			if got != payload {
+				t.Fatalf("got %q, want %q", got, payload)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("stalled waiting for %q", payload)
+		}
+	}
+	// Both bufio readers can have frame bytes left over from the upgrade.
+	client := wsFrame(2, []byte("client"), []byte{1, 2, 3, 4})
+	h.feed(true, append([]byte("GET / HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"), client[:7]...))
+	h.feed(false, append([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"), wsFrame(2, []byte("first"), nil)...))
+	want("first")
+	h.feed(true, client[7:])
+	h.feed(false, wsFrame(2, []byte("reply"), nil))
+	want("client")
+	want("reply")
+	// An impossible length terminates only that direction, even with queued bytes.
+	h.feed(false, []byte{0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0})
+	h.feed(false, wsFrame(2, []byte("ignored"), nil))
+	h.feed(true, client)
+	want("client")
+}
+
 func TestLiveWebSocketServerFirstPrefixDecoder(t *testing.T) {
 	installPipelineDecoder(t, maxWSDescriptor(), func(decoders.ConnMeta) decoders.Session { return fakeWSSession{} })
 	initPayload := []byte{0x0a, 0x00, 0x00, 0x00, 0x00, 0x06, 'i', 'n', 'i', 't'}
 
-	// Exercise both guaranteed server-first delivery (server frames written before client
-	// INIT is fed) and back-to-back replay delivery (where both directions race across
-	// goroutines, as in capture replay).
 	for _, mode := range []string{"server-first", "replay-race"} {
 		t.Run(mode, func(t *testing.T) {
 			iters := 1
@@ -142,8 +174,6 @@ func TestLiveWebSocketServerFirstPrefixDecoder(t *testing.T) {
 				if mode == "server-first" {
 					h.feed(false, wsFrame(0x2, []byte("srv-0"), nil))
 					h.feed(false, wsFrame(0x1, []byte("srv-text"), nil))
-					// Give the server reader goroutine time to consume both frames before client INIT arrives.
-					time.Sleep(15 * time.Millisecond)
 					h.feed(true, wsFrame(0x2, initPayload, []byte{1, 2, 3, 4}))
 					h.feed(false, wsFrame(0x2, []byte("srv-1"), nil))
 				} else {
@@ -187,6 +217,9 @@ func TestLiveWebSocketServerFirstPrefixDecoder(t *testing.T) {
 				}
 				if gotBinary != wantBinary || gotText != wantText || !sawInit {
 					t.Fatalf("iter %d: got binary=%d text=%d sawInit=%v, want %d/%d/true", iter, gotBinary, gotText, sawInit, wantBinary, wantText)
+				}
+				if msgs[0].FromClient != (mode == "replay-race") {
+					t.Fatalf("iter %d: wrong first direction: %+v", iter, msgs[0])
 				}
 				if lastFlow == nil || !bytes.Equal(lastFlow.RequestBody, initPayload) || len(lastFlow.ResponseBody) == 0 {
 					t.Fatalf("iter %d: raw bodies missing on flow: %+v", iter, lastFlow)

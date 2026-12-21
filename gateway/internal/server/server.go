@@ -3,9 +3,11 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc"
@@ -62,13 +64,23 @@ func (v *Viewer) ListSessions(ctx context.Context, req *trafficv1.ListSessionsRe
 }
 
 func (v *Viewer) GetFlow(ctx context.Context, req *trafficv1.GetFlowRequest) (*trafficv1.Flow, error) {
-	pending := v.pendingPush(req.GetSessionId(), req.GetFlowId())
+	// Pin the live snapshot before checking storage: a close can commit and release it
+	// between a store read and a subsequent hub lookup.
+	var df *decode.Flow
+	var lf *trafficv1.Flow
+	if ls := v.hub.get(req.GetSessionId()); ls != nil {
+		df, lf = ls.liveSnapshot(req.GetFlowId())
+	}
 	f, err := v.st.GetFlow(ctx, req.GetSessionId(), req.GetFlowId())
 	if errors.Is(err, store.ErrNotFound) {
-		// A live native-decode flow isn't persisted to the store until the session closes,
+		// A live native-decode flow isn't persisted to the store until the first flush,
 		// so serve it from the hub with the bundle's annotations attached — otherwise an
 		// annotation set during capture (a comment, mark, tag) wouldn't be visible until
 		// the session is closed and reopened.
+		if lf != nil {
+			_ = v.st.AttachFlowAnnotations(ctx, req.GetSessionId(), lf)
+			return lf, nil
+		}
 		if lf := v.liveFlow(ctx, req.GetSessionId(), req.GetFlowId()); lf != nil {
 			return lf, nil
 		}
@@ -77,15 +89,56 @@ func (v *Viewer) GetFlow(ctx context.Context, req *trafficv1.GetFlowRequest) (*t
 	if err != nil {
 		return nil, storeStatus(err, "get flow")
 	}
-	if pending != nil {
-		if f.RequestBody == nil {
-			f.RequestBody = liveBody(pending.RequestBody, contentType(pending.RequestHeaders), pending.RequestBodyEncoding)
+	if lf != nil {
+		overlayLiveFields(f, lf)
+		if len(f.ResponseHeaders) == 0 && len(lf.GetResponseHeaders()) > 0 {
+			f.ResponseHeaders = lf.GetResponseHeaders()
 		}
-		if f.ResponseBody == nil {
-			f.ResponseBody = liveBody(pending.ResponseBody, contentType(pending.ResponseHeaders), pending.ResponseBodyEncoding)
+	}
+	if df != nil {
+		if f.RequestBody == nil || uint64(len(df.RequestBody)) > f.RequestBody.GetSize() {
+			if b := liveBody(df.RequestBody, contentType(df.RequestHeaders), df.RequestBodyEncoding); b != nil {
+				f.RequestBody = b
+			}
+		}
+		if f.ResponseBody == nil || uint64(len(df.ResponseBody)) > f.ResponseBody.GetSize() {
+			if b := liveBody(df.ResponseBody, contentType(df.ResponseHeaders), df.ResponseBodyEncoding); b != nil {
+				f.ResponseBody = b
+			}
 		}
 	}
 	return f, nil
+}
+
+// overlayLiveFields folds an open session's in-memory progress (e.g. unflushed message
+// counts or a late response status) onto a flow row already flushed to SQLite, preserving
+// the stored annotations and detail fields.
+func overlayLiveFields(dst, lf *trafficv1.Flow) {
+	if lf.GetHasMessages() {
+		dst.HasMessages = true
+	}
+	if lf.GetMessageCount() > dst.GetMessageCount() {
+		dst.MessageCount = lf.GetMessageCount()
+	}
+	if lf.GetStatus() != 0 {
+		dst.Status = lf.GetStatus()
+	}
+	if lf.GetError() != "" {
+		dst.Error = lf.GetError()
+	}
+	if lf.GetDurationMicros() > dst.GetDurationMicros() {
+		dst.DurationMicros = lf.GetDurationMicros()
+	}
+	if lf.GetRequestBytes() > dst.GetRequestBytes() {
+		dst.RequestBytes = lf.GetRequestBytes()
+	}
+	if lf.GetProtocol() != "" {
+		dst.Protocol = lf.GetProtocol()
+	}
+	if lf.GetContentType() != "" {
+		dst.ContentType = lf.GetContentType()
+	}
+	dst.HiddenReason = lf.GetHiddenReason()
 }
 
 // liveFlow returns the in-progress (unpersisted) flow from the live hub with the session
@@ -185,10 +238,18 @@ func (v *Viewer) StreamFlows(req *trafficv1.StreamFlowsRequest, srv grpc.ServerS
 		}
 		return srv.Send(endedEvent(s.GetStatus()))
 	}
-	_, sub, cancel := ls.subscribe()
+	snapshot, sub, cancel := ls.subscribe()
 	defer cancel()
 	if sub == nil {
 		return srv.Send(endedEvent(ls.finalStatus()))
+	}
+	// Seed shown from flows already matching at subscribe time (which the viewer's
+	// post-OPEN QueryFlows loads) so later updates arrive as FlowUpdated/FlowUnmatched
+	// rather than duplicate FlowAdded events.
+	for _, ev := range snapshot {
+		if f := ev.GetFlowAdded(); f != nil && matches(f) {
+			shown[f.GetId()] = true
+		}
 	}
 	// Tell the viewer its subscription is live. Without a marker it cannot know when the
 	// gap closes: a flow published between its QueryFlows and this subscribe is in neither
@@ -312,18 +373,34 @@ func (v *Viewer) ListMessages(ctx context.Context, req *trafficv1.ListMessagesRe
 	if err != nil {
 		return nil, err
 	}
+	// Snapshot first: a concurrent flush can then cause overlap but never a gap.
+	// Pushed sessions persist before publication, so their entire history is already stored.
+	var tail []*trafficv1.Message
+	if ls := v.hub.get(req.GetSessionId()); ls != nil && ls.sink != nil {
+		tail = ls.messagesForFlow(req.GetFlowId())
+	}
 	msgs, err := v.st.ListMessages(ctx, req.GetSessionId(), req.GetFlowId())
 	if err != nil {
 		return nil, storeStatus(err, "list messages")
 	}
-	if len(msgs) == 0 {
-		// Nothing stored: the frames of an open session live only in the hub until close,
-		// so serve those (with their annotations) — otherwise a live WebSocket timeline
-		// reads as empty. GetMessage/StreamMessages already have this fallback.
-		if ls := v.hub.get(req.GetSessionId()); ls != nil {
-			msgs = ls.messagesForFlow(req.GetFlowId())
-			_ = v.st.AttachMessageAnnotations(ctx, req.GetSessionId(), msgs...)
+	if len(tail) > 0 {
+		// Bound the ID set by the unflushed window, not the whole conversation.
+		pending := make(map[string]bool, len(tail))
+		for _, m := range tail {
+			pending[m.Id] = true
 		}
+		for _, m := range msgs {
+			delete(pending, m.Id)
+		}
+		tail = slices.DeleteFunc(tail, func(m *trafficv1.Message) bool { return !pending[m.Id] })
+		if err := v.st.AttachMessageAnnotations(ctx, req.GetSessionId(), tail...); err != nil {
+			return nil, storeStatus(err, "attach message annotations")
+		}
+		msgs = append(msgs, tail...)
+		// Buffered decoder output can predate stored frames. Preserve emission order on ties.
+		slices.SortStableFunc(msgs, func(a, b *trafficv1.Message) int {
+			return cmp.Or(cmp.Compare(a.TsUnixMicros, b.TsUnixMicros), cmp.Compare(a.FrameNumber, b.FrameNumber))
+		})
 	}
 	// Filtered after both sources are gathered, not inside either, so the stored frames and
 	// the live tail are answered by the one predicate.
@@ -427,8 +504,8 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 		sent[m.GetId()] = true
 	}
 
-	if !req.GetFollow() || ls == nil {
-		return nil // not live; the backfill is all there is
+	if !req.GetFollow() {
+		return nil
 	}
 	for _, m := range snapshot {
 		if sent[m.GetId()] {
@@ -439,15 +516,26 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 		}
 		sent[m.GetId()] = true
 	}
-	ended := func() error {
+	ended := func(st trafficv1.SessionStatus) error {
 		return srv.Send(&trafficv1.MessageEvent{Event: &trafficv1.MessageEvent_SessionEvent{
 			SessionEvent: &trafficv1.SessionEvent{
 				SessionId: req.GetSessionId(),
-				Status:    ls.finalStatus(),
+				Status:    st,
 			}}})
 	}
+	if ls == nil {
+		// After unregister, only the catalog retains the terminal outcome.
+		st, err := v.st.SessionStatus(srv.Context(), req.GetSessionId())
+		if err != nil {
+			return storeStatus(err, "get session status")
+		}
+		if !finalized(st) {
+			return nil
+		}
+		return ended(st)
+	}
 	if ch == nil {
-		return ended()
+		return ended(ls.finalStatus())
 	}
 	for {
 		select {
@@ -455,7 +543,7 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 			return nil
 		case m, ok := <-ch:
 			if !ok {
-				return ended()
+				return ended(ls.finalStatus())
 			}
 			if m.GetFlowId() != req.GetFlowId() {
 				continue // other flows share the channel; only forward this flow's frames

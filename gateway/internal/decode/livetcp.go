@@ -1020,7 +1020,7 @@ const (
 	nativeProtoHTTP2
 )
 
-// recognizeNative applies the shared HTTP/2-before-HTTP/1 recognition policy.
+// The HTTP/2 preface also looks like an HTTP/1 request line.
 func (p *peekAccumulator) recognizeNative(client []byte) (nativeProto, nativeRecognition) {
 	h2 := recognizeHTTP2(client, p.server)
 	if h2 == nativeRecognized {

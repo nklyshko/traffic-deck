@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"strconv"
 	"testing"
 
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
@@ -15,6 +18,74 @@ func (s carrierTestSession) Feed(turn decoders.Turn, _ string) ([]decoders.Messa
 		Fields: map[string]string{"carrier": s.carrier}}}, nil
 }
 func (carrierTestSession) Close() error { return nil }
+
+type orderedWSSession struct {
+	carrierTestSession
+	feeds int
+}
+
+func (s *orderedWSSession) Feed(turn decoders.Turn, frame string) ([]decoders.Message, error) {
+	if s.feeds == 0 && !turn.FromClient {
+		return nil, fmt.Errorf("reply before first client frame")
+	}
+	messages, err := s.carrierTestSession.Feed(turn, frame)
+	// Viewer sorting can hide an out-of-order call into a stateful decoder.
+	messages[0].Fields["feed"] = strconv.Itoa(s.feeds)
+	s.feeds++
+	return messages, err
+}
+
+func TestWebSocketCapturePreservesCompletionTimes(t *testing.T) {
+	pcap, err := os.ReadFile("testdata/ws-timing.pcap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installPushedDecoder(t, &trafficv1.DecoderDescriptor{
+		Name: "demo", Transport: trafficv1.DecoderTransport_DECODER_TRANSPORT_WS,
+		Match: []*trafficv1.DecoderMatchRules{{Prefix: []*trafficv1.DecoderPrefix{{Magic: []byte("TDDEMO")}}}},
+	}, func(decoders.ConnMeta) decoders.Session {
+		return &orderedWSSession{carrierTestSession: carrierTestSession{carrier: "ws"}}
+	})
+	// A later client packet must not move the fragmented first Message past the server reply.
+	want := []struct {
+		micros  int64
+		client  bool
+		payload string
+	}{
+		{732, true, "TDDEMO\x00\x01\x00\x00\x00\x03abc"},
+		{820, false, "TDDEMO\x00\x01\x00\x00\x00\x04xyz!"},
+		{908, true, "TDDEMO\x00\x01\x00\x00\x00\x03def"},
+	}
+	for _, mode := range []trafficv1.CaptureMode{trafficv1.CaptureMode_CAPTURE_MODE_STREAMING_LIVE, trafficv1.CaptureMode_CAPTURE_MODE_BATCH_ON_CLOSE} {
+		t.Run(mode.String(), func(t *testing.T) {
+			ctx := t.Context()
+			env := newPushErrorTestEnv(t)
+			stream := &fakeUploadStream{ctx: ctx, chunks: []*trafficv1.CaptureRequest{captureBegin(mode), packetChunk(pcap), captureEnd()}}
+			if err := env.ing.Capture(stream); err != nil {
+				t.Fatal(err)
+			}
+			sid := stream.opened.GetSessionId()
+			v := NewViewer(env.st, env.hub)
+			page, err := v.QueryFlows(ctx, &trafficv1.QueryFlowsRequest{SessionId: sid})
+			if err != nil || len(page.GetFlows()) != 1 {
+				t.Fatalf("flows = %v, err = %v", page, err)
+			}
+			if page.Flows[0].Error != "" {
+				t.Fatal(page.Flows[0].Error)
+			}
+			list, err := v.ListMessages(ctx, &trafficv1.ListMessagesRequest{SessionId: sid, FlowId: page.Flows[0].Id})
+			if err != nil || len(list.GetMessages()) != len(want) {
+				t.Fatalf("messages = %v, err = %v", list, err)
+			}
+			for i, m := range list.Messages {
+				if m.TsUnixMicros != 1_700_000_000_000_000+want[i].micros || m.FromClient != want[i].client ||
+					string(m.Payload.GetInline()) != want[i].payload || m.Metadata["carrier"] != "ws" || m.Metadata["feed"] != strconv.Itoa(i) {
+					t.Errorf("message %d = %v, want %+v", i, m, want[i])
+				}
+			}
+		})
+	}
+}
 
 func TestPushedRoutesSameNameRegistrationsByTransport(t *testing.T) {
 	var registrations []decoders.RemoteRegistration

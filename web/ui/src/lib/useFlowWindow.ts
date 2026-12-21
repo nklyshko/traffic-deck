@@ -130,12 +130,17 @@ export function useFlowWindow({ session, filter, hidden, live, follow, onClosed,
     const removed = new Set<string>()
     for (const ev of events) {
       if (ev.flowAdded) {
-        matched++
-        if (s.hasNewer) pending++
-        else if (!index.has(ev.flowAdded.id)) {
-          index.set(ev.flowAdded.id, next.length)
-          next.push(ev.flowAdded)
-          added.push(ev.flowAdded.id)
+        const at = index.get(ev.flowAdded.id)
+        if (at !== undefined) {
+          next[at] = { ...next[at], ...ev.flowAdded }
+        } else {
+          matched++
+          if (s.hasNewer) pending++
+          else {
+            index.set(ev.flowAdded.id, next.length)
+            next.push(ev.flowAdded)
+            added.push(ev.flowAdded.id)
+          }
         }
       } else if (ev.flowUpdated) {
         const at = index.get(ev.flowUpdated.id)

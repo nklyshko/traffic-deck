@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -137,33 +136,44 @@ func looksLikeHTTP1Request(b []byte) bool {
 // the bytes are already buffered (which they usually are — the packets, and often the whole
 // exchange, arrive before the parser goroutine runs), so duration must come from packet time.
 type byteStream struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	chunks []tsChunk
-	off    int // read offset into chunks[0]
-	closed bool
-	lastTS time.Time // capture time of the most recently read byte
+	cond    *sync.Cond
+	chunks  []tsChunk
+	off     int // read offset into chunks[0]
+	closed  bool
+	lastTS  time.Time // capture time of the most recently read byte
+	lastSeq uint64
+
+	// Only upgraded HTTP/1 readers share a turn. HTTP/2 streams stay independent.
+	peer     *byteStream
+	reading  bool
+	finished bool
 }
 
 // tsChunk is one write's bytes with the capture time of the packet they came from.
 type tsChunk struct {
 	data []byte
 	ts   time.Time
+	seq  uint64
 }
 
 func newByteStream() *byteStream {
-	b := &byteStream{}
-	b.cond = sync.NewCond(&b.mu)
-	return b
+	return &byteStream{cond: sync.NewCond(&sync.Mutex{})}
 }
 
 // WriteTS appends bytes captured at ts. A zero ts (bytes with no known capture time) leaves
 // LastTS untouched, so a caller with real timestamps elsewhere still reports those.
 func (b *byteStream) WriteTS(p []byte, ts time.Time) (int, error) {
-	b.mu.Lock()
-	b.chunks = append(b.chunks, tsChunk{append([]byte(nil), p...), ts})
-	b.mu.Unlock()
-	b.cond.Signal()
+	return b.writeChunk(p, ts, 0)
+}
+
+func (b *byteStream) writeChunk(p []byte, ts time.Time, seq uint64) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	b.cond.L.Lock()
+	b.chunks = append(b.chunks, tsChunk{append([]byte(nil), p...), ts, seq})
+	b.cond.L.Unlock()
+	b.cond.Broadcast()
 	return len(p), nil
 }
 
@@ -171,43 +181,81 @@ func (b *byteStream) WriteTS(p []byte, ts time.Time) (int, error) {
 func (b *byteStream) Write(p []byte) (int, error) { return b.WriteTS(p, time.Time{}) }
 
 func (b *byteStream) Read(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for len(b.chunks) == 0 && !b.closed {
+	b.cond.L.Lock()
+	defer b.cond.L.Unlock()
+	if b.peer != nil {
+		// The next read means all complete frames from the previous chunk have
+		// reached the decoder. A partial frame must yield to the opposite direction.
+		b.reading = false
+		b.cond.Broadcast()
+	}
+	for (len(b.chunks) == 0 && !b.closed) || b.peerFirst() {
 		b.cond.Wait()
 	}
-	if len(b.chunks) == 0 && b.closed {
+	// EOF also owns a turn: the assembler may flush an incomplete fragment.
+	b.reading = b.peer != nil
+	if len(b.chunks) == 0 {
 		return 0, io.EOF
 	}
-	n := 0
-	for n < len(p) && len(b.chunks) > 0 {
-		c := b.chunks[0]
-		m := copy(p[n:], c.data[b.off:])
-		n += m
-		b.off += m
-		if !c.ts.IsZero() {
-			b.lastTS = c.ts
-		}
-		if b.off >= len(c.data) {
-			b.chunks = b.chunks[1:]
-			b.off = 0
-		}
+	// Crossing a packet boundary lets bufio read-ahead stamp an earlier frame with a later packet's time.
+	c := b.chunks[0]
+	b.lastSeq = c.seq
+	n := copy(p, c.data[b.off:])
+	b.off += n
+	if n > 0 && !c.ts.IsZero() {
+		b.lastTS = c.ts
+	}
+	if b.off == len(c.data) {
+		b.chunks = b.chunks[1:]
+		b.off = 0
 	}
 	return n, nil
+}
+
+func (b *byteStream) peerFirst() bool {
+	p := b.peer
+	if p == nil || p.finished {
+		return false
+	}
+	return p.reading || len(p.chunks) > 0 && (len(b.chunks) == 0 || p.chunks[0].seq < b.chunks[0].seq)
+}
+
+// HTTP may have read past either upgrade header. Put that suffix back into
+// capture order before the two frame readers start competing for turns.
+func (b *byteStream) upgrade(peer *byteStream, br *bufio.Reader) {
+	b.cond.L.Lock()
+	defer b.cond.L.Unlock()
+	b.peer = peer
+	if n := br.Buffered(); n > 0 {
+		unread, _ := br.Peek(n)
+		if b.off > 0 {
+			b.chunks[0].data = b.chunks[0].data[b.off:]
+			b.off = 0
+		}
+		b.chunks = append([]tsChunk{{unread, b.lastTS, b.lastSeq}}, b.chunks...)
+	}
+}
+
+func (b *byteStream) finishReader() {
+	b.cond.L.Lock()
+	// A malformed frame can stop a reader with unread chunks still queued.
+	b.finished = true
+	b.cond.Broadcast()
+	b.cond.L.Unlock()
 }
 
 // LastTS is the capture time of the most recently read byte (zero until the first timed
 // read). The parser reads it right after decoding a request/response to time that message.
 func (b *byteStream) LastTS() time.Time {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.cond.L.Lock()
+	defer b.cond.L.Unlock()
 	return b.lastTS
 }
 
 func (b *byteStream) Close() error {
-	b.mu.Lock()
+	b.cond.L.Lock()
 	b.closed = true
-	b.mu.Unlock()
+	b.cond.L.Unlock()
 	b.cond.Broadcast()
 	return nil
 }
@@ -233,7 +281,7 @@ type httpStream struct {
 	onMsg  func(*Message)
 	req    *byteStream
 	resp   *byteStream
-	wsMu   sync.Mutex // guards the upgraded flow across the two WebSocket reader goroutines
+	seq    uint64 // capture times can tie or go backwards
 }
 
 func newHTTPStream(owner *tcpStream) *httpStream {
@@ -242,18 +290,19 @@ func newHTTPStream(owner *tcpStream) *httpStream {
 		onFlow: owner.lt.onFlow,
 		onMsg:  owner.lt.onMsg,
 		req:    newByteStream(),
-		resp:   newByteStream(),
 	}
+	h.resp = &byteStream{cond: h.req.cond}
 	owner.lt.goParse(h.run)
 	return h
 }
 
 func (h *httpStream) feed(fromClient bool, data []byte) {
-	ts := h.owner.curTS // capture time of the packet these bytes came from
+	h.seq++
+	ts := h.owner.curTS
 	if fromClient {
-		_, _ = h.req.WriteTS(data, ts)
+		_, _ = h.req.writeChunk(data, ts, h.seq)
 	} else {
-		_, _ = h.resp.WriteTS(data, ts)
+		_, _ = h.resp.writeChunk(data, ts, h.seq)
 	}
 }
 
@@ -365,17 +414,10 @@ func isWSUpgrade(resp *http.Response) bool {
 		strings.EqualFold(resp.Header.Get("Upgrade"), "websocket")
 }
 
-// startWebSocket reads RFC 6455 frames from both directions of the upgraded connection,
-// emitting a Message per frame and refreshing the flow's frame count. The two
-// goroutines share the flow under wsMu; they exit when close() shuts the byte streams.
-//
-// Descriptor matching waits for client payload bytes whenever a registered WS
-// decoder depends on FirstClientBytes, buffering earlier server frames so they can
-// also be decoded. The host session only sees its declared frame types; control
-// frames and unclaimed connections pass through raw.
 func (h *httpStream) startWebSocket(f *Flow, wsOpts wsDeflateConfig, reqBr, respBr *bufio.Reader) {
 	state := &WSDecoderState{Meta: packetWSConnMeta(f, h.owner.conn.SNI())}
-	remaining := 2
+	h.req.upgrade(h.resp, reqBr)
+	h.resp.upgrade(h.req, respBr)
 	emitResults := func(results []WSFrameResult) {
 		state.EmitResults(f, results, func(m *Message) {
 			f.MessageCount++
@@ -385,41 +427,23 @@ func (h *httpStream) startWebSocket(f *Flow, wsOpts wsDeflateConfig, reqBr, resp
 			h.onFlow(f, false)
 		}
 	}
-	emit := func(opcode string, fromClient bool, payload []byte) {
-		h.wsMu.Lock()
-		stream := h.resp
-		if fromClient {
-			stream = h.req
-		}
-		ts := tsMicros(stream.LastTS())
-		results := state.Feed(decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: ts}, opcode, WSFrameTag{})
-		emitResults(results)
-		deferred := len(results) == 0
-		h.wsMu.Unlock()
-		if deferred {
-			// Yield outside wsMu so the client reader goroutine can deliver its
-			// initial frame rather than being starved by buffered server frames.
-			runtime.Gosched()
-		}
+	read := func(stream *byteStream, client bool) {
+		defer stream.finishReader()
+		readWSFramesWithOpts(bufio.NewReader(stream), client, wsOpts, func(opcode string, fromClient bool, payload []byte) {
+			turn := decoders.Turn{FromClient: fromClient, Data: payload, TSUnixMicros: tsMicros(stream.LastTS())}
+			emitResults(state.Feed(turn, opcode, WSFrameTag{}))
+		})
 	}
-	read := func(br *bufio.Reader, fromClient bool) {
-		defer func() {
-			h.wsMu.Lock()
-			defer h.wsMu.Unlock()
-			remaining--
-			if remaining == 0 {
-				results, err := state.Close()
-				emitResults(results)
-				if err != nil {
-					SetDecoderError(f, state.Dec.Name(), err)
-				}
-				h.onFlow(f, false)
-			}
-		}()
-		readWSFramesWithOpts(br, fromClient, wsOpts, emit)
+	var readers sync.WaitGroup
+	readers.Go(func() { read(h.req, true) })
+	read(h.resp, false)
+	readers.Wait()
+	results, err := state.Close()
+	emitResults(results)
+	if err != nil {
+		SetDecoderError(f, state.Dec.Name(), err)
 	}
-	h.owner.lt.goParse(func() { read(reqBr, true) })
-	h.owner.lt.goParse(func() { read(respBr, false) })
+	h.onFlow(f, false)
 }
 
 // readBody reads a whole request body, which also leaves the next message on a

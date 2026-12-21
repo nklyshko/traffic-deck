@@ -102,6 +102,14 @@ func (v *Viewer) mergeUnflushed(ctx context.Context, sid string, pred *filter.Pr
 	if ls == nil {
 		return // closed session: the bundle is the whole truth
 	}
+	// Flows already flushed into the bundle can still receive live frames or status
+	// updates before the next flush cycle; overlay the hub's newer state while keeping
+	// the bundle's annotations.
+	for _, f := range page.Flows {
+		if lf := ls.flow(f.GetId()); lf != nil {
+			overlayLiveFields(f, lf)
+		}
+	}
 	tail := ls.unflushedFlows()
 	if len(tail) == 0 {
 		return

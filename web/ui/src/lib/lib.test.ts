@@ -16,7 +16,7 @@ import { accepts } from './settings'
 import { unknownIds } from './catalog'
 import { declaredColumns, groupScope, inScope, resolveScope, SCOPE_ALL, SCOPE_UNGROUPED, sessionMatcher, sessionScopes } from './sessions'
 import { checkedAgo, lastEightAm, refreshDue, updateNotice } from './updates'
-import { cursorOf, extendWindow, patchFlow } from './window'
+import { cursorOf, extendWindow, mergeLiveFlow, patchFlow } from './window'
 import type { Flow, Session, WsMessage } from './types'
 
 declare const process: { env: Record<string, string | undefined> }
@@ -877,5 +877,22 @@ describe('isCustomProtocol', () => {
   it('is purple only for what a custom decoder names', () => {
     for (const p of ['HTTP/1.1', 'HTTP/2', 'HTTP/3', 'TCP', 'UDP', 'DNS', '', undefined]) expect(isCustomProtocol(p)).toBe(false)
     expect(isCustomProtocol('MAX')).toBe(true)
+  })
+})
+
+describe('mergeLiveFlow', () => {
+  it('advances live message count and status without losing detail fields', () => {
+    const full: Flow = {
+      id: 'f1', protocol: 'BIP', requestHeaders: [{ name: 'x-a', value: '1' }],
+      requestBody: { size: '10', inline: 'aGk=' }, hasMessages: false,
+    }
+    const merged = mergeLiveFlow(full, { id: 'f1', hasMessages: true, messageCount: 4, status: 101, durationMicros: '50' })
+    expect(merged.hasMessages).toBe(true)
+    expect(merged.messageCount).toBe(4)
+    expect(merged.status).toBe(101)
+    expect(merged.requestHeaders).toEqual(full.requestHeaders)
+    expect(merged.requestBody).toEqual(full.requestBody)
+    // Never regresses when full is ahead of an older summary.
+    expect(mergeLiveFlow({ ...full, hasMessages: true, messageCount: 9 }, { id: 'f1', hasMessages: true, messageCount: 4 }).messageCount).toBe(9)
   })
 })
