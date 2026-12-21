@@ -11,7 +11,7 @@ import (
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/config"
 	"github.com/nklyshko/traffic-deck/gateway/internal/logging"
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 )
 
 // fakeLogStream is a minimal grpc.ServerStreamingServer[LogChunk] that accumulates the
@@ -45,8 +45,8 @@ func TestListAndGetLog(t *testing.T) {
 	_ = child.Close()
 
 	// A manager that knows a "chrome" source, so the catalog can label and locate its log.
-	mgr := sourcemgr.New("127.0.0.1:0", map[string]sourcemgr.Spec{"chrome": {Label: "Chrome"}})
-	c := NewControl(nil, nil, dir, "", mgr, sourcemgr.NewServices("127.0.0.1:0", nil), nil)
+	sources := supervisor.NewSources("127.0.0.1:0", map[string]supervisor.SourceSpec{"chrome": {Label: "Chrome"}})
+	c := NewControl(nil, nil, dir, "", sources, supervisor.NewServices("127.0.0.1:0", nil), nil)
 
 	list, err := c.ListLogs(context.Background(), &trafficv1.Empty{})
 	if err != nil {
@@ -91,10 +91,10 @@ func TestModuleProcessLogIsListed(t *testing.T) {
 	_ = child.Close()
 
 	// The service registry as ApplyManifests builds it for a module process.
-	svcs := sourcemgr.NewServices("127.0.0.1:0", map[string]sourcemgr.ServiceSpec{
+	services := supervisor.NewServices("127.0.0.1:0", map[string]supervisor.ServiceSpec{
 		key: {Module: "acme", Label: "acme / adapter"},
 	})
-	c := NewControl(nil, nil, dir, "", sourcemgr.New("127.0.0.1:0", nil), svcs, nil)
+	c := NewControl(nil, nil, dir, "", supervisor.NewSources("127.0.0.1:0", nil), services, nil)
 
 	list, err := c.ListLogs(context.Background(), &trafficv1.Empty{})
 	if err != nil {

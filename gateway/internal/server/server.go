@@ -18,8 +18,8 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
 	"github.com/nklyshko/traffic-deck/gateway/internal/filter"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 	"github.com/nklyshko/traffic-deck/gateway/internal/updates"
 )
 
@@ -590,31 +590,31 @@ func streamBytes(srv grpc.ServerStreamingServer[trafficv1.BodyChunk], body []byt
 
 // Register attaches all implemented services to s, sharing one live hub between the ingest
 // (producer) and viewer (subscriber) sides. gatewayAddr is where spawned capture sources
-// connect back for ingest. Returns the source manager so the caller can reap it on shutdown.
-func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatewayAddr string, liveDecode, tsharkVerify, updateCheck bool, decoderHost *sourcemgr.DecoderHost) (*sourcemgr.Manager, *sourcemgr.Services) {
+// connect back for ingest. The caller owns both registries so it can reap their processes on shutdown.
+func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatewayAddr string, liveDecode, tsharkVerify, updateCheck bool, decoderHost *supervisor.DecoderHost) (*supervisor.Sources, *supervisor.Services) {
 	hub := newLiveHub()
 	dataRoot, _ := obj.LocalPath("") // FSStore root; session bundles live here
 	// Built-in registries, then merge in any third-party modules from plugins/ (their
 	// processes become auto-start services; a [control] block a dial-only capture source).
-	srcSpecs := sourcemgr.DefaultSpecs()
-	svcSpecs := sourcemgr.DefaultServices()
-	sourcemgr.ApplyManifests(sourcemgr.PluginsDir(), srcSpecs, svcSpecs)
-	mgr := sourcemgr.New(gatewayAddr, srcSpecs)
-	svcs := sourcemgr.NewServices(gatewayAddr, svcSpecs)
+	srcSpecs := supervisor.DefaultSources()
+	svcSpecs := supervisor.DefaultServices()
+	supervisor.ApplyManifests(supervisor.PluginsDir(), srcSpecs, svcSpecs)
+	sources := supervisor.NewSources(gatewayAddr, srcSpecs)
+	services := supervisor.NewServices(gatewayAddr, svcSpecs)
 	// A module's processes (adapter, web UI) start on first use of its capture source, not
 	// now; only services with no owning capture type auto-start at launch.
-	mgr.SetModuleStarter(svcs.StartModule)
-	svcs.StartAuto()
+	sources.SetModuleStarter(services.StartModule)
+	services.StartAuto()
 	ingest := NewIngest(st, obj, tshark, hub, liveDecode, tsharkVerify)
-	ingest.stopCapture = mgr.StopCapture
+	ingest.stopCapture = sources.StopCapture
 	viewer := NewViewer(st, hub)
 	viewer.obj = obj
 	trafficv1.RegisterViewerServiceServer(s, viewer)
 	trafficv1.RegisterIngestServiceServer(s, ingest)
-	control := NewControl(st, obj, dataRoot, tshark, mgr, svcs, newUpdateChecker(updateCheck))
-	control.decoders = decoderHost
+	control := NewControl(st, obj, dataRoot, tshark, sources, services, newUpdateChecker(updateCheck))
+	control.decoderHost = decoderHost
 	trafficv1.RegisterControlServiceServer(s, control)
-	return mgr, svcs
+	return sources, services
 }
 
 // newUpdateChecker builds the update checker and fills its cache once, in the background, so

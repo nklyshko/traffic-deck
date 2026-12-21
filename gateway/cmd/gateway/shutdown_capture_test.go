@@ -56,9 +56,9 @@ func TestForceStopPreservesAcceptedCaptureFinalization(t *testing.T) {
 				}
 				obj := &finalStatGate{Store: fs, entered: make(chan struct{}), release: make(chan struct{})}
 				gs := newGRPCServer()
-				mgr, svcs := server.Register(gs, st, obj, "", "", false, false, false, nil)
-				defer mgr.Close()
-				defer svcs.Close()
+				sources, services := server.Register(gs, st, obj, "", "", false, false, false, nil)
+				defer sources.Close()
+				defer services.Close()
 				listener := bufconn.Listen(1 << 20)
 				defer listener.Close()
 				go func() { _ = gs.Serve(listener) }()

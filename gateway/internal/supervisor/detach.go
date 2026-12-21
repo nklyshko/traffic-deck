@@ -1,4 +1,4 @@
-package sourcemgr
+package supervisor
 
 import "syscall"
 

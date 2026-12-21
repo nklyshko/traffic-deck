@@ -1,4 +1,4 @@
-package sourcemgr
+package supervisor
 
 import (
 	"context"
@@ -21,15 +21,15 @@ import (
 )
 
 // TestRealSpawnChromeDescribe exercises the whole env-free path against the actual chrome
-// tool: DefaultSpecs discovers it, realSpawn spawns its `serve`, reads the ready line,
+// tool: DefaultSources discovers it, realSpawn spawns its `serve`, reads the ready line,
 // dials, Describes. Describe needs no browser, so it's safe headless. Skipped only where
 // the tool can't be discovered (no repo layout + no console script).
 func TestRealSpawnChromeDescribe(t *testing.T) {
-	specs := DefaultSpecs()
+	specs := DefaultSources()
 	if _, ok := specs["chrome"]; !ok {
 		t.Skip("chrome tool not discoverable in this environment")
 	}
-	m := New("127.0.0.1:8080", specs)
+	m := NewSources("127.0.0.1:8080", specs)
 	t.Cleanup(m.Close)
 	d, err := m.Describe(context.Background(), "chrome", nil)
 	if err != nil {
@@ -44,7 +44,7 @@ func TestRealSpawnChromeDescribe(t *testing.T) {
 // rather than picked out of an interleaved stream. Real spawn, as the file only appears
 // once a child actually writes.
 func TestRealSpawnWritesPerSourceLog(t *testing.T) {
-	specs := DefaultSpecs()
+	specs := DefaultSources()
 	if _, ok := specs["chrome"]; !ok {
 		t.Skip("chrome tool not discoverable in this environment")
 	}
@@ -52,7 +52,7 @@ func TestRealSpawnWritesPerSourceLog(t *testing.T) {
 	logging.SetupFused(config.Config{LogFile: filepath.Join(dir, "gateway.log"), LogMaxSizeMB: 1})
 	t.Cleanup(func() { logging.Setup(config.Config{LogFile: "off"}) })
 
-	m := New("127.0.0.1:8080", specs)
+	m := NewSources("127.0.0.1:8080", specs)
 	if _, err := m.Describe(context.Background(), "chrome", nil); err != nil {
 		t.Fatalf("describe via real spawn: %v", err)
 	}
@@ -150,23 +150,23 @@ func serveFake(t *testing.T, f *fakeSource) string {
 	return lis.Addr().String()
 }
 
-// managerWithFakes wires a manager whose spawn dials in-process fakes (no real processes),
+// sourcesWithFakes wires a manager whose spawn dials in-process fakes (no real processes),
 // counting spawns so caching can be asserted.
-func managerWithFakes(t *testing.T, names ...string) (*Manager, map[string]*fakeSource, map[string]*int) {
-	specs := map[string]Spec{}
+func sourcesWithFakes(t *testing.T, names ...string) (*Sources, map[string]*fakeSource, map[string]*int) {
+	specs := map[string]SourceSpec{}
 	fakes := map[string]*fakeSource{}
 	addrs := map[string]string{}
 	counts := map[string]*int{}
 	for _, n := range names {
-		specs[n] = Spec{}
+		specs[n] = SourceSpec{}
 		f := &fakeSource{name: n}
 		fakes[n] = f
 		addrs[n] = serveFake(t, f)
 		c := 0
 		counts[n] = &c
 	}
-	m := New("127.0.0.1:8080", specs)
-	m.spawn = func(_ context.Context, name string, _ Spec) (*conn, error) {
+	m := NewSources("127.0.0.1:8080", specs)
+	m.spawn = func(_ context.Context, name string, _ SourceSpec) (*conn, error) {
 		*counts[name]++
 		cc, err := grpc.NewClient(addrs[name], grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
@@ -178,7 +178,7 @@ func managerWithFakes(t *testing.T, names ...string) (*Manager, map[string]*fake
 }
 
 func TestStartRoutesStopToTheOwningSource(t *testing.T) {
-	m, fakes, _ := managerWithFakes(t, "chrome", "android")
+	m, fakes, _ := sourcesWithFakes(t, "chrome", "android")
 	ctx := context.Background()
 
 	csid, err := m.StartCapture(ctx, "chrome", "run", map[string]string{"k": "v"})
@@ -216,10 +216,10 @@ func TestModuleSourceStartsProcessesOnFirstUse(t *testing.T) {
 	const proc = "module:acme:00-adapter"
 	var mu sync.Mutex
 	starts := 0
-	svcs := NewServices("127.0.0.1:8080", map[string]ServiceSpec{
+	services := NewServices("127.0.0.1:8080", map[string]ServiceSpec{
 		proc: {Module: "acme", Label: "acme / adapter"},
 	})
-	svcs.spawn = func(_ string, _ ServiceSpec) (*exec.Cmd, error) {
+	services.spawn = func(_ string, _ ServiceSpec) (*exec.Cmd, error) {
 		mu.Lock()
 		starts++
 		mu.Unlock()
@@ -227,19 +227,19 @@ func TestModuleSourceStartsProcessesOnFirstUse(t *testing.T) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd, cmd.Start()
 	}
-	t.Cleanup(svcs.Close)
+	t.Cleanup(services.Close)
 
-	m := New("127.0.0.1:8080", map[string]Spec{"acme": {Addr: addr, Module: "acme"}})
+	m := NewSources("127.0.0.1:8080", map[string]SourceSpec{"acme": {Addr: addr, Module: "acme"}})
 	t.Cleanup(m.Close)
-	m.SetModuleStarter(svcs.StartModule)
+	m.SetModuleStarter(services.StartModule)
 
-	if svcs.List()[0].Running {
+	if services.List()[0].Running {
 		t.Fatal("module process should not run before its source is used")
 	}
 	if _, err := m.Describe(context.Background(), "acme", nil); err != nil {
 		t.Fatalf("describe: %v", err)
 	}
-	if !svcs.List()[0].Running {
+	if !services.List()[0].Running {
 		t.Error("module process should be running after first use of its source")
 	}
 	if _, err := m.Describe(context.Background(), "acme", nil); err != nil {
@@ -253,14 +253,14 @@ func TestModuleSourceStartsProcessesOnFirstUse(t *testing.T) {
 }
 
 func TestStopUnknownSessionErrors(t *testing.T) {
-	m, _, _ := managerWithFakes(t, "chrome")
+	m, _, _ := sourcesWithFakes(t, "chrome")
 	if err := m.StopCapture(context.Background(), "ghost"); err == nil {
 		t.Fatal("stopping an unknown session should error")
 	}
 }
 
 func TestSourceSpawnedOncePerName(t *testing.T) {
-	m, _, counts := managerWithFakes(t, "chrome")
+	m, _, counts := sourcesWithFakes(t, "chrome")
 	ctx := context.Background()
 	for i := 0; i < 3; i++ {
 		if _, err := m.StartCapture(ctx, "chrome", "run", nil); err != nil {
@@ -273,7 +273,7 @@ func TestSourceSpawnedOncePerName(t *testing.T) {
 }
 
 func TestDescribeDispatches(t *testing.T) {
-	m, _, _ := managerWithFakes(t, "chrome")
+	m, _, _ := sourcesWithFakes(t, "chrome")
 	d, err := m.Describe(context.Background(), "chrome", map[string]string{"x": "1"})
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +284,7 @@ func TestDescribeDispatches(t *testing.T) {
 }
 
 func TestUnknownSourceErrors(t *testing.T) {
-	m, _, _ := managerWithFakes(t, "chrome")
+	m, _, _ := sourcesWithFakes(t, "chrome")
 	if _, err := m.StartCapture(context.Background(), "nope", "run", nil); err == nil {
 		t.Fatal("unknown source should error")
 	}
@@ -295,8 +295,8 @@ func TestUnknownSourceErrors(t *testing.T) {
 // boot a second device — so the shared source is spawned zero times of its own, and every
 // request names the source so the module knows which of its tools is being addressed.
 func TestSeveralSourcesShareOneConnection(t *testing.T) {
-	m, fakes, counts := managerWithFakes(t, "android")
-	m.specs["android-browser"] = Spec{ServedBy: "android", Label: "Android browser"}
+	m, fakes, counts := sourcesWithFakes(t, "android")
+	m.specs["android-browser"] = SourceSpec{ServedBy: "android", Label: "Android browser"}
 	ctx := context.Background()
 
 	for _, name := range []string{"android", "android-browser"} {
@@ -323,8 +323,8 @@ func TestSeveralSourcesShareOneConnection(t *testing.T) {
 // A capture on a shared source is routed by name on the way in and by session id on the way
 // out, both over the one connection.
 func TestSharedSourceRoundTripsStartAndStop(t *testing.T) {
-	m, fakes, _ := managerWithFakes(t, "android")
-	m.specs["android-browser"] = Spec{ServedBy: "android"}
+	m, fakes, _ := sourcesWithFakes(t, "android")
+	m.specs["android-browser"] = SourceSpec{ServedBy: "android"}
 	ctx := context.Background()
 
 	sid, err := m.StartCapture(ctx, "android-browser", "run", nil)
@@ -354,7 +354,7 @@ func TestASharedSourceIsDroppedWithItsServer(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // nothing installed, and no repo dir is found from here
 	t.Chdir(t.TempDir())
 
-	specs := DefaultSpecs()
+	specs := DefaultSources()
 	if _, ok := specs["android"]; ok {
 		t.Skip("android launcher was located anyway; this environment cannot show the drop")
 	}
@@ -364,7 +364,7 @@ func TestASharedSourceIsDroppedWithItsServer(t *testing.T) {
 }
 
 func TestCloseDropsConnections(t *testing.T) {
-	m, _, counts := managerWithFakes(t, "chrome")
+	m, _, counts := sourcesWithFakes(t, "chrome")
 	ctx := context.Background()
 	if _, err := m.StartCapture(ctx, "chrome", "run", nil); err != nil {
 		t.Fatal(err)

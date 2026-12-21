@@ -18,7 +18,7 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/decode"
 	"github.com/nklyshko/traffic-deck/gateway/internal/decoderworkspace"
 	"github.com/nklyshko/traffic-deck/gateway/internal/install"
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -26,8 +26,8 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-func startDecoderHost(ctx context.Context) *sourcemgr.DecoderHost {
-	h := sourcemgr.NewDecoderHost()
+func startDecoderHost(ctx context.Context) *supervisor.DecoderHost {
+	h := supervisor.NewDecoderHost()
 	if err := h.Start(ctx); err != nil {
 		log.Printf("protocol decoders unavailable: %v", err)
 	}
@@ -37,7 +37,7 @@ func startDecoderHost(ctx context.Context) *sourcemgr.DecoderHost {
 // closeHostOnCancel reaps the detached decoder host process group as soon as ctx is
 // cancelled and returns a cleanup function that waits for any in-flight close (or closes
 // the host synchronously on normal exit) so the CLI never exits while teardown runs.
-func closeHostOnCancel(ctx context.Context, h *sourcemgr.DecoderHost) func() {
+func closeHostOnCancel(ctx context.Context, h *supervisor.DecoderHost) func() {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		h.Close()

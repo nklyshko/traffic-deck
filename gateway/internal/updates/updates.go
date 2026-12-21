@@ -21,7 +21,7 @@ import (
 
 	"github.com/nklyshko/traffic-deck/gateway/internal/config"
 	"github.com/nklyshko/traffic-deck/gateway/internal/install"
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 )
 
 const (
@@ -42,7 +42,7 @@ const (
 
 // Component is one checkout to compare against its remote. ComponentSpec is reused as-is:
 // a module's manifest is where these come from.
-type Component = sourcemgr.ComponentSpec
+type Component = supervisor.ComponentSpec
 
 // Result is one component's answer. Err explains why a component is unknown, and Available
 // is false whenever it is set — offline must never read as up to date.
@@ -344,8 +344,8 @@ func List() []Component {
 		self.UpdateHint = config.SelfUpdateHint()
 		out = append(out, self)
 	}
-	out = append(out, sourcemgr.Components(sourcemgr.PluginsDir())...)
-	return sourcemgr.Dedupe(out)
+	out = append(out, supervisor.Components(supervisor.PluginsDir())...)
+	return supervisor.Dedupe(out)
 }
 
 // self is TrafficDeck's own entry. False for a build with neither a checkout nor a readable

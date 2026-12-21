@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 )
 
 // installViewerModule points $TRAFFIC_DECK_HOME at a temp home holding one plugin manifest.
@@ -125,13 +125,13 @@ viewer  = true
 func TestWarnNoViewer(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		services []sourcemgr.ServiceInfo
+		services []supervisor.ServiceInfo
 		warn     bool
 	}{
 		{"nothing registered", nil, true},
-		{"only the MCP server", []sourcemgr.ServiceInfo{{Name: "mcp", Running: true}}, true},
-		{"the module is registered but down", []sourcemgr.ServiceInfo{{Name: "module:acme:00-web"}}, true},
-		{"the module is up", []sourcemgr.ServiceInfo{
+		{"only the MCP server", []supervisor.ServiceInfo{{Name: "mcp", Running: true}}, true},
+		{"the module is registered but down", []supervisor.ServiceInfo{{Name: "module:acme:00-web"}}, true},
+		{"the module is up", []supervisor.ServiceInfo{
 			{Name: "mcp", Running: true},
 			{Name: "module:acme:00-web", Running: true},
 		}, false},

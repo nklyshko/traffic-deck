@@ -19,7 +19,7 @@ The obvious shape — ask each module what version it is, over the existing cont
 does not survive contact with how modules actually work ([0010](0010-supervisor-and-capture-modules.md)):
 
 - **Modules are not running most of the time.** A module with a `[control]` block has its
-  processes started lazily, on first use of its capture source (`sourcemgr.ApplyManifests`).
+  processes started lazily, on first use of its capture source (`supervisor.ApplyManifests`).
   `plugins/pktap.toml` deliberately declares *no* `[[process]]` at all — PKTAP needs root,
   so the user starts it by hand and the gateway only dials it. An RPC can reach none of
   these at gateway launch, which is exactly when a notification is wanted.
@@ -76,7 +76,7 @@ nothing but `name`, and `ApplyManifests` registers nothing from a manifest with 
 `[[process]]` and no `[control]` — so a bundle installer can drop a manifest naming its own
 checkout and have it version-checked without pretending to be a capture source.
 
-Components are de-duplicated by resolved path (`sourcemgr.Dedupe`), TrafficDeck first, so a
+Components are de-duplicated by resolved path (`supervisor.Dedupe`), TrafficDeck first, so a
 manifest naming a directory *inside* the TrafficDeck checkout does not also appear as a
 component of its own — `plugins/pktap.toml` points at `capture/capture-pktap.sh` and is not
 a repo. Order is the priority, and symlinks are resolved because a checkout reached two ways

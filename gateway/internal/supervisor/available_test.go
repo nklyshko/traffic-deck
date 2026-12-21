@@ -1,4 +1,4 @@
-package sourcemgr
+package supervisor
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 // shuffled on every call. Keyed order also keeps a module's processes in the order its
 // manifest declared them, which the `%02d` in the key already encodes.
 func TestServicesAreListedInKeyOrder(t *testing.T) {
-	svcs := NewServices("127.0.0.1:8080", map[string]ServiceSpec{
+	services := NewServices("127.0.0.1:8080", map[string]ServiceSpec{
 		"mcp":                    {Label: "MCP server"},
 		"module:acme:01-web":     {Label: "acme / web"},
 		"module:acme:00-adapter": {Label: "acme / adapter"},
@@ -22,7 +22,7 @@ func TestServicesAreListedInKeyOrder(t *testing.T) {
 
 	for range 20 {
 		var got []string
-		for _, s := range svcs.List() {
+		for _, s := range services.List() {
 			got = append(got, s.Name)
 		}
 		if !slices.Equal(got, want) {
@@ -33,7 +33,7 @@ func TestServicesAreListedInKeyOrder(t *testing.T) {
 
 // names of the sources a viewer would be offered, sorted so the assertion doesn't depend on
 // map order.
-func offered(ctx context.Context, m *Manager) []string {
+func offered(ctx context.Context, m *Sources) []string {
 	var out []string
 	for _, s := range m.Available(ctx) {
 		out = append(out, s.Name)
@@ -47,7 +47,7 @@ func offered(ctx context.Context, m *Manager) []string {
 // Ordered by the label shown, not the dispatch name, and case-insensitively, so a
 // lowercase label is not exiled to the end.
 func TestSourcesAreOrderedTheSameWayEveryTime(t *testing.T) {
-	specs := map[string]Spec{
+	specs := map[string]SourceSpec{
 		"chrome":       {Label: "Chrome"},
 		"chrome-pktap": {Label: "Chrome (per-process)"},
 		"firefox":      {Label: "Firefox"},
@@ -59,9 +59,9 @@ func TestSourcesAreOrderedTheSameWayEveryTime(t *testing.T) {
 
 	// Repeated, because one pass through a map can agree with the answer by luck.
 	for range 20 {
-		m := New("127.0.0.1:8080", specs)
+		m := NewSources("127.0.0.1:8080", specs)
 		var got []string
-		for _, s := range m.Sources() {
+		for _, s := range m.List() {
 			got = append(got, s.Name)
 		}
 		if !slices.Equal(got, want) {
@@ -89,7 +89,7 @@ func TestAvailableOffersAnExternalSourceOnlyWhileItListens(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m := New("127.0.0.1:8080", map[string]Spec{
+	m := NewSources("127.0.0.1:8080", map[string]SourceSpec{
 		"chrome":  {Argv: []string{"chrome"}},                    // spawned on demand
 		"acme":    {Addr: live, Module: "acme"},                  // module processes to start
 		"running": {Addr: live, Module: "r", External: true},     // the user's, up
@@ -103,8 +103,8 @@ func TestAvailableOffersAnExternalSourceOnlyWhileItListens(t *testing.T) {
 	}
 	// The registry itself is unchanged — the log catalogue reads it, and a source that
 	// cannot run still has a log worth opening.
-	if len(m.Sources()) != 4 {
-		t.Errorf("Sources() dropped something: %v", m.Sources())
+	if len(m.List()) != 4 {
+		t.Errorf("List() dropped something: %v", m.List())
 	}
 
 	if err := ln.Close(); err != nil {
@@ -127,7 +127,7 @@ func TestStartingAStoppedExternalSourceFailsAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m := New("127.0.0.1:8080", map[string]Spec{
+	m := NewSources("127.0.0.1:8080", map[string]SourceSpec{
 		"pktap": {Addr: addr, Module: "pktap", External: true},
 	})
 	t.Cleanup(m.Close)

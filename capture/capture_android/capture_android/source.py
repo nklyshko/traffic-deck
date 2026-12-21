@@ -224,7 +224,7 @@ class _AndroidSource(source.CaptureSource):
         # How long stop_capture waits for the capture to finish closing its session before
         # giving up. Comfortably covers the headless teardown (upload drain + finalization);
         # the gateway's own shutdown grace is set larger still, so a viewer-driven quit doesn't
-        # SIGKILL a source mid-close. See gateway sourcemgr.sourceShutdownGrace.
+        # SIGKILL a source mid-close. See gateway supervisor.sourceShutdownGrace.
         self._stop_timeout = 25.0
         device.register(self)
 

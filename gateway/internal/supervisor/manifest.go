@@ -1,4 +1,4 @@
-package sourcemgr
+package supervisor
 
 import (
 	"fmt"
@@ -227,10 +227,10 @@ func SelectViewer(viewers []ViewerSpec, name string) (spec ViewerSpec, found boo
 // ApplyManifests merges the modules found in dir into the source and service registries.
 // A module's processes (its adapter, its web UI) are tied to its capture type: a module
 // with a [control] block has its processes tagged with the module name and started lazily,
-// the first time that capture source is requested (see Manager.ensure) — so a module's
+// the first time that capture source is requested (see Sources.ensure) — so a module's
 // adapter and UI come up only when its capture is used, not at gateway launch. A module
 // with no [control] source has no capture type to gate on, so its processes auto-start.
-func ApplyManifests(dir string, srcSpecs map[string]Spec, svcSpecs map[string]ServiceSpec) {
+func ApplyManifests(dir string, srcSpecs map[string]SourceSpec, svcSpecs map[string]ServiceSpec) {
 	for _, m := range LoadManifests(dir) {
 		lazy := m.Control != nil && m.Control.Addr != ""
 		startable := 0 // processes the gateway can bring up for this module
@@ -262,7 +262,7 @@ func ApplyManifests(dir string, srcSpecs map[string]Spec, svcSpecs map[string]Se
 			if label == "" {
 				label = m.Name
 			}
-			srcSpecs[name] = Spec{
+			srcSpecs[name] = SourceSpec{
 				Addr: m.Control.Addr, Module: m.Name, Label: label, KeepWarm: m.Control.KeepWarm,
 				// Nothing here for the gateway to start, so whatever serves that address is
 				// the user's to run — `plugins/pktap.toml` declares no [[process]] precisely

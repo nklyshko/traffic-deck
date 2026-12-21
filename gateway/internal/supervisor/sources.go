@@ -1,8 +1,6 @@
-// Package sourcemgr supervises capture-source processes on behalf of viewers. Each source
-// (a built-in like chrome, or a third-party module) is a CaptureSourceService server; the
-// manager spawns one on demand, dials it, dispatches Describe/StartCapture/StopCapture to
-// it, and owns its lifecycle — reaping the whole process group on shutdown. See ADR-0010.
-package sourcemgr
+// Package supervisor keeps Capture Sources, auxiliary services and the decoder host
+// under Gateway ownership so shutdown can reap their process groups (ADRs 0010, 0016).
+package supervisor
 
 import (
 	"bufio"
@@ -34,11 +32,11 @@ import (
 // once its server is bound, carrying the address to dial.
 const readyPrefix = "traffic-deck source ready "
 
-// Spec is how the manager reaches a source. A built-in is spawned: Argv is its `serve`
+// SourceSpec is how the manager reaches a source. A built-in is spawned: Argv is its `serve`
 // command, to which the manager appends --gateway/--control and injects GATEWAY_ADDR. A
 // third-party module is already running (its manifest launched it), so Addr is set and the
 // manager dials it directly instead of spawning.
-type Spec struct {
+type SourceSpec struct {
 	Argv     []string
 	Addr     string // dial-only: a module's already-running CaptureSourceService
 	Module   string // owning module, whose processes are started before this source is dialed
@@ -72,15 +70,15 @@ type conn struct {
 	log    io.WriteCloser // this source's own log sink; nil when not spawned by us
 }
 
-// Manager holds the source registry, the running sources, and which source owns each live
+// Sources holds the source registry, the running sources, and which source owns each live
 // session (so StopCapture can route by session id).
-type Manager struct {
+type Sources struct {
 	gatewayAddr string
-	spawn       func(ctx context.Context, name string, spec Spec) (*conn, error)
+	spawn       func(ctx context.Context, name string, spec SourceSpec) (*conn, error)
 	startModule func(module string) error // start a module's processes before its source is dialed
 
 	mu      sync.Mutex
-	specs   map[string]Spec
+	specs   map[string]SourceSpec
 	conns   map[string]*conn
 	session map[string]string // session id -> source name
 }
@@ -88,7 +86,7 @@ type Manager struct {
 // builtinSources are the sources the gateway registers by default, no configuration
 // needed. A source appears here once it has a `serve` mode.
 //
-// servedBy becomes Spec.ServedBy (which says why it exists). Such a source's launcher is
+// servedBy becomes SourceSpec.ServedBy (which says why it exists). Such a source's launcher is
 // never resolved separately; it rides the owner's.
 var builtinSources = []struct {
 	name     string
@@ -103,21 +101,21 @@ var builtinSources = []struct {
 	{name: "mitmproxy", label: "mitmproxy", keepWarm: false},
 }
 
-// DefaultSpecs builds the built-in source registry by locating each tool itself — no env
+// DefaultSources builds the built-in source registry by locating each tool itself — no env
 // vars required. For each built-in it resolves a launcher (see resolveLauncher) and, if the
 // tool is found, registers it. A tool that can't be located is logged and simply omitted,
 // so capture control lists what actually works.
-func DefaultSpecs() map[string]Spec {
+func DefaultSources() map[string]SourceSpec {
 	capDir := ""
 	if root := install.Checkout(); root != "" {
 		capDir = filepath.Join(root, "capture")
 	}
-	specs := map[string]Spec{}
+	specs := map[string]SourceSpec{}
 	for _, b := range builtinSources {
 		// A shared source has no launcher of its own; it is only offerable if the source
 		// serving it was found, which is checked once every launcher has been resolved.
 		if b.servedBy != "" {
-			specs[b.name] = Spec{ServedBy: b.servedBy, Label: b.label, KeepWarm: b.keepWarm}
+			specs[b.name] = SourceSpec{ServedBy: b.servedBy, Label: b.label, KeepWarm: b.keepWarm}
 			continue
 		}
 		argv := resolveLauncher(b.name, capDir)
@@ -126,7 +124,7 @@ func DefaultSpecs() map[string]Spec {
 				b.name, strings.ToUpper(b.name))
 			continue
 		}
-		specs[b.name] = Spec{Argv: append(argv, "serve"), Label: b.label, KeepWarm: b.keepWarm}
+		specs[b.name] = SourceSpec{Argv: append(argv, "serve"), Label: b.label, KeepWarm: b.keepWarm}
 		log.Printf("capture source %q: %s", b.name, strings.Join(argv, " "))
 	}
 	// Drop any source whose server was not found, so the registry never offers a tool that
@@ -163,10 +161,8 @@ func resolveLauncher(name, capDir string) []string {
 	})
 }
 
-// New returns a manager over the given registry. gatewayAddr is where spawned sources
-// connect back for IngestService (Capture).
-func New(gatewayAddr string, specs map[string]Spec) *Manager {
-	m := &Manager{
+func NewSources(gatewayAddr string, specs map[string]SourceSpec) *Sources {
+	m := &Sources{
 		gatewayAddr: gatewayAddr,
 		specs:       specs,
 		conns:       map[string]*conn{},
@@ -179,17 +175,15 @@ func New(gatewayAddr string, specs map[string]Spec) *Manager {
 // SetModuleStarter wires the callback the manager uses to bring a module's processes up
 // before its capture source is dialed (see ApplyManifests / Services.StartModule). Left
 // unset for built-in sources, which have no module processes.
-func (m *Manager) SetModuleStarter(fn func(module string) error) { m.startModule = fn }
+func (m *Sources) SetModuleStarter(fn func(module string) error) { m.startModule = fn }
 
-// Sources lists the registered source names and whether each keeps a warm resource. This
-// is the whole registry, including sources that cannot run right now — the log catalogue
-// wants them, so a source that was never reachable still has a log to read.
+// List includes unavailable sources because the log catalogue needs their startup failures.
 //
 // Sorted by the label a viewer shows, because the registry is a map and iterating it handed
 // the picker a different order on every open — unusable for something a user builds muscle
 // memory on. Case-insensitive, so "mitmproxy" sits among the capitalised ones rather than
 // after them, and the name breaks ties so the order is total.
-func (m *Manager) Sources() []SourceInfo {
+func (m *Sources) List() []SourceInfo {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]SourceInfo, 0, len(m.specs))
@@ -226,7 +220,7 @@ func orName(s SourceInfo) string {
 // running at all, and a dial answers it in a millisecond on loopback without waking the
 // source up. It races, of course — the daemon can stop between this and the capture — so
 // the start path still has to fail cleanly, and does.
-func (m *Manager) Available(ctx context.Context) []SourceInfo {
+func (m *Sources) Available(ctx context.Context) []SourceInfo {
 	m.mu.Lock()
 	ext := map[string]string{}
 	for name, spec := range m.specs {
@@ -241,7 +235,7 @@ func (m *Manager) Available(ctx context.Context) []SourceInfo {
 	}
 	m.mu.Unlock()
 
-	all := m.Sources()
+	all := m.List()
 	if len(ext) == 0 {
 		return all
 	}
@@ -287,9 +281,9 @@ func listening(ctx context.Context, addr string) bool {
 }
 
 // ensure returns the connection a source is reached over, starting it if needed. Several
-// sources can share one connection (Spec.ServedBy), so conns are keyed by the *connection*
+// sources can share one connection (SourceSpec.ServedBy), so conns are keyed by the *connection*
 // owner, not by the source: the second source to be used finds the first one's process.
-func (m *Manager) ensure(ctx context.Context, name string) (*conn, error) {
+func (m *Sources) ensure(ctx context.Context, name string) (*conn, error) {
 	m.mu.Lock()
 	spec, ok := m.specs[name]
 	if !ok {
@@ -336,7 +330,7 @@ func (m *Manager) ensure(ctx context.Context, name string) (*conn, error) {
 }
 
 // Describe returns the source's current option form for the partial params so far.
-func (m *Manager) Describe(ctx context.Context, name string, params map[string]string) (*trafficv1.SourceDescriptor, error) {
+func (m *Sources) Describe(ctx context.Context, name string, params map[string]string) (*trafficv1.SourceDescriptor, error) {
 	c, err := m.ensure(ctx, name)
 	if err != nil {
 		return nil, err
@@ -347,7 +341,7 @@ func (m *Manager) Describe(ctx context.Context, name string, params map[string]s
 
 // StartCapture asks the source to begin a capture and records which source owns the
 // resulting session, so StopCapture can route to it later.
-func (m *Manager) StartCapture(ctx context.Context, name, label string, params map[string]string) (string, error) {
+func (m *Sources) StartCapture(ctx context.Context, name, label string, params map[string]string) (string, error) {
 	c, err := m.ensure(ctx, name)
 	if err != nil {
 		return "", err
@@ -364,7 +358,7 @@ func (m *Manager) StartCapture(ctx context.Context, name, label string, params m
 }
 
 // StopCapture ends a session by routing to the source that started it.
-func (m *Manager) StopCapture(ctx context.Context, sessionID string) error {
+func (m *Sources) StopCapture(ctx context.Context, sessionID string) error {
 	m.mu.Lock()
 	name := m.session[sessionID]
 	m.mu.Unlock()
@@ -392,7 +386,7 @@ const sourceShutdownGrace = 30 * time.Second
 
 // Close reaps every running source (whole process group) and drops the connections. Sources
 // are closed concurrently so the total wait is one grace period, not one per source.
-func (m *Manager) Close() {
+func (m *Sources) Close() {
 	m.mu.Lock()
 	conns := m.conns
 	m.conns = map[string]*conn{}
@@ -435,7 +429,7 @@ func (c *conn) closeWithGrace(grace time.Duration) {
 // realSpawn reaches a source. A module (Addr set) is already running — just dial it. A
 // built-in is launched: run its `serve` command, read the ready line for its address, and
 // dial that. The process gets its own session (Setsid; pgid == pid) so Close can group-kill it.
-func (m *Manager) realSpawn(ctx context.Context, name string, spec Spec) (*conn, error) {
+func (m *Sources) realSpawn(ctx context.Context, name string, spec SourceSpec) (*conn, error) {
 	if spec.Addr != "" {
 		cc, err := grpc.NewClient(spec.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {

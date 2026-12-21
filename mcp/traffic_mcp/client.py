@@ -176,7 +176,7 @@ class GatewayClient:
     # Writes, like the session-metadata calls above. Each call carries its own deadline,
     # because the first describe or start of a source *spawns* it: the built-ins launch
     # through `uv`, which on a cold environment resolves and builds the tool's
-    # dependencies first (the gateway allows two minutes for that — sourcemgr.readyTimeout,
+    # dependencies first (the gateway allows two minutes for that — supervisor.readyTimeout,
     # and the TUI paints a "this can take a minute" notice over the same wait). The client
     # default (DEFAULT_UNARY_TIMEOUT) would give up in the middle of that build and leave
     # the source coming up behind it.

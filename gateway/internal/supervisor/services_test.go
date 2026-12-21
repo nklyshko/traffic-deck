@@ -1,4 +1,4 @@
-package sourcemgr
+package supervisor
 
 import (
 	"errors"
@@ -13,15 +13,15 @@ import (
 // servicesWithSleeps wires a Services whose spawn launches a real `sleep`, so Stop can
 // group-kill it and status reflects a live process — without needing the real MCP server.
 func servicesWithSleeps(t *testing.T, seconds string) *Services {
-	svcs := NewServices("127.0.0.1:8080", map[string]ServiceSpec{
+	services := NewServices("127.0.0.1:8080", map[string]ServiceSpec{
 		"mcp": {Label: "MCP server", URL: "http://127.0.0.1:8765/mcp"},
 	})
-	svcs.spawn = func(name string, spec ServiceSpec) (*exec.Cmd, error) {
+	services.spawn = func(name string, spec ServiceSpec) (*exec.Cmd, error) {
 		cmd := exec.Command("sleep", seconds)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		return cmd, cmd.Start()
 	}
-	return svcs
+	return services
 }
 
 func eventually(t *testing.T, cond func() bool) bool {
@@ -36,34 +36,34 @@ func eventually(t *testing.T, cond func() bool) bool {
 }
 
 func TestServiceStartStopStatus(t *testing.T) {
-	svcs := servicesWithSleeps(t, "30")
-	t.Cleanup(svcs.Close)
+	services := servicesWithSleeps(t, "30")
+	t.Cleanup(services.Close)
 
-	if got := svcs.List(); len(got) != 1 || got[0].Running {
+	if got := services.List(); len(got) != 1 || got[0].Running {
 		t.Fatalf("initial: %+v, want one not-running service", got)
 	}
-	info, err := svcs.Start("mcp")
+	info, err := services.Start("mcp")
 	if err != nil || !info.Running || info.URL != "http://127.0.0.1:8765/mcp" {
 		t.Fatalf("start: info=%+v err=%v", info, err)
 	}
-	if !svcs.List()[0].Running {
+	if !services.List()[0].Running {
 		t.Error("service should read running after Start")
 	}
-	if err := svcs.Stop("mcp"); err != nil {
+	if err := services.Stop("mcp"); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if !eventually(t, func() bool { return !svcs.List()[0].Running }) {
+	if !eventually(t, func() bool { return !services.List()[0].Running }) {
 		t.Error("service should read not-running after Stop")
 	}
 }
 
 func TestServiceReapsWhenItExits(t *testing.T) {
-	svcs := servicesWithSleeps(t, "0.2") // exits on its own
-	t.Cleanup(svcs.Close)
-	if _, err := svcs.Start("mcp"); err != nil {
+	services := servicesWithSleeps(t, "0.2") // exits on its own
+	t.Cleanup(services.Close)
+	if _, err := services.Start("mcp"); err != nil {
 		t.Fatal(err)
 	}
-	if !eventually(t, func() bool { return !svcs.List()[0].Running }) {
+	if !eventually(t, func() bool { return !services.List()[0].Running }) {
 		t.Error("a service that exits on its own should drop from running")
 	}
 }
@@ -73,16 +73,16 @@ func TestServiceReapsWhenItExits(t *testing.T) {
 // terminal keeps a child (or grandchild) from writing over the viewer via /dev/tty. Uses the
 // real realSpawn (not the sleep-stub) so it exercises the SysProcAttr the code sets.
 func TestSpawnedServiceRunsInOwnSession(t *testing.T) {
-	svcs := NewServices("127.0.0.1:0", map[string]ServiceSpec{
+	services := NewServices("127.0.0.1:0", map[string]ServiceSpec{
 		"sleeper": {Argv: []string{"sleep", "30"}},
 	})
-	t.Cleanup(svcs.Close)
-	if _, err := svcs.Start("sleeper"); err != nil {
+	t.Cleanup(services.Close)
+	if _, err := services.Start("sleeper"); err != nil {
 		t.Fatal(err)
 	}
-	svcs.mu.Lock()
-	pid := svcs.running["sleeper"].Process.Pid
-	svcs.mu.Unlock()
+	services.mu.Lock()
+	pid := services.running["sleeper"].Process.Pid
+	services.mu.Unlock()
 
 	sid, err := unix.Getsid(pid)
 	if err != nil {
@@ -99,8 +99,8 @@ func TestSpawnedServiceRunsInOwnSession(t *testing.T) {
 // An unknown service must be distinguishable from a launch failure: the gateway auto-starts
 // the MCP server and treats "not installed here" as a note, not an error.
 func TestStartUnknownService(t *testing.T) {
-	svcs := NewServices("addr", map[string]ServiceSpec{})
-	_, err := svcs.Start("nope")
+	services := NewServices("addr", map[string]ServiceSpec{})
+	_, err := services.Start("nope")
 	if err == nil {
 		t.Fatal("starting an unknown service should error")
 	}

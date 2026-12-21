@@ -34,8 +34,8 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/logging"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/server"
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 	"github.com/nklyshko/traffic-deck/gateway/internal/tlsfp"
 )
 
@@ -51,7 +51,7 @@ const gracefulStopTimeout = 10 * time.Second
 // shutdownSignals have to reach the teardown rather than the Go runtime's default action,
 // which is to kill the process where it stands — leaving every capture source, module
 // process and the MCP server running with no parent, detached from the terminal (they are
-// spawned in their own session, see sourcemgr.detachedProcAttr) and so immune to anything
+// spawned in their own session, see supervisor.detachedProcAttr) and so immune to anything
 // the shell would have sent them.
 //
 // SIGHUP is here for closing the terminal, which is otherwise exactly that case.
@@ -223,13 +223,13 @@ func openDeps(ctx context.Context, cfg config.Config) (objstore.Store, *store.St
 // client can attach without anyone toggling it in the TUI first. Not having it installed is
 // not a failure — DefaultServices omits a service it can't locate — so that case says what's
 // missing and how to turn the attempt off, rather than logging an error every launch.
-func startMCP(cfg config.Config, svcs *sourcemgr.Services) {
+func startMCP(cfg config.Config, services *supervisor.Services) {
 	if !cfg.StartMCP {
 		return
 	}
-	_, err := svcs.Start("mcp")
+	_, err := services.Start("mcp")
 	switch {
-	case errors.Is(err, sourcemgr.ErrServiceNotFound):
+	case errors.Is(err, supervisor.ErrServiceNotFound):
 		hint := "`uv` with the repo's mcp/ dir, a trafficdeck-mcp on PATH, or TRAFFICDECK_SERVICE_MCP"
 		if install.Prefix() != "" {
 			hint = "the mcp component in this install, or TRAFFICDECK_SERVICE_MCP"
@@ -255,8 +255,8 @@ func serve() {
 	s := newGRPCServer()
 	decoderHost := startDecoderHost(ctx)
 	defer decoderHost.Close()
-	mgr, svcs := server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
-	startMCP(cfg, svcs)
+	sources, services := server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
+	startMCP(cfg, services)
 	// Reap spawned capture-source and service processes (and their groups) on shutdown, so a
 	// browser, emulator, or MCP server they started doesn't linger after the gateway stops.
 	sig := make(chan os.Signal, 1)
@@ -271,8 +271,8 @@ func serve() {
 		signal.Reset(shutdownSignals...)
 		log.Println("shutting down: reaping capture sources and services (signal again to force)")
 		deadline := time.Now().Add(shutdownTimeout)
-		shutdownStep("stopping capture sources", deadline, mgr.Close)
-		shutdownStep("stopping services", deadline, svcs.Close)
+		shutdownStep("stopping capture sources", deadline, sources.Close)
+		shutdownStep("stopping services", deadline, services.Close)
 		// Serve does not return until GracefulStop finishes, and GracefulStop waits for every
 		// in-flight RPC — a viewer following a live session never ends its stream on its own,
 		// so unbounded this made SIGTERM hang forever. Give connections a short grace, then
@@ -337,10 +337,10 @@ func runFused() {
 	}
 
 	var s *grpc.Server
-	var mgr *sourcemgr.Manager
-	var svcs *sourcemgr.Services
+	var sources *supervisor.Sources
+	var services *supervisor.Services
 	var stClose func()
-	var decoderHost *sourcemgr.DecoderHost
+	var decoderHost *supervisor.DecoderHost
 	if lis, err := net.Listen("tcp", cfg.GatewayAddr); err != nil {
 		if v == nil {
 			// Nothing to attach and nothing to tear down: the running gateway already
@@ -354,12 +354,12 @@ func runFused() {
 		stClose = st.Close
 		s = newGRPCServer()
 		decoderHost = startDecoderHost(ctx)
-		mgr, svcs = server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
-		startMCP(cfg, svcs)
+		sources, services = server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
+		startMCP(cfg, services)
 		go func() { _ = s.Serve(lis) }()
 		log.Printf("gateway listening on %s (live decode: %v)", cfg.GatewayAddr, cfg.LiveDecode)
 		if v == nil {
-			warnNoViewer(svcs.List())
+			warnNoViewer(services.List())
 		}
 	}
 
@@ -405,11 +405,11 @@ func runFused() {
 	// slow teardown looked identical to a hang.
 	deadline := time.Now().Add(shutdownTimeout)
 	log.Printf("shutting down (up to %s, plus recording finalization)…", shutdownTimeout)
-	if mgr != nil {
-		shutdownStep("stopping capture sources", deadline, mgr.Close)
+	if sources != nil {
+		shutdownStep("stopping capture sources", deadline, sources.Close)
 	}
-	if svcs != nil {
-		shutdownStep("stopping services", deadline, svcs.Close)
+	if services != nil {
+		shutdownStep("stopping services", deadline, services.Close)
 	}
 	if s != nil {
 		// GracefulStop waits for every in-flight RPC, and a follow stream never returns on
@@ -476,8 +476,8 @@ func resolveViewer(name string) (*viewer, error) {
 		return &viewer{label: "web", argv: argv, env: webViewerEnv()}, nil
 	}
 
-	viewers := sourcemgr.Viewers(sourcemgr.PluginsDir())
-	spec, found, err := sourcemgr.SelectViewer(viewers, name)
+	viewers := supervisor.Viewers(supervisor.PluginsDir())
+	spec, found, err := supervisor.SelectViewer(viewers, name)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +505,7 @@ func resolveViewer(name string) (*viewer, error) {
 
 // viewerChoices names what GATEWAY_VIEWER accepts here, installed modules included — the
 // answer to a typo is the list, not just "not found".
-func viewerChoices(viewers []sourcemgr.ViewerSpec) string {
+func viewerChoices(viewers []supervisor.ViewerSpec) string {
 	choices := []string{`"tui"`, `"web"`, `"none"`, "a command to run"}
 	for _, v := range viewers {
 		choices = append(choices, strconv.Quote(v.Key()))
@@ -518,7 +518,7 @@ func viewerChoices(viewers []sourcemgr.ViewerSpec) string {
 // that knows what a module brought up, and a module's service name isn't ours to hardcode,
 // so the check is "did anything besides our own MCP server come up". Not fatal — a gateway
 // with no viewer is still worth having (`trafficdeck serve` is exactly that).
-func warnNoViewer(services []sourcemgr.ServiceInfo) {
+func warnNoViewer(services []supervisor.ServiceInfo) {
 	for _, svc := range services {
 		if svc.Running && svc.Name != "mcp" {
 			return

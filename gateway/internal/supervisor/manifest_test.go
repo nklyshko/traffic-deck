@@ -1,4 +1,4 @@
-package sourcemgr
+package supervisor
 
 import (
 	"context"
@@ -71,7 +71,7 @@ addr = "127.0.0.1:7070"
 source = "acme"
 label = "Acme"
 `)
-	src := map[string]Spec{}
+	src := map[string]SourceSpec{}
 	svc := map[string]ServiceSpec{}
 	ApplyManifests(dir, src, svc)
 
@@ -107,7 +107,7 @@ name = "acme"
 name = "web"
 command = ["npm", "run", "dev"]
 `)
-	src := map[string]Spec{}
+	src := map[string]SourceSpec{}
 	svc := map[string]ServiceSpec{}
 	ApplyManifests(dir, src, svc)
 
@@ -142,7 +142,7 @@ url = "http://127.0.0.1:8081"
 detail = "loopback only"
 `)
 	svc := map[string]ServiceSpec{}
-	ApplyManifests(dir, map[string]Spec{}, svc)
+	ApplyManifests(dir, map[string]SourceSpec{}, svc)
 
 	for _, spec := range svc {
 		if spec.URL != "http://127.0.0.1:8081" || spec.Detail != "loopback only" {
@@ -168,7 +168,7 @@ command = ["acme-ui"]
 viewer = true
 `)
 	svc := map[string]ServiceSpec{}
-	ApplyManifests(dir, map[string]Spec{}, svc)
+	ApplyManifests(dir, map[string]SourceSpec{}, svc)
 
 	for key, spec := range svc {
 		if spec.Argv[0] == "acme-ui" {
@@ -220,7 +220,7 @@ addr = "127.0.0.1:7071"
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeManifest(t, dir, tc.body)
-			src := map[string]Spec{}
+			src := map[string]SourceSpec{}
 			ApplyManifests(dir, src, map[string]ServiceSpec{})
 			if got := src["acme"].External; got != tc.external {
 				t.Errorf("External = %v, want %v", got, tc.external)
@@ -242,11 +242,11 @@ name = "acme"
 addr = "`+addr+`"
 source = "acme"
 `)
-	src := map[string]Spec{}
+	src := map[string]SourceSpec{}
 	svc := map[string]ServiceSpec{}
 	ApplyManifests(dir, src, svc)
 
-	m := New("127.0.0.1:8080", src)
+	m := NewSources("127.0.0.1:8080", src)
 	t.Cleanup(m.Close)
 	d, err := m.Describe(context.Background(), "acme", nil)
 	if err != nil {

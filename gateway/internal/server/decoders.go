@@ -8,16 +8,16 @@ import (
 )
 
 func (c *Control) ListDecoders(ctx context.Context, _ *trafficv1.Empty) (*trafficv1.DecoderList, error) {
-	if c.decoders == nil {
+	if c.decoderHost == nil {
 		return &trafficv1.DecoderList{Status: "decoder host not configured"}, nil
 	}
-	return c.decoders.List(ctx)
+	return c.decoderHost.List(ctx)
 }
 func (c *Control) ReloadDecoders(ctx context.Context, req *trafficv1.ReloadDecodersRequest) (*trafficv1.DecoderList, error) {
-	if c.decoders == nil {
+	if c.decoderHost == nil {
 		return nil, status.Error(codes.FailedPrecondition, "decoder host not configured")
 	}
-	result, err := c.decoders.Reload(ctx, req)
+	result, err := c.decoderHost.Reload(ctx, req)
 	if err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}

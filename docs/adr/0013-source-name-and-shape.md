@@ -68,7 +68,7 @@ enum name into a viewer.
 - A third-party module that pushes flows now gets the same live-from-open behaviour as
   mitmproxy, which the enum could not express.
 - The gateway holds no list of tools it can capture from. The tool names in
-  `sourcemgr.builtinSources` are a launcher registry, unrelated to what a session records.
+  `supervisor.builtinSources` are a launcher registry, unrelated to what a session records.
 - Provenance is only as good as what a tool sends: an empty `source` is now possible where
   an enum would have forced `UNSPECIFIED`. The built-ins all set it, and the field is
   documented as the session's provenance.

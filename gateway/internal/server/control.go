@@ -15,8 +15,8 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/importer"
 	"github.com/nklyshko/traffic-deck/gateway/internal/logging"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
-	"github.com/nklyshko/traffic-deck/gateway/internal/sourcemgr"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 	"github.com/nklyshko/traffic-deck/gateway/internal/updates"
 )
 
@@ -25,18 +25,18 @@ import (
 // ReDecode is still unwired and falls through to the Unimplemented base.
 type Control struct {
 	trafficv1.UnimplementedControlServiceServer
-	st       *store.Store
-	obj      objstore.Store // for pcap import (ImportCapture)
-	dataRoot string
-	tshark   string              // tshark binary, for a tshark-engine pcap import
-	mgr      *sourcemgr.Manager  // nil disables capture control
-	svcs     *sourcemgr.Services // nil disables auxiliary services
-	upd      *updates.Checker    // nil disables update checks (GATEWAY_UPDATE_CHECK=off)
-	decoders *sourcemgr.DecoderHost
+	st          *store.Store
+	obj         objstore.Store // for pcap import (ImportCapture)
+	dataRoot    string
+	tshark      string               // tshark binary, for a tshark-engine pcap import
+	sources     *supervisor.Sources  // nil disables capture control
+	services    *supervisor.Services // nil disables auxiliary services
+	upd         *updates.Checker     // nil disables update checks (GATEWAY_UPDATE_CHECK=off)
+	decoderHost *supervisor.DecoderHost
 }
 
-func NewControl(st *store.Store, obj objstore.Store, dataRoot, tshark string, mgr *sourcemgr.Manager, svcs *sourcemgr.Services, upd *updates.Checker) *Control {
-	return &Control{st: st, obj: obj, dataRoot: dataRoot, tshark: tshark, mgr: mgr, svcs: svcs, upd: upd}
+func NewControl(st *store.Store, obj objstore.Store, dataRoot, tshark string, sources *supervisor.Sources, services *supervisor.Services, upd *updates.Checker) *Control {
+	return &Control{st: st, obj: obj, dataRoot: dataRoot, tshark: tshark, sources: sources, services: services, upd: upd}
 }
 
 // CheckUpdates reports whether a newer version is published, per component (TrafficDeck
@@ -72,11 +72,11 @@ func (c *Control) CheckUpdates(ctx context.Context, req *trafficv1.CheckUpdatesR
 
 // ListServices reports the auxiliary services (MCP, module UIs) and whether each is running.
 func (c *Control) ListServices(ctx context.Context, _ *trafficv1.Empty) (*trafficv1.ServiceList, error) {
-	if c.svcs == nil {
+	if c.services == nil {
 		return &trafficv1.ServiceList{}, nil
 	}
 	out := &trafficv1.ServiceList{}
-	for _, s := range c.svcs.List() {
+	for _, s := range c.services.List() {
 		out.Services = append(out.Services, serviceInfo(s))
 	}
 	return out, nil
@@ -84,10 +84,10 @@ func (c *Control) ListServices(ctx context.Context, _ *trafficv1.Empty) (*traffi
 
 // StartService launches an auxiliary service (gateway-owned, so it outlives the viewer).
 func (c *Control) StartService(ctx context.Context, req *trafficv1.ServiceRequest) (*trafficv1.ServiceInfo, error) {
-	if c.svcs == nil {
+	if c.services == nil {
 		return nil, status.Error(codes.Unimplemented, "services are disabled")
 	}
-	info, err := c.svcs.Start(req.GetName())
+	info, err := c.services.Start(req.GetName())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "start service: %v", err)
 	}
@@ -96,16 +96,16 @@ func (c *Control) StartService(ctx context.Context, req *trafficv1.ServiceReques
 
 // StopService stops an auxiliary service.
 func (c *Control) StopService(ctx context.Context, req *trafficv1.ServiceRequest) (*trafficv1.Empty, error) {
-	if c.svcs == nil {
+	if c.services == nil {
 		return nil, status.Error(codes.Unimplemented, "services are disabled")
 	}
-	if err := c.svcs.Stop(req.GetName()); err != nil {
+	if err := c.services.Stop(req.GetName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "stop service: %v", err)
 	}
 	return &trafficv1.Empty{}, nil
 }
 
-func serviceInfo(s sourcemgr.ServiceInfo) *trafficv1.ServiceInfo {
+func serviceInfo(s supervisor.ServiceInfo) *trafficv1.ServiceInfo {
 	return &trafficv1.ServiceInfo{
 		Name: s.Name, Label: s.Label, Running: s.Running, Url: s.URL, Detail: s.Detail}
 }
@@ -128,17 +128,17 @@ func (c *Control) logCatalog() []logEntry {
 	if p := logging.MainLogPath(); p != "" {
 		out = append(out, logEntry{name: "gateway", label: "gateway", path: p})
 	}
-	if c.mgr != nil {
-		for _, s := range c.mgr.Sources() {
+	if c.sources != nil {
+		for _, s := range c.sources.List() {
 			out = append(out, logEntry{s.Name, orLabel(s.Label, s.Name), logging.ChildLogPath(s.Name)})
 		}
 	}
-	if c.svcs != nil {
-		for _, s := range c.svcs.List() {
+	if c.services != nil {
+		for _, s := range c.services.List() {
 			out = append(out, logEntry{s.Name, orLabel(s.Label, s.Name), logging.ChildLogPath(s.Name)})
 		}
 	}
-	if c.decoders != nil {
+	if c.decoderHost != nil {
 		out = append(out, logEntry{"decoders", "Python decoder host", logging.ChildLogPath("decoders")})
 	}
 	return out
@@ -214,11 +214,11 @@ func (c *Control) GetLog(req *trafficv1.GetLogRequest, srv grpc.ServerStreamingS
 
 // ListCaptureSources enumerates the sources the gateway can drive, for the viewer's picker.
 func (c *Control) ListCaptureSources(ctx context.Context, _ *trafficv1.Empty) (*trafficv1.CaptureSourceList, error) {
-	if c.mgr == nil {
+	if c.sources == nil {
 		return &trafficv1.CaptureSourceList{}, nil
 	}
 	out := &trafficv1.CaptureSourceList{}
-	for _, s := range c.mgr.Available(ctx) {
+	for _, s := range c.sources.Available(ctx) {
 		out.Sources = append(out.Sources, &trafficv1.CaptureSourceInfo{
 			Name: s.Name, Label: s.Label, KeepWarm: s.KeepWarm})
 	}
@@ -228,13 +228,13 @@ func (c *Control) ListCaptureSources(ctx context.Context, _ *trafficv1.Empty) (*
 // DescribeCaptureSource returns a source's option form for the partial selection so far,
 // re-called by the viewer as fields fill in (cascading).
 func (c *Control) DescribeCaptureSource(ctx context.Context, req *trafficv1.DescribeCaptureSourceRequest) (*trafficv1.SourceDescriptor, error) {
-	if c.mgr == nil {
+	if c.sources == nil {
 		return nil, status.Error(codes.Unimplemented, "capture control is disabled")
 	}
 	if req.GetSource() == "" {
 		return nil, status.Error(codes.InvalidArgument, "describe: source is required")
 	}
-	d, err := c.mgr.Describe(ctx, req.GetSource(), req.GetParams())
+	d, err := c.sources.Describe(ctx, req.GetSource(), req.GetParams())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "describe %s: %v", req.GetSource(), err)
 	}
@@ -244,13 +244,13 @@ func (c *Control) DescribeCaptureSource(ctx context.Context, req *trafficv1.Desc
 // StartCapture launches (or reuses) the named source and starts a capture, returning the
 // opened session id. The source name comes from StartCaptureRequest.source.
 func (c *Control) StartCapture(ctx context.Context, req *trafficv1.StartCaptureRequest) (*trafficv1.StartCaptureResponse, error) {
-	if c.mgr == nil {
+	if c.sources == nil {
 		return nil, status.Error(codes.Unimplemented, "capture control is disabled")
 	}
 	if req.GetSource() == "" {
 		return nil, status.Error(codes.InvalidArgument, "start capture: source is required")
 	}
-	sid, err := c.mgr.StartCapture(ctx, req.GetSource(), req.GetLabel(), req.GetParams())
+	sid, err := c.sources.StartCapture(ctx, req.GetSource(), req.GetLabel(), req.GetParams())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "start capture: %v", err)
 	}
@@ -260,10 +260,10 @@ func (c *Control) StartCapture(ctx context.Context, req *trafficv1.StartCaptureR
 // StopCapture ends a running capture by session id, routing to the source that started it,
 // and returns the finalized session.
 func (c *Control) StopCapture(ctx context.Context, req *trafficv1.StopCaptureRequest) (*trafficv1.StopCaptureResponse, error) {
-	if c.mgr == nil {
+	if c.sources == nil {
 		return nil, status.Error(codes.Unimplemented, "capture control is disabled")
 	}
-	if err := c.mgr.StopCapture(ctx, req.GetSessionId()); err != nil {
+	if err := c.sources.StopCapture(ctx, req.GetSessionId()); err != nil {
 		return nil, status.Errorf(codes.Internal, "stop capture: %v", err)
 	}
 	sess, err := c.st.GetSession(ctx, req.GetSessionId())
