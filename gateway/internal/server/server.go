@@ -458,7 +458,12 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 		return err
 	}
 	match := v.messageMatcher(srv.Context(), req.GetSessionId(), pred)
+	sent := make(map[string]bool)
 	send := func(m *trafficv1.Message) error {
+		if sent[m.GetId()] {
+			return nil
+		}
+		sent[m.GetId()] = true
 		if !match(m) {
 			return nil
 		}
@@ -473,48 +478,42 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 		}
 	}
 
-	// Subscribe *before* reading the store, so a frame the flusher moves from the hub to
-	// the bundle mid-read lands in one of the two rather than falling between them. The
-	// cost is that a frame can appear in both, which the id set below drops — a duplicate
-	// is recoverable, a gap in a live timeline is not.
-	var (
-		ls       *liveSession
-		snapshot []*trafficv1.Message
-		ch       chan *trafficv1.Message
-	)
+	var ls *liveSession
 	if req.GetFollow() {
-		if ls = v.waitForLive(srv.Context(), req.GetSessionId()); ls != nil {
-			var cancel func()
-			snapshot, ch, cancel = ls.subscribeMessages(req.GetFlowId())
-			defer cancel()
+		ls = v.waitForLive(srv.Context(), req.GetSessionId())
+	}
+	// Subscribe before each store read: a concurrent flush can then cause overlap,
+	// never a gap. Keep the same ID set across retries and pin ls past unregister.
+	var sub *messageSub
+	var cancel func()
+	defer func() {
+		if cancel != nil {
+			cancel()
 		}
-	}
-
-	// Backfill from the store: everything already flushed, plus the whole session once
-	// it is closed.
-	stored, err := v.st.ListMessages(srv.Context(), req.GetSessionId(), req.GetFlowId())
-	if err != nil {
-		return storeStatus(err, "list messages")
-	}
-	sent := make(map[string]bool, len(stored))
-	for _, m := range stored {
-		if err := send(m); err != nil {
-			return err
+	}()
+	backfill := func() error {
+		var snapshot []*trafficv1.Message
+		if ls != nil {
+			snapshot, sub, cancel = ls.subscribeMessages(req.GetFlowId())
 		}
-		sent[m.GetId()] = true
-	}
-
-	if !req.GetFollow() {
+		stored, err := v.st.ListMessages(srv.Context(), req.GetSessionId(), req.GetFlowId())
+		if err != nil {
+			return storeStatus(err, "list messages")
+		}
+		for _, batch := range [][]*trafficv1.Message{stored, snapshot} {
+			for _, m := range batch {
+				if err := send(m); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
 	}
-	for _, m := range snapshot {
-		if sent[m.GetId()] {
-			continue // already served from the bundle
-		}
-		if err := send(m); err != nil {
-			return err
-		}
-		sent[m.GetId()] = true
+	if err := backfill(); err != nil {
+		return err
+	}
+	if !req.GetFollow() {
+		return nil
 	}
 	ended := func(st trafficv1.SessionStatus) error {
 		return srv.Send(&trafficv1.MessageEvent{Event: &trafficv1.MessageEvent_SessionEvent{
@@ -534,29 +533,26 @@ func (v *Viewer) StreamMessages(req *trafficv1.StreamMessagesRequest, srv grpc.S
 		}
 		return ended(st)
 	}
-	if ch == nil {
-		return ended(ls.finalStatus())
-	}
-	for {
+	for sub != nil {
 		select {
 		case <-srv.Context().Done():
 			return nil
-		case m, ok := <-ch:
+		case m, ok := <-sub.ch:
 			if !ok {
-				return ended(ls.finalStatus())
-			}
-			if m.GetFlowId() != req.GetFlowId() {
-				continue // other flows share the channel; only forward this flow's frames
-			}
-			if sent[m.GetId()] {
-				continue // already served from the bundle or the snapshot
+				if !sub.overflow {
+					return ended(ls.finalStatus())
+				}
+				if err := backfill(); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := send(m); err != nil {
 				return err
 			}
-			sent[m.GetId()] = true
 		}
 	}
+	return ended(ls.finalStatus())
 }
 
 func (v *Viewer) GetMessageBody(req *trafficv1.GetMessageBodyRequest, srv grpc.ServerStreamingServer[trafficv1.BodyChunk]) error {

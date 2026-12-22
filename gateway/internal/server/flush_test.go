@@ -36,7 +36,7 @@ func newFlushSession(t *testing.T, st *store.Store, sid string) *liveSession {
 		flows:     map[string]*trafficv1.Flow{},
 		dflows:    map[string]*decode.Flow{},
 		subs:      map[int]*flowSub{},
-		msgSubs:   map[int]chan *trafficv1.Message{},
+		msgSubs:   map[int]*messageSub{},
 		sessionID: sid, analysisID: "a1", sink: st,
 		dirty: map[string]struct{}{}, pending: map[string]struct{}{},
 		stored:    map[string]storedBody{},

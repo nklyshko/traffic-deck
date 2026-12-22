@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -200,6 +201,90 @@ func TestListMessagesReturnsHints(t *testing.T) {
 	if len(resp.GetHints()) == 0 ||
 		!strings.Contains(resp.GetHints()[0], "not an operator") {
 		t.Fatalf("hints = %v, want a stray-operator warning", resp.GetHints())
+	}
+}
+
+type backfillHookStream struct {
+	*collectMsgStream
+	onFrame func(string)
+}
+
+func (s *backfillHookStream) Send(ev *trafficv1.MessageEvent) error {
+	if m := ev.GetMessageAdded(); m != nil {
+		s.onFrame(m.GetId())
+	}
+	return s.collectMsgStream.Send(ev)
+}
+
+func TestStreamMessagesOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		other, flush bool
+	}{
+		{name: "unrelated", other: true},
+		{name: "quiet"},
+		{name: "flushAndClose", flush: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, hub, ls, sid := liveMessageFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			ls.onMessage(&decode.Message{ID: "initial", FlowID: "a", Opcode: "text"})
+			want := []string{"initial"}
+			stream := &backfillHookStream{collectMsgStream: &collectMsgStream{ctx: ctx}}
+			stream.onFrame = func(id string) {
+				// A quiet flow must recover without a new publication or close waking the reader.
+				if id == "wanted" && !tc.other && !tc.flush {
+					ls.finish(sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED)
+				}
+				if id != "initial" {
+					return
+				}
+				flow := "a"
+				if tc.other {
+					flow = "b"
+				}
+				for i := 1; i <= liveEventBuffer; i++ {
+					id := fmt.Sprint(i)
+					ls.onMessage(&decode.Message{ID: id, FlowID: flow, TSUnixMicros: int64(i), Opcode: "text"})
+					if !tc.other {
+						want = append(want, id)
+					}
+				}
+				if tc.other {
+					for _, sub := range ls.msgSubs {
+						if len(sub.ch) != 0 {
+							t.Fatal("unrelated frames entered the subscriber queue")
+						}
+					}
+				}
+				ls.onMessage(&decode.Message{ID: "wanted", FlowID: "a", TSUnixMicros: liveEventBuffer + 1, Opcode: "text"})
+				want = append(want, "wanted")
+				if tc.flush {
+					ls.sink = messageCommitHook{st, func() {
+						ls.onMessage(&decode.Message{ID: "skip", FlowID: "a", Opcode: "ping", TSUnixMicros: liveEventBuffer + 2})
+						ls.onMessage(&decode.Message{ID: "tail", FlowID: "a", Opcode: "text", TSUnixMicros: liveEventBuffer + 3})
+						want = append(want, "tail")
+					}}
+					if err := ls.flush(ctx, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.other || tc.flush {
+					ls.finish(sid, trafficv1.SessionStatus_SESSION_STATUS_CLOSED)
+					hub.remove(hub.runtime(sid))
+				}
+			}
+			if err := NewViewer(st, hub).StreamMessages(&trafficv1.StreamMessagesRequest{SessionId: sid, FlowId: "a", Follow: true, Filter: "~op text"}, stream); err != nil {
+				t.Fatal(err)
+			}
+			if got := stream.added(); !equalStrings(got, want) {
+				t.Fatalf("got %d frames, want %d ending in %q", len(got), len(want), want[len(want)-1])
+			}
+			if len(stream.events) != len(want)+1 || stream.events[len(want)].GetSessionEvent().GetStatus() != trafficv1.SessionStatus_SESSION_STATUS_CLOSED {
+				t.Fatal("expected exactly one terminal event after all frames")
+			}
+		})
 	}
 }
 

@@ -55,7 +55,7 @@ func liveFixture(t *testing.T) (*store.Store, *liveHub, *liveSession, string) {
 		flows:   map[string]*trafficv1.Flow{},
 		dflows:  map[string]*decode.Flow{},
 		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
+		msgSubs: map[int]*messageSub{},
 	}
 	hub.attach(sid, ls)
 	return st, hub, ls, sid

@@ -37,7 +37,7 @@ func TestGetLiveRecordAnnotations(t *testing.T) {
 		flows:   map[string]*trafficv1.Flow{},
 		dflows:  map[string]*decode.Flow{},
 		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
+		msgSubs: map[int]*messageSub{},
 	}
 	hub.attach(sid, ls)
 

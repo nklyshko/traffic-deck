@@ -19,7 +19,7 @@ func TestPublishPreservesAccumulatedMessageCount(t *testing.T) {
 	ls := &liveSession{
 		flows:   map[string]*trafficv1.Flow{},
 		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
+		msgSubs: map[int]*messageSub{},
 	}
 
 	const fid = "ws-flow"
@@ -50,7 +50,7 @@ func TestPublishMessageDoesNotMutateEarlierEvents(t *testing.T) {
 	ls := &liveSession{
 		flows:   map[string]*trafficv1.Flow{},
 		subs:    map[int]*flowSub{},
-		msgSubs: map[int]chan *trafficv1.Message{},
+		msgSubs: map[int]*messageSub{},
 	}
 	_, sub, cancel := ls.subscribe()
 	defer cancel()

@@ -101,7 +101,7 @@ type liveSession struct {
 	// are immutable once decoded, so this is append-only until the flusher trims what it
 	// has persisted; with no flusher it holds the whole session, as before.
 	messages []*trafficv1.Message
-	msgSubs  map[int]chan *trafficv1.Message
+	msgSubs  map[int]*messageSub
 
 	// Incremental persistence (ADR-0011), active only when sink is set. Without it the
 	// session accumulates until close — the pushed path, which persists itself.
@@ -155,7 +155,7 @@ func (i *Ingest) startLive(sessionID, keylogPath, aid string, isolated bool) *li
 		dflows:    map[string]*decode.Flow{},
 		isolated:  isolated,
 		subs:      map[int]*flowSub{},
-		msgSubs:   map[int]chan *trafficv1.Message{},
+		msgSubs:   map[int]*messageSub{},
 		sessionID: sessionID,
 		dirty:     map[string]struct{}{},
 		pending:   map[string]struct{}{},
@@ -187,7 +187,7 @@ func (i *Ingest) startLive(sessionID, keylogPath, aid string, isolated bool) *li
 }
 
 func newPassive() *liveSession {
-	return &liveSession{flows: map[string]*trafficv1.Flow{}, dflows: map[string]*decode.Flow{}, subs: map[int]*flowSub{}, msgSubs: map[int]chan *trafficv1.Message{}}
+	return &liveSession{flows: map[string]*trafficv1.Flow{}, dflows: map[string]*decode.Flow{}, subs: map[int]*flowSub{}, msgSubs: map[int]*messageSub{}}
 }
 
 func (ls *liveSession) stopDecode() {
@@ -211,8 +211,8 @@ func (ls *liveSession) finish(sessionID string, st trafficv1.SessionStatus) {
 			sub.send(closedEv)
 			close(sub.ch)
 		}
-		for _, ch := range ls.msgSubs {
-			close(ch)
+		for _, sub := range ls.msgSubs {
+			close(sub.ch)
 		}
 		ls.closed = true
 		ls.subs = nil
@@ -498,10 +498,18 @@ func (ls *liveSession) publishMessage(pm *trafficv1.Message) {
 		return
 	}
 	ls.messages = append(ls.messages, pm)
-	for _, ch := range ls.msgSubs {
+	for id, sub := range ls.msgSubs {
+		if sub.flowID != pm.GetFlowId() {
+			continue
+		}
 		select {
-		case ch <- pm:
-		default: // slow subscriber: drop (it re-backfills from the store after close)
+		case sub.ch <- pm:
+		default:
+			// Closing wakes the reader even if this is the last frame. Detach before
+			// any later frame can overtake the gap or finish can close it again.
+			delete(ls.msgSubs, id)
+			sub.overflow = true
+			close(sub.ch)
 		}
 	}
 	// Keep the parent flow's live ⇅ count current so the flow row reflects the messages
@@ -521,32 +529,34 @@ func (ls *liveSession) publishMessage(pm *trafficv1.Message) {
 	}
 }
 
-// subscribeMessages returns the frames seen so far for one flow, a channel of
-// subsequent frames (for that flow), and a cancel func. ch is nil if already closed.
-func (ls *liveSession) subscribeMessages(flowID string) (snapshot []*trafficv1.Message, ch chan *trafficv1.Message, cancel func()) {
+type messageSub struct {
+	flowID   string
+	ch       chan *trafficv1.Message
+	overflow bool // read only after observing channel close
+}
+
+func (ls *liveSession) subscribeMessages(flowID string) (snapshot []*trafficv1.Message, sub *messageSub, cancel func()) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
-	if ls.closed {
-		return nil, nil, func() {}
-	}
+	// An overflowed reader can resubscribe after finish, with an unflushed tail.
 	for _, m := range ls.messages {
 		if m.FlowId == flowID {
 			snapshot = append(snapshot, m)
 		}
 	}
-	ch = make(chan *trafficv1.Message, liveEventBuffer)
+	if ls.closed {
+		return snapshot, nil, func() {}
+	}
+	sub = &messageSub{flowID: flowID, ch: make(chan *trafficv1.Message, liveEventBuffer)}
 	id := ls.nextID
 	ls.nextID++
-	ls.msgSubs[id] = ch
+	ls.msgSubs[id] = sub
 	cancel = func() {
 		ls.mu.Lock()
 		defer ls.mu.Unlock()
-		if c, ok := ls.msgSubs[id]; ok {
-			delete(ls.msgSubs, id)
-			close(c)
-		}
+		delete(ls.msgSubs, id)
 	}
-	return snapshot, ch, cancel
+	return snapshot, sub, cancel
 }
 
 // publish records a (proto) flow and fans an added/updated event to subscribers.
