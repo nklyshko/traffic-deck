@@ -6,93 +6,108 @@ See [ADR-0016](adr/0016-python-decoder-host.md) for the contract and failure mod
 
 ## Using decoders
 
-Installed TrafficDeck includes a prepared decoder host, but no protocol decoder packages.
-Protocol decoder packages are maintained separately and must be enrolled explicitly.
-Normal startup does not invoke uv, install dependencies, or fetch repositories.
-`GATEWAY_DECODERS=off` disables protocol decoders. A development build prepares its host as
-part of `make build`.
+TrafficDeck includes a prepared Python host, but no external Protocol Decoders. `make build`
+prepares the development host. Neither `make install` nor Gateway startup installs or updates
+external packages. Start the Gateway first (`trafficdeck serve` for headless use), then run
+commands in another terminal with the same `TRAFFIC_DECK_HOME`. The default is `~/.traffic-deck`
+when installed or `<checkout>/.traffic-deck` in development. Only one Gateway can own a home.
 
-```sh
+**Install only code you trust.** `install` authorizes third-party code execution without a
+second prompt. Dependencies, package builds and imports are not sandboxed. Even resolving an
+update **before you confirm** can run build code. Use your existing Git credentials, SSH
+config/agent, or `GIT_SSH_COMMAND` in the Gateway's environment; never put passwords or tokens
+in URLs. Package operations may need `uv` and network access.
+
+```text
+trafficdeck decoders install <url> [--branch NAME | --tag TAG | --rev SHA] [--subdirectory PATH]
+trafficdeck decoders install --editable PATH
 trafficdeck decoders list
-trafficdeck decoders add 'bip-decoder @ git+https://example.org/team/bip-decoder.git@v0.2.0'
-trafficdeck decoders add --editable /path/to/decoder-repository
-trafficdeck decoders sync
-trafficdeck decoders update
+trafficdeck decoders update <name> [--yes]
+trafficdeck decoders update --all [--yes]
+trafficdeck decoders remove <name> [--yes]
+trafficdeck decoders prepare
 trafficdeck decoders reload
 trafficdeck decoders restart
 ```
 
-Package installation executes trusted third-party code. Install only packages and repositories
-you trust. Private Git repositories use your existing Git credential setup; do not put tokens
-or passwords into package URLs.
+For example, if a repository contains a distribution named `example-decoder` in `python/`:
 
-`add` records the request in `$TRAFFIC_DECK_HOME/decoders.toml` and synchronizes it. `sync`
-applies configuration while preserving compatible locked versions; `update` explicitly
-refreshes versions/revisions (including same-version local `file://` sources). Both prepare a
-new environment and probe discovery before changing the active one; any discovery diagnostic
-(including errors in `$TRAFFIC_DECK_HOME/decoders/*.py`) intentionally blocks activation and
-leaves the previous active environment untouched. Use `--no-activate` with `add`, `sync`, or
-`update` to prepare without contacting a running gateway.
-A prepared environment is used on the next matching gateway launch. Activation of a live
-host interrupts its existing decoder sessions; raw bytes and completed messages remain.
-
-```toml
-# $TRAFFIC_DECK_HOME/decoders.toml
-packages = []
-editable = []
-dependencies = []
+```sh
+trafficdeck decoders install https://example.org/team/protocols.git --branch main --subdirectory python
+trafficdeck decoders list
+trafficdeck decoders update example-decoder
+trafficdeck decoders remove example-decoder
 ```
 
-`packages` contains Python requirements (including Git URLs); `editable` contains absolute
-local project paths. `dependencies` supplies imports for standalone files under
-`$TRAFFIC_DECK_HOME/decoders/*.py`. Packaged decoders declare their own dependencies.
-Gateway settings live separately in `$TRAFFIC_DECK_HOME/config.toml` and are never modified
-by package commands.
+- **Install** from HTTPS or SSH Git (`https://...`, `ssh://...`, or SCP-style
+  `git@host:org/repo.git` — default HEAD, branch, tag or exact commit) or a local
+  editable project. A distribution needs a static project name and `trafficdeck.decoders`
+  entry points in `pyproject.toml`. It can depend on PyPI libraries, but you cannot install
+  a decoder directly from PyPI. Installing the same source again is a no-op. To switch
+  sources, pins or branches, remove the distribution first, then install it again.
+- **List** distinguishes installed Decoder Distributions from live Decoder Registrations.
+  Update and remove use the normalized distribution name, not a runtime name. For example,
+  `example-decoder` below supplies both `example` TCP and `example` WebSocket registrations.
+- **Update** previews Git revision and dependency changes. A moved tag counts even when the
+  Python version is unchanged; exact commits and editable projects are skipped. No new
+  revision means no rebuild or restart. `--all` succeeds or fails as one operation. Confirm
+  to apply the exact preview, or use `--yes` for automation. Run the command again if the
+  preview expires, the Gateway restarts or another package change makes it stale. There are
+  no background decoder update checks.
+- **Remove** asks for confirmation unless given `--yes`. It drops unused dependencies without
+  needing the removed source. Removing the last distribution returns to the bundled host
+  without network access. Removal never deletes your editable checkout.
+- **Restart** loads edits to editable package code. `reload` discovers additions, not
+  changes to already imported code. For dependency metadata changes, remove and reinstall.
+  A missing checkout blocks unrelated changes: restore it or remove that distribution.
 
-`reload` discovers new sources without installing dependencies. It does not check loaded
-files for edits. Use `restart` to apply changes to existing files or helpers, removals, or
-overrides of active registrations. Adding dependencies requires `sync`, not just
-reload. The web/TUI decoder controls and MCP `list_decoders`/`reload_decoders` expose the same
-runtime status and discovery errors; mutating MCP control requires `MCP_READONLY=0`.
+Package changes require the running Gateway's private `$TRAFFIC_DECK_HOME/run/admin.sock`,
+not `GATEWAY_ADDR`. The CLI neither starts a Gateway nor publishes offline. Web and TUI
+controls inspect the host and manage its runtime, not packages. MCP `list_decoders` and
+`reload_decoders` operate on registrations; mutation requires `MCP_READONLY=0`.
 
-Synced decoder environments live under `$TRAFFIC_DECK_HOME/decoder-env/<trafficdeck-version>/`
-alongside declarations (`$TRAFFIC_DECK_HOME/decoders.toml` and `$TRAFFIC_DECK_HOME/decoders/*.py`).
-Dev builds default `TRAFFIC_DECK_HOME` to `<checkout>/.traffic-deck` (untracked) so they stay
-isolated from an installed copy under `~/.traffic-deck`. Each TrafficDeck version keeps its own
-active environment (`VERSION`, e.g. `0.4.0+g<commit>` or `0.4.0-dev+g<commit>`) and retains at
-most its active and immediately preceding generations, so upgrading or rolling back between clean
-TrafficDeck versions never overwrites or prunes another clean version's environment.
+### Recovery and upgrades
 
-**Dirty decoder environments are disposable.** Only one dirty build at a time is supported
-per `TRAFFIC_DECK_HOME`. This applies to dirty development builds and `ALLOW_DIRTY=1` installs.
-When another version (even a clean one) prepares a new environment in that home, it removes
-other dirty versions' environments, even with `--no-activate` and even if a host is using one.
-A running host may keep decoding but fail to load its packages after restart.
+Stop affected capture, decoding imports or redecode before changing packages. A conflicting
+operation returns busy rather than queuing, including during preview generation and again
+on confirmation. Reading stays available while work runs. Disconnecting the CLI does not
+cancel an accepted change; check `trafficdeck decoders list` before retrying.
 
-Use separate `TRAFFIC_DECK_HOME` directories for builds that need to coexist; separate install
-prefixes alone are not enough. To recover, run `trafficdeck decoders sync` with the affected
-build and its home. Restart alone cannot rebuild a removed environment.
+The Gateway reuses a compatible environment across upgrades, including Go-only changes.
+If the Python runtime, host, SDK or protocol bindings change incompatibly, or the environment
+is damaged, the Gateway remains usable without external decoding. Check the `decoders` log and
+`trafficdeck decoders list`. Run `trafficdeck decoders prepare` to rebuild against the
+current runtime **without advancing decoder revisions**. If a package is incompatible,
+explicitly update or remove it. These commands work even with the host down. With
+`GATEWAY_DECODERS=off` changes are still validated but no persistent host is started.
 
-A pending configuration does not replace a working environment on startup. If no environment
-matches the current TrafficDeck version, startup reports that sync is required and leaves
-the decoder host stopped with an empty protocol registry until `trafficdeck decoders sync`
-is run. Likewise, if the decoder host exits before its initial handshake, startup does not
-retry-loop; it leaves the host stopped (`host exited during startup`) until the underlying
-environment issue is fixed and the host is restarted explicitly.
-No background package updates occur. `make install` finishes by running the newly installed
-binary's `decoders sync --no-activate`. When `decoders.toml` is empty and no custom environment is
-active for this version, it makes no `uv` calls or writes to `$TRAFFIC_DECK_HOME`: it is a
-zero-subprocess no-op if no standalone files exist under `$TRAFFIC_DECK_HOME/decoders/*.py`, and
-probes discovery against the prebuilt host when standalone files are present so broken local
-decoders surface immediately. If a custom environment is still active for this version after all
-declarations were cleared, `sync` resets to the prebuilt host without calling `uv`: it probes
-discovery against the prebuilt host, removes `active.toml`, and prunes superseded environments
-(keeping the previous generation for any still-running gateway). Otherwise it prepares protocol
-decoders for the new version without restarting a live gateway. This step may download dependencies. If it fails,
-the application remains installed and the installer prints a warning and an exact retry
-command; preserved package declarations and the previous environment are not removed. The
-prepared environment is used when the new gateway starts. A running gateway keeps its current
-host.
+The Gateway owns `decoder-env/current.toml` and the projects under `decoder-env/envs/` in
+its home. Do not edit them or run `uv` there. Each generation locks the shared dependency
+tree. Failed validation leaves the committed selection unchanged. If activation or publication
+fails, the Gateway tries to restore the previous host. If that also fails, inspect both
+errors and repair the committed environment as above. After interruption, restart the Gateway;
+it uses the committed selection, not an unfinished candidate. Managed Python decoder hosts
+(including `--probe`) exit on Gateway death; external `uv`, `git` and package build tools are
+reaped on timeout while the Gateway is running, but are not tracked across a Gateway crash
+(`SIGKILL`). They exit when their work finishes; if a third-party build hangs after a crash,
+terminate the leftover `uv`, `git` or Python build process manually. See
+[ADR-0020](adr/0020-transactional-decoder-management.md).
+
+### Migrating from legacy decoders
+
+There is no automatic conversion or deletion. `decoders.toml`, standalone `decoders/*.py`
+files and version-specific environments are no longer sources of active decoders. Keep the
+old files for reference until you have verified the replacements.
+
+1. For each Git requirement in `decoders.toml`, install its repository URL with the appropriate
+   ref and subdirectory. Use `--rev` with the previously locked commit to keep an exact pin.
+   Reinstall each editable project with `install --editable PATH`.
+2. Convert standalone files to packages with `trafficdeck decoders init` (see the
+   [tutorial](decoder-tutorial.md)). Export classes through entry points instead of a
+   `DECODERS` list. Move helper imports and dependencies into the package and declare its
+   requirements in `project.dependencies`. Test it and install it as editable or from Git.
+3. Check `trafficdeck decoders list` for the expected names and transports. Replace old
+   `add`, `sync` and `--no-activate` scripts with explicit operations against a running Gateway.
 
 ## Authoring a decoder package
 
@@ -156,8 +171,8 @@ after `decoders init`, the export already exists and initial setup needs only `u
 To replace an existing conflicting export, deliberately remove the generated `wheels/`
 directory first; do not commit artifacts to make another clone work.
 
-At runtime TrafficDeck supplies its exact SDK wheel satisfying your package's compatibility
-range. It does not use your development `.venv`, lockfile, or locally exported test SDK. All external
+At runtime TrafficDeck supplies its own SDK within your package's compatibility range
+(installed wheels or development checkout sources). It does not use your development `.venv`, lockfile, or locally exported test SDK. All external
 packages within one host share dependencies; incompatible dependency sets cannot currently
 run together. One package may export several entry points, and several repositories can be
 configured simultaneously.
@@ -170,12 +185,8 @@ implementation. The registry key is `(name, transport)`, so these registrations 
 classes and entry points, not an API transport list. TCP descriptors have empty `ws_frames`;
 WS registrations default to `("binary",)` and must opt into text explicitly.
 
-A standalone file instead exports `DECODERS = [ExampleTCPDecoder, ExampleWebSocketDecoder]`;
-it uses the same SDK. Discovery loads built-ins, sorted package entry points, then sorted
-local files. Across different sources, later registrations override earlier ones only for
-the same `(name, transport)` key, with provenance logged; duplicate `(name, transport)`
-registrations within the same source keep the first registration and reject the duplicate
-with a diagnostic. A bad import is reported separately from
+Duplicate `(name, transport)` registrations are rejected, even across distributions.
+Each distribution must supply working registrations. A bad import is reported separately from
 active decoders. CLI, web, TUI, and MCP listings show independent TCP and WS rows even when
 the runtime name is shared. Python SDK contract version 1 and host RPC contract version 1
 are independent compatibility boundaries; the SDK package version remains 1.0.0.

@@ -2,6 +2,8 @@
 
 Status: accepted
 
+> **Partially superseded by [0020](0020-transactional-decoder-management.md)** — §2 for privileged decoder management: it is outside the bridge contract, not a control method that can be allow-listed.
+
 ## Context
 
 The gateway speaks plain gRPC on loopback, which a browser cannot call. A browser viewer needs

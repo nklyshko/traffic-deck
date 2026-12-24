@@ -268,19 +268,18 @@ TLS decryption, or WebSocket wire framing.
 
 ## 4. Enroll it explicitly
 
-Once its local tests pass, run this from the generated project directory:
+Once its local tests pass, start `trafficdeck serve` in another terminal if the Gateway is
+not already running. Use the same `TRAFFIC_DECK_HOME` in both terminals. Stop any capture,
+then run this from the generated project directory:
 
 ```sh
-trafficdeck decoders add --editable .
+trafficdeck decoders install --editable .
 trafficdeck decoders list
 ```
 
-`add` records the editable project in TrafficDeck configuration and synchronizes its
-managed runtime environment. It can activate an existing gateway's decoder host,
-interrupting that host's current decoder sessions. If no gateway is available, the
-prepared environment is used on the next matching gateway launch; `add` does not launch
-one for you. Enroll only code you trust: package installation and decoder imports execute
-Python code, not sandboxed plugins. `decoders list` shows independent TCP and WS rows
+`install` authorizes building and importing unsandboxed Python code. The Gateway validates
+the new environment before switching hosts. The CLI never starts a Gateway for you.
+`decoders list` shows independent TCP and WS rows
 with the same runtime name for the default project; the web, TUI, and MCP listings do too.
 
 There are now **two separate environments**:
@@ -288,10 +287,10 @@ There are now **two separate environments**:
 | Environment | Purpose | Commands |
 |---|---|---|
 | Project `.venv` and `uv.lock` | Your editor, build tools, and tests against the exported SDK | `uv sync`, `uv run pytest` |
-| TrafficDeck-managed runtime | Enrolled decoders loaded by the Python host | `trafficdeck decoders add`, `trafficdeck decoders sync` |
+| TrafficDeck-managed runtime | Enrolled decoders loaded by the Python host | `trafficdeck decoders install --editable .` |
 
 TrafficDeck does not run the project `.venv` or adopt its lockfile. It supplies its exact
-runtime SDK wheel within your declared compatibility range. Enrolled packages in one
+runtime SDK within your declared compatibility range. Enrolled packages in one
 host share dependencies, so incompatible package requirements cannot run together there.
 
 For editable source changes, restart the running decoder host to load the changed code:
@@ -302,7 +301,13 @@ trafficdeck decoders restart
 
 `reload` discovers additions; it is not enough for changed code or helper modules. If you
 add or change dependencies, update `pyproject.toml`, run `uv sync` and the local tests,
-then run `trafficdeck decoders sync` to prepare and activate the runtime dependencies.
+then remove and reinstall the distribution (removal leaves your checkout intact):
+
+```sh
+trafficdeck decoders remove demo-decoder
+trafficdeck decoders install --editable .
+```
+
 A decoder-host restart does not restart the whole gateway.
 
 ## 5. Optionally test a capture

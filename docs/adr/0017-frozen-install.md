@@ -5,6 +5,8 @@ Status: accepted — wheel/install versioning (§1) and dev home isolation (§3)
 `+g<commit>` build metadata and the repo tracks an explicit `VERSION`, and dev builds default
 `TRAFFIC_DECK_HOME` to `<checkout>/.traffic-deck` instead of sharing `~/.traffic-deck`).
 
+> **Partially superseded by [0020](0020-transactional-decoder-management.md)** — §§1–3 for external decoder environments and concurrent Gateways: the installer provisions only the bundled host, not user packages, and ports alone do not isolate Gateways.
+
 ## Context
 
 TrafficDeck runs from its checkout, and that is fine until the tool is relied on while it is

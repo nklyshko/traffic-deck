@@ -88,6 +88,14 @@ _Avoid_: Decoder, dissector
 A protocol-specific framer that turns a **Connection**'s TCP byte stream or WebSocket payloads into **Messages**.
 _Avoid_: Custom decoder, decoder module, plugin
 
+**Decoder Distribution**:
+An external package installed, updated or removed as a unit. Its normalized package name identifies the distribution, which can provide several **Decoder Registrations**.
+_Avoid_: Decoder ID, plugin
+
+**Decoder Environment**:
+The shared set of **Decoder Distributions** and dependencies selected together for a **Gateway**.
+_Avoid_: Per-decoder runtime
+
 **Decoder Registration**:
 A named **Protocol Decoder** for one carrier, identified by its name and transport together. Registrations with the same name on TCP and WebSocket are distinct even when they share an implementation.
 _Avoid_: Entry-point name as registration identity

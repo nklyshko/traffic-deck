@@ -6,6 +6,8 @@ declarative matching and the remote-host client needed by the capture pipelines.
 
 > _Amends [0017](0017-frozen-install.md) §1 (which stamped every first-party wheel as `0.0.0+g<sha>`) and §3 (which kept `~/.traffic-deck` shared between dev and installed builds): external decoder packages declare semantic version ranges against `trafficdeck-decoder-sdk`, so first-party wheels keep their semantic base version with `+g<commit>` build metadata and the repo tracks an explicit `VERSION`; dev builds default `TRAFFIC_DECK_HOME` to `<checkout>/.traffic-deck` (untracked) so dev and installed builds do not share declarations or mutable state._
 
+> **Partially superseded by [0020](0020-transactional-decoder-management.md)** — external package configuration, standalone discovery, registration overrides, version-specific environments and activation (§§6.4–6.5 and related notes).
+
 ## Context
 
 A protocol decoder today is a Go package under `gateway/decoders/<name>/`, blank-imported in

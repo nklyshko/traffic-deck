@@ -79,20 +79,20 @@ Wireshark's ChmodBPF helper.
 `make install` again; `make build && ./trafficdeck` stays the dev build of its own worktree.
 
 - It refuses uncommitted changes; `ALLOW_DIRTY=1` installs them and records that it did.
-  A dirty build's [decoder environment](docs/decoders.md) is disposable. Give it a separate
-  `TRAFFIC_DECK_HOME` if you also sync decoders with another build, even a clean one.
 - `VIEWER=web` makes bare `trafficdeck` open the web viewer; reinstalls keep the choice.
 - `PREFIX`, `BINDIR` and `COMPONENTS` narrow where and what. To uninstall, delete the prefix and
   the link.
 - On macOS, after `make install-pktap`, `trafficdeck pktap` starts the per-process Chrome source
   (it asks for sudo).
 - The install brings its own Python, and every Frida version Android captures can use.
-- After installation, it syncs protocol decoders for the new runtime without restarting running
-  gateways. Sync may download dependencies. A failure leaves the application installed and prints
-  a warning with the command to retry.
+- The installer provisions the built-in decoder host, not external packages. With the Gateway
+  running, use `trafficdeck decoders list` and, if needed, `trafficdeck decoders prepare` to
+  rebuild for a changed runtime without advancing Git revisions. Install only trusted code:
+  even update previews can run build scripts. [Protocol decoders](docs/decoders.md) covers
+  installation, recovery and manual migration from `decoders.toml` and standalone files.
 - Installed copies use `~/.traffic-deck` and dev builds use an untracked `<checkout>/.traffic-deck`
-  (and `<checkout>/data`), so dev and installed state stay isolated. Running both at once still
-  needs a different `GATEWAY_ADDR` and `MCP_PORT` on one of them. Going back to an older install
+  (and `<checkout>/data`), so dev and installed state stay isolated. Only one Gateway can own a home.
+  Running both at once also needs a different `GATEWAY_ADDR` and `MCP_PORT` on one of them. Going back to an older install
   after a newer one has migrated your data isn't supported. See [ADR-0017](docs/adr/0017-frozen-install.md).
 
 ## Quick start
