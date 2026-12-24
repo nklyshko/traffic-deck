@@ -22,7 +22,6 @@ import (
 
 // Control implements trafficv1.ControlServiceServer — annotations, session export, and
 // capture control (StartCapture/StopCapture), which it dispatches to the source manager.
-// ReDecode is still unwired and falls through to the Unimplemented base.
 type Control struct {
 	trafficv1.UnimplementedControlServiceServer
 	st          *store.Store
@@ -250,6 +249,11 @@ func (c *Control) StartCapture(ctx context.Context, req *trafficv1.StartCaptureR
 	if req.GetSource() == "" {
 		return nil, status.Error(codes.InvalidArgument, "start capture: source is required")
 	}
+	release, err := beginActivity(c.decoderHost)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	sid, err := c.sources.StartCapture(ctx, req.GetSource(), req.GetLabel(), req.GetParams())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "start capture: %v", err)
@@ -438,6 +442,11 @@ func (c *Control) ImportCapture(ctx context.Context, req *trafficv1.ImportCaptur
 	if req.GetPcapPath() == "" {
 		return nil, status.Error(codes.InvalidArgument, "import capture: pcap_path is required")
 	}
+	release, err := beginActivity(c.decoderHost)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	res, err := importer.Import(ctx, c.st, c.obj, importer.Options{
 		PcapPath:   req.GetPcapPath(),
 		KeylogPath: req.GetKeylogPath(),
@@ -517,4 +526,21 @@ func (c *Control) ListGroups(ctx context.Context, _ *trafficv1.ListGroupsRequest
 func (c *Control) SetGroups(ctx context.Context, req *trafficv1.SetGroupsRequest) (*trafficv1.Empty, error) {
 	err := c.st.SetGroups(ctx, req.GetSessionId(), req.GetRecordIds(), req.GetAddGroupIds(), req.GetRemoveGroupIds())
 	return empty, ctrlErr("set groups", err)
+}
+
+func beginActivity(host *supervisor.DecoderHost) (func(), error) {
+	release, err := host.BeginActivity()
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return release, nil
+}
+
+func (c *Control) ReDecode(req *trafficv1.ReDecodeRequest, stream grpc.ServerStreamingServer[trafficv1.DecodeProgress]) error {
+	release, err := beginActivity(c.decoderHost)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.UnimplementedControlServiceServer.ReDecode(req, stream)
 }

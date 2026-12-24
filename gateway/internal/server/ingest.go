@@ -25,6 +25,7 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/importer"
 	"github.com/nklyshko/traffic-deck/gateway/internal/objstore"
 	"github.com/nklyshko/traffic-deck/gateway/internal/store"
+	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 )
 
 const maxChunkBytes = 1 << 20 // advertised upload chunk size
@@ -65,6 +66,7 @@ type Ingest struct {
 	liveDecode    bool // when false, streaming uploads are archived and decoded only on close
 	verifyTimeout time.Duration
 
+	decoderHost        *supervisor.DecoderHost
 	stopCapture        func(context.Context, string) error
 	beforePassiveStart func(string)
 }
@@ -135,11 +137,12 @@ type packetRecording struct {
 }
 
 type captureSession struct {
-	id        string
-	mu        sync.Mutex
-	phase     capturePhase
-	lookingUp bool
-	live      *liveSession
+	releaseActivity func()
+	id              string
+	mu              sync.Mutex
+	phase           capturePhase
+	lookingUp       bool
+	live            *liveSession
 	// Recv never holds op: an idle producer must not delay administrative close.
 	op       sync.Mutex
 	packets  *packetRecording
@@ -165,17 +168,23 @@ func (i *Ingest) openCapture(ctx context.Context, b *trafficv1.CaptureBegin) (*c
 	default:
 		return nil, status.Error(codes.InvalidArgument, "CaptureBegin requires PCAP or FLOWS")
 	}
+	release, err := beginActivity(i.decoderHost)
+	if err != nil {
+		return nil, err
+	}
 	sid := uuid.NewString()
 	s, ok := i.hub.reserve(sid)
 	if !ok {
+		release()
 		return nil, errFinalizing
 	}
 	if err := i.createSession(ctx, sid, b.GetLabel(), b.GetSource(), b.GetMetadata()); err != nil {
 		i.hub.remove(s)
+		release()
 		return nil, err
 	}
+	s.releaseActivity = release
 	var ls *liveSession
-	var err error
 	if flows {
 		if i.beforePassiveStart != nil {
 			i.beforePassiveStart(sid)
@@ -479,6 +488,11 @@ func (i *Ingest) ForceCloseSession(ctx context.Context, req *trafficv1.CloseSess
 }
 
 func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.SessionSummary, error) {
+	release, err := beginActivity(i.decoderHost)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	s, recovery := i.hub.reserve(sid)
 	s.mu.Lock()
 	if s.phase == finished {
@@ -493,7 +507,7 @@ func (i *Ingest) finalizeSession(ctx context.Context, sid string) (*trafficv1.Se
 	s.mu.Unlock()
 	// A lookup reserves only the administrative slot. The stream or a failing
 	// worker can still take responsibility if the caller stalls or goes away.
-	err := i.requireOpenSession(ctx, sid)
+	err = i.requireOpenSession(ctx, sid)
 	if ctx.Err() != nil {
 		err = status.FromContextError(ctx.Err()).Err()
 	}
@@ -602,6 +616,10 @@ func (i *Ingest) complete(s *captureSession) {
 	s.pushed = nil
 	s.mu.Unlock()
 	i.hub.remove(s)
+	// Force-close and worker failures may outlive the producer RPC.
+	if s.releaseActivity != nil {
+		s.releaseActivity()
+	}
 	close(s.done)
 }
 

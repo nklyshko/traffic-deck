@@ -12,6 +12,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/nklyshko/traffic-deck/gateway/internal/admin"
+	"github.com/nklyshko/traffic-deck/gateway/internal/decoderworkspace"
 	"io"
 	"log"
 	"net"
@@ -21,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -240,11 +243,27 @@ func startMCP(cfg config.Config, services *supervisor.Services) {
 	}
 }
 
+func ownHome() (func(*supervisor.DecoderHost), func(), func()) {
+	var current atomic.Pointer[decoderworkspace.Manager]
+	stop, unlock, err := admin.Listen(config.Home(), func() admin.Handler {
+		if m := current.Load(); m != nil {
+			return m
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatalf("Gateway ownership: %v", err)
+	}
+	return func(h *supervisor.DecoderHost) { current.Store(decoderworkspace.NewManager(h.Workspace(), h)) }, stop, unlock
+}
+
 func serve() {
 	ctx := context.Background()
 	cfg := config.Load()
 	logging.Setup(cfg) // tee logs to stderr + a rolling file (default on)
 	configureFingerprints(cfg)
+	ready, stop, unlock := ownHome()
+	defer unlock()
 	obj, st := openDeps(ctx, cfg)
 	defer st.Close()
 
@@ -255,6 +274,8 @@ func serve() {
 	s := newGRPCServer()
 	decoderHost := startDecoderHost(ctx)
 	defer decoderHost.Close()
+	ready(decoderHost)
+	defer stop()
 	sources, services := server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
 	startMCP(cfg, services)
 	// Reap spawned capture-source and service processes (and their groups) on shutdown, so a
@@ -341,6 +362,7 @@ func runFused() {
 	var services *supervisor.Services
 	var stClose func()
 	var decoderHost *supervisor.DecoderHost
+	var stopAdmin func()
 	if lis, err := net.Listen("tcp", cfg.GatewayAddr); err != nil {
 		if v == nil {
 			// Nothing to attach and nothing to tear down: the running gateway already
@@ -350,10 +372,14 @@ func runFused() {
 		}
 		log.Printf("gateway address %s already in use — attaching the viewer to the running gateway", cfg.GatewayAddr)
 	} else {
+		ready, stop, unlock := ownHome()
+		defer unlock()
+		stopAdmin = stop
 		obj, st := openDeps(ctx, cfg)
 		stClose = st.Close
 		s = newGRPCServer()
 		decoderHost = startDecoderHost(ctx)
+		ready(decoderHost)
 		sources, services = server.Register(s, st, obj, cfg.TsharkPath, cfg.GatewayAddr, cfg.LiveDecode, cfg.TsharkVerify, cfg.UpdateCheck, decoderHost)
 		startMCP(cfg, services)
 		go func() { _ = s.Serve(lis) }()
@@ -401,6 +427,9 @@ func runFused() {
 		}
 	}
 
+	// Restore default signal handling so a second Ctrl-C/SIGTERM escapes a wedged teardown.
+	signal.Reset(shutdownSignals...)
+
 	// The teardown is narrated and bounded: the terminal is ours again but nothing here used to print, so a
 	// slow teardown looked identical to a hang.
 	deadline := time.Now().Add(shutdownTimeout)
@@ -421,18 +450,34 @@ func runFused() {
 			deadline = time.Now().Add(gracefulStopTimeout)
 		}
 	}
+	var closeHost func()
 	if decoderHost != nil {
-		shutdownStep("stopping decoder host", deadline, decoderHost.Close)
+		closeHost = decoderHost.Close
 	}
-	if stClose != nil {
-		shutdownStep("closing the store", deadline, stClose)
-	}
+	teardownFused(deadline, stopAdmin, closeHost, stClose)
 	log.Printf("shutdown complete")
 	if runErr != nil {
 		if ee, ok := runErr.(*exec.ExitError); ok {
 			os.Exit(ee.ExitCode())
 		}
 		log.Fatalf("run viewer: %v", runErr)
+	}
+}
+
+// Draining an accepted admin mutation can outlast the ordinary shutdown budget,
+// so host and store teardown always get a fresh window after stopAdmin returns.
+func teardownFused(deadline time.Time, stopAdmin, closeHost, closeStore func()) {
+	if stopAdmin != nil {
+		shutdownStep("draining decoder admin operations", time.Now().Add(11*time.Minute), stopAdmin)
+		if time.Until(deadline) < gracefulStopTimeout {
+			deadline = time.Now().Add(gracefulStopTimeout)
+		}
+	}
+	if closeHost != nil {
+		shutdownStep("stopping decoder host", deadline, closeHost)
+	}
+	if closeStore != nil {
+		shutdownStep("closing the store", deadline, closeStore)
 	}
 }
 
@@ -608,6 +653,11 @@ func runImportCapture(ctx context.Context, cfg config.Config, opts importer.Opti
 	obj, st := openDeps(ctx, cfg)
 	defer st.Close()
 
+	release, err := supervisor.BeginDecode()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	decoderHost := startDecoderHost(ctx)
 	defer closeHostOnCancel(ctx, decoderHost)()
 	if err := ctx.Err(); err != nil {

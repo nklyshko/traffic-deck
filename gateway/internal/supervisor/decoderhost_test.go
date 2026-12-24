@@ -328,144 +328,120 @@ func TestDecoderHostCrashLoopBackoffPruningAndGiveUpLog(t *testing.T) {
 	t.Fatalf("host did not give up after 5 exits: status=%q logs=%q", state.Status, logs.String())
 }
 
-func TestDecoderHostListReportsUnavailableWorkspaceSeparatelyFromRunningHost(t *testing.T) {
+func TestDecoderHostReloadRejectsActivateAndBusyExclusion(t *testing.T) {
 	host := helperHost(t)
 	ctx := context.Background()
 
-	home := t.TempDir()
-	prefix := t.TempDir()
-	const ver = "1.2.3"
-	const envID = "0123456789abcdef0123456789abcdef"
-
-	envRoot := filepath.Join(home, "decoder-env", ver)
-	pyPath := filepath.Join(envRoot, "envs", envID, ".venv", "bin", "python")
-	if err := os.MkdirAll(filepath.Dir(pyPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(pyPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
+	if _, err := host.Reload(ctx, &trafficv1.ReloadDecodersRequest{Activate: true}); err == nil || !strings.Contains(err.Error(), "private admin service") {
+		t.Fatalf("expected private admin rejection, got %v", err)
 	}
 
-	ws := decoderworkspace.New(home, "", prefix, ver)
-	if err := os.WriteFile(filepath.Join(home, "decoders.toml"), []byte("packages = [\"demo\"]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// First select without active.toml to get the exact DesiredHash for this config.
-	initial, err := ws.Select(ctx)
+	release, err := host.BeginMutation()
 	if err != nil {
-		t.Fatalf("initial Select: %v", err)
-	}
-	activeTOML := "env_id = \"" + envID + "\"\n" +
-		"trafficdeck_version = \"" + ver + "\"\n" +
-		"desired_hash = \"" + initial.DesiredHash + "\"\n"
-	if err := os.WriteFile(filepath.Join(envRoot, "active.toml"), []byte(activeTOML), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := host.Reload(ctx, &trafficv1.ReloadDecodersRequest{}); err == nil || !strings.Contains(err.Error(), "decoder busy") {
+		release()
+		t.Fatalf("expected busy rejection during mutation, got %v", err)
+	}
+	if _, err := host.BeginActivity(); err == nil || !strings.Contains(err.Error(), "decoder busy") {
+		release()
+		t.Fatalf("expected busy rejection for activity during mutation, got %v", err)
+	}
+	release()
 
-	t.Setenv("TRAFFICDECK_SERVICE_DECODERS", "")
-	host.mu.Lock()
-	host.workspace = ws
-	host.launch.EnvID = envID
-	host.launch.Version = ver
-	host.last.Status = string(decoderworkspace.StatusReady)
-	host.mu.Unlock()
-
-	state, err := host.List(ctx)
+	releaseAct, err := host.BeginActivity()
 	if err != nil {
-		t.Fatalf("List while healthy: %v", err)
-	}
-	if !state.Running || state.Status != string(decoderworkspace.StatusReady) {
-		t.Fatalf("healthy state = running:%v status:%q, want running:true status:ready", state.Running, state.Status)
-	}
-
-	if err := os.Remove(pyPath); err != nil {
 		t.Fatal(err)
 	}
-	state, err = host.List(ctx)
-	if err != nil {
-		t.Fatalf("List after python removed: %v", err)
+	if _, err := host.BeginMutation(); err == nil || !strings.Contains(err.Error(), "decoder busy") {
+		releaseAct()
+		t.Fatalf("expected busy rejection for mutation during activity, got %v", err)
 	}
-	if !state.Running {
-		t.Fatal("running host was reported stopped when only the on-disk environment vanished")
-	}
-	if state.Status == string(decoderworkspace.StatusReady) || !strings.Contains(state.Status, "unavailable") {
-		t.Fatalf("List hid workspace unavailability: status=%q", state.Status)
-	}
-
-	// When the host itself also has a non-ready status, both host and environment notices survive.
-	host.mu.Lock()
-	host.last.Running = false
-	host.last.Status = "host unavailable; restarting in 2s"
-	host.mu.Unlock()
-	state, err = host.List(ctx)
-	if err != nil {
-		t.Fatalf("List with host failure and missing env: %v", err)
-	}
-	if state.Running {
-		t.Fatal("stopped host reported running")
-	}
-	if !strings.Contains(state.Status, "host unavailable; restarting in 2s") || !strings.Contains(state.Status, "selected decoder environment unavailable") {
-		t.Fatalf("List dropped host or workspace notice: status=%q", state.Status)
-	}
+	releaseAct()
 }
 
-func TestDecoderHostReloadPreservesStaleTransportsAlongsideWorkspaceNotice(t *testing.T) {
+func TestDecoderHostActivateRollbackAndDoubleFailure(t *testing.T) {
 	host := helperHost(t)
 	ctx := context.Background()
+	t.Setenv("TRAFFICDECK_SERVICE_DECODERS", "")
 
-	home := t.TempDir()
-	prefix := t.TempDir()
-	const ver = "1.2.3"
-	if err := os.WriteFile(filepath.Join(home, "decoders.toml"), []byte("packages = [\"demo\"]\n"), 0o600); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	t.Setenv("TRAFFICDECK_SERVICE_DECODERS", "")
+	goodLaunch := decoderworkspace.Launch{
+		Version:  host.launch.Version,
+		EnvID:    "11111111-1111-1111-1111-111111111111",
+		Status:   decoderworkspace.StatusReady,
+		Argv:     []string{exe, "-test.run=^TestDecoderHostHelperProcess$"},
+		Expected: []string{"helper/TCP"},
+	}
 	host.mu.Lock()
-	host.workspace = decoderworkspace.New(home, "", prefix, ver)
-	host.launch.Version = ver
+	host.launch = goodLaunch
 	host.mu.Unlock()
 
-	// Unsynced config triggers StatusSyncRequired while Reload reports stale helper/TCP & helper/WS.
-	state, err := host.Reload(ctx, &trafficv1.ReloadDecodersRequest{})
-	if err != nil {
-		t.Fatalf("Reload: %v", err)
+	// Candidate fails readiness (mismatched expected registrations); previous host restores.
+	badExpected := goodLaunch
+	badExpected.EnvID = "22222222-2222-2222-2222-222222222222"
+	badExpected.Expected = []string{"missing/TCP"}
+	published := false
+	err = host.Activate(ctx, badExpected, func() error {
+		published = true
+		return nil
+	})
+	if err == nil || published {
+		t.Fatalf("expected readiness failure without publish: err=%v published=%v", err, published)
 	}
-	for _, want := range []string{"helper/TCP", "helper/WS", "trafficdeck decoders sync"} {
-		if !strings.Contains(state.Status, want) {
-			t.Fatalf("status=%q missing %q", state.Status, want)
-		}
-	}
-
-	// Prepare a newer active environment for a different EnvID and ensure List still preserves both signals.
-	const newEnvID = "fedcba9876543210fedcba9876543210"
-	envRoot := filepath.Join(home, "decoder-env", ver)
-	pyPath := filepath.Join(envRoot, "envs", newEnvID, ".venv", "bin", "python")
-	if err := os.MkdirAll(filepath.Dir(pyPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(pyPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	initial, err := host.workspace.Select(ctx)
-	if err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-	activeTOML := "env_id = \"" + newEnvID + "\"\n" +
-		"trafficdeck_version = \"" + ver + "\"\n" +
-		"desired_hash = \"" + initial.DesiredHash + "\"\n"
-	if err := os.WriteFile(filepath.Join(envRoot, "active.toml"), []byte(activeTOML), 0o600); err != nil {
-		t.Fatal(err)
+	state, _ := host.List(ctx)
+	if !state.Running || host.ActiveEnvID() != goodLaunch.EnvID {
+		t.Fatalf("previous host was not restored: running=%v env=%q status=%q", state.Running, host.ActiveEnvID(), state.Status)
 	}
 
-	state, err = host.List(ctx)
-	if err != nil {
-		t.Fatalf("List: %v", err)
+	// Candidate fails publication; previous host restores.
+	err = host.Activate(ctx, goodLaunch, func() error {
+		return io.ErrUnexpectedEOF
+	})
+	if err == nil || !strings.Contains(err.Error(), "publish decoder environment") {
+		t.Fatalf("expected publish error, got %v", err)
 	}
-	for _, want := range []string{"helper/TCP", "helper/WS", "newer decoder environment prepared"} {
-		if !strings.Contains(state.Status, want) {
-			t.Fatalf("status=%q missing %q", state.Status, want)
-		}
+	state, _ = host.List(ctx)
+	if !state.Running {
+		t.Fatalf("previous host was not restored after publish failure: %+v", state)
+	}
+
+	// Candidate times out on a short mutation ctx; rollback uses an independent budget and restores previous host.
+	slowScript := filepath.Join(t.TempDir(), "slow-host.sh")
+	if err := os.WriteFile(slowScript, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	slowCandidate := goodLaunch
+	slowCandidate.EnvID = "33333333-3333-3333-3333-333333333333"
+	slowCandidate.Argv = []string{slowScript}
+	shortCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	err = host.Activate(shortCtx, slowCandidate, func() error { return nil })
+	if err == nil {
+		t.Fatal("expected timeout error from slow candidate")
+	}
+	state, _ = host.List(ctx)
+	if !state.Running || host.ActiveEnvID() != goodLaunch.EnvID {
+		t.Fatalf("previous host was not restored after candidate deadline expiry: running=%v env=%q status=%q", state.Running, host.ActiveEnvID(), state.Status)
+	}
+
+	// Both candidate and rollback fail: report both errors and keep host cleanly stopped.
+	host.mu.Lock()
+	host.launch.Argv = []string{"/nonexistent-previous-python"}
+	host.mu.Unlock()
+	badCandidate := goodLaunch
+	badCandidate.Argv = []string{"/nonexistent-candidate-python"}
+	err = host.Activate(ctx, badCandidate, func() error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "nonexistent-candidate-python") || !strings.Contains(err.Error(), "restore previous decoder host") {
+		t.Fatalf("expected both candidate and rollback errors, got %v", err)
+	}
+	state, _ = host.List(ctx)
+	if state.Running || !strings.Contains(state.Status, "restore previous decoder host") {
+		t.Fatalf("unexpected state after failed rollback: %+v", state)
 	}
 }
 

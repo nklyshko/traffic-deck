@@ -18,10 +18,9 @@ import (
 	"time"
 
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
-	"github.com/nklyshko/traffic-deck/gateway/internal/decoderworkspace"
+	"github.com/nklyshko/traffic-deck/gateway/internal/admin"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeDecoderControlServer struct {
@@ -35,55 +34,6 @@ func (f *fakeDecoderControlServer) ListDecoders(context.Context, *trafficv1.Empt
 
 func (f *fakeDecoderControlServer) ReloadDecoders(context.Context, *trafficv1.ReloadDecodersRequest) (*trafficv1.DecoderList, error) {
 	return f.list, nil
-}
-
-func TestListDecodersFallbackRestrictedToGatewayUnavailability(t *testing.T) {
-	local := decoderworkspace.Launch{Status: decoderworkspace.StatusBuiltin, Version: "0.4.0"}
-
-	for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded} {
-		t.Run("fallback/"+code.String(), func(t *testing.T) {
-			out, launch, err := listDecoders(
-				context.Background(),
-				func(context.Context) (*trafficv1.DecoderList, error) {
-					return nil, status.Error(code, "gateway down")
-				},
-				func(context.Context) (decoderworkspace.Launch, error) {
-					return local, nil
-				},
-			)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if out != nil {
-				t.Fatalf("expected nil remote DecoderList on fallback, got %v", out)
-			}
-			if launch.Status != local.Status || launch.Version != local.Version {
-				t.Fatalf("launch=%+v want %+v", launch, local)
-			}
-		})
-	}
-
-	for _, code := range []codes.Code{codes.ResourceExhausted, codes.FailedPrecondition, codes.Internal} {
-		t.Run("propagate/"+code.String(), func(t *testing.T) {
-			calledLocal := false
-			_, _, err := listDecoders(
-				context.Background(),
-				func(context.Context) (*trafficv1.DecoderList, error) {
-					return nil, status.Error(code, "rpc failure")
-				},
-				func(context.Context) (decoderworkspace.Launch, error) {
-					calledLocal = true
-					return local, nil
-				},
-			)
-			if status.Code(err) != code {
-				t.Fatalf("err code=%v want %v (err=%v)", status.Code(err), code, err)
-			}
-			if calledLocal {
-				t.Fatal("local workspace fallback must not mask non-availability RPC errors")
-			}
-		})
-	}
 }
 
 func TestDecoderControlReceivesMaxSizedRegistry(t *testing.T) {
@@ -268,9 +218,7 @@ func TestCLIDecoderHelper(t *testing.T) {
 	case "decoders-test":
 		runDecoders([]string{"test", "--pcap", os.Getenv("TD_CLI_PCAP")})
 		os.Exit(0)
-	case "decoders-add":
-		runDecoders([]string{"add", os.Getenv("TD_CLI_ADD_SPEC")})
-		os.Exit(0)
+
 	}
 }
 
@@ -414,34 +362,128 @@ func TestInterruptingCLIDecodingReapsDetachedHost(t *testing.T) {
 	}
 }
 
-func TestCLIDecodersAddSanitizesInvalidURLError(t *testing.T) {
-	exe, err := os.Executable()
+func TestDecoderManagementArguments(t *testing.T) {
+	abs, err := filepath.Abs("checkout")
 	if err != nil {
 		t.Fatal(err)
 	}
-	home := filepath.Join(t.TempDir(), "home")
-	const spec = "demo @ https://example.org:badport/demo.whl?api_key=SECRET"
-	cmd := exec.Command(exe, "-test.run=^TestCLIDecoderHelper$")
-	cmd.Env = append(os.Environ(),
-		"TD_CLI_HELPER_MODE=decoders-add",
-		"TD_CLI_ADD_SPEC="+spec,
-		"TRAFFIC_DECK_HOME="+home,
-	)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("decoders add unexpectedly succeeded:\n%s", out)
-	}
-	text := string(out)
-	for _, secret := range []string{"SECRET", "api_key"} {
-		if strings.Contains(text, secret) {
-			t.Fatalf("CLI output leaked %q:\n%s", secret, text)
+	for _, tc := range []struct {
+		args    string
+		action  string
+		install *trafficv1.InstallDecoderRequest
+		preview *trafficv1.PreviewUpdateRequest
+		remove  *trafficv1.RemoveDecoderRequest
+	}{
+		{args: "install --editable checkout", action: "install", install: &trafficv1.InstallDecoderRequest{Editable: true, Source: abs}},
+		{args: "install https://example.org/demo --branch main --subdirectory pkg", action: "install", install: &trafficv1.InstallDecoderRequest{Source: "https://example.org/demo", Branch: "main", Subdirectory: "pkg"}},
+		{args: "install --tag tip ssh://git@example.org/demo", action: "install", install: &trafficv1.InstallDecoderRequest{Source: "ssh://git@example.org/demo", Tag: "tip"}},
+		{args: "install git@example.org:team/demo.git --branch main", action: "install", install: &trafficv1.InstallDecoderRequest{Source: "git@example.org:team/demo.git", Branch: "main"}},
+		{args: "install https://example.org/demo --rev aabbcc", action: "install", install: &trafficv1.InstallDecoderRequest{Source: "https://example.org/demo", Rev: "aabbcc"}},
+		{args: "update demo", action: "update", preview: &trafficv1.PreviewUpdateRequest{Name: "demo"}},
+		{args: "update --all", action: "update", preview: &trafficv1.PreviewUpdateRequest{All: true}},
+		{args: "remove demo", action: "remove", remove: &trafficv1.RemoveDecoderRequest{Name: "demo"}},
+		{args: "prepare", action: "prepare"},
+		{args: "list", action: "list"},
+	} {
+		got, err := parseManagement(strings.Fields(tc.args))
+		if err != nil || got.yes || got.action != tc.action ||
+			!proto.Equal(got.install, tc.install) ||
+			!proto.Equal(got.preview, tc.preview) ||
+			!proto.Equal(got.remove, tc.remove) {
+			t.Errorf("%s: got %+v, err=%v", tc.args, got, err)
 		}
 	}
-	if !strings.Contains(text, `package "demo"`) || !strings.Contains(text, "invalid URL in package specification") {
-		t.Fatalf("CLI output missing sanitized package/URL context:\n%s", text)
+	for _, args := range []string{"install", "install URL --tag a --branch b", "install URL --rev=", "install --editable checkout --subdirectory pkg", "install --editable checkout --rev a", "install URL --no-activate", "remove", "remove a b", "update", "update a --all", "update a b", "prepare a", "list a", "add URL", "sync"} {
+		if _, err := parseManagement(strings.Fields(args)); err == nil {
+			t.Errorf("accepted %s", args)
+		}
 	}
-	if _, statErr := os.Stat(filepath.Join(home, "decoders.toml")); !os.IsNotExist(statErr) {
-		t.Fatalf("rejected decoders add created decoders.toml: %v", statErr)
+}
+
+type mockAdminHandler struct {
+	calls chan string
+}
+
+func (m mockAdminHandler) Inspect(context.Context, *trafficv1.InspectDecodersRequest) (*trafficv1.DecoderEnvironmentState, error) {
+	m.calls <- "inspect"
+	return &trafficv1.DecoderEnvironmentState{Status: "builtin"}, nil
+}
+func (m mockAdminHandler) Install(context.Context, *trafficv1.InstallDecoderRequest) (*trafficv1.DecoderMutationResult, error) {
+	m.calls <- "install"
+	return &trafficv1.DecoderMutationResult{Changed: true, Summary: "committed"}, nil
+}
+func (m mockAdminHandler) Remove(_ context.Context, r *trafficv1.RemoveDecoderRequest) (*trafficv1.DecoderMutationResult, error) {
+	m.calls <- "remove:" + r.GetName()
+	return &trafficv1.DecoderMutationResult{Changed: true, Summary: "committed"}, nil
+}
+func (m mockAdminHandler) PreviewUpdate(_ context.Context, r *trafficv1.PreviewUpdateRequest) (*trafficv1.UpdatePreview, error) {
+	if r.GetAll() {
+		m.calls <- "preview:--all"
+		return &trafficv1.UpdatePreview{Changed: true, PreviewId: "opaque", Summary: "diff"}, nil
+	}
+	m.calls <- "preview:" + r.GetName()
+	if r.GetName() == "current" {
+		return &trafficv1.UpdatePreview{Changed: false, Summary: "unchanged"}, nil
+	}
+	return &trafficv1.UpdatePreview{Changed: true, PreviewId: "opaque", Summary: "diff"}, nil
+}
+func (m mockAdminHandler) ApplyUpdate(_ context.Context, r *trafficv1.ApplyUpdateRequest) (*trafficv1.DecoderMutationResult, error) {
+	m.calls <- "apply:" + r.GetPreviewId()
+	return &trafficv1.DecoderMutationResult{Changed: true, Summary: "committed"}, nil
+}
+func (m mockAdminHandler) Prepare(context.Context, *trafficv1.PrepareDecodersRequest) (*trafficv1.DecoderMutationResult, error) {
+	m.calls <- "prepare"
+	return &trafficv1.DecoderMutationResult{Changed: true, Summary: "committed"}, nil
+}
+
+func TestDecoderConfirmation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TRAFFIC_DECK_HOME", home)
+	calls := make(chan string, 8)
+	handler := mockAdminHandler{calls: calls}
+	_, unlock, err := admin.Listen(home, func() admin.Handler { return handler })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, tc := range []struct {
+		args, input, output string
+		declined            bool
+		want                []string
+	}{
+		{"update demo", "n", "diff\nApply", true, []string{"preview:demo"}},
+		{"update demo", "yes\n", "diff\nApply", false, []string{"preview:demo", "apply:opaque"}},
+		{"update --all --yes", "", "diff\ncommitted", false, []string{"preview:--all", "apply:opaque"}},
+		{"update current", "", "unchanged", false, []string{"preview:current"}},
+		{"remove demo", "", "Remove distribution", true, nil},
+		{"remove demo", "Y", "committed", false, []string{"remove:demo"}},
+		{"remove --yes demo", "", "committed", false, []string{"remove:demo"}},
+	} {
+		var out bytes.Buffer
+		err := manageDecoders(t.Context(), strings.Fields(tc.args), strings.NewReader(tc.input), &out)
+		if (err != nil) != tc.declined || !strings.Contains(out.String(), tc.output) {
+			t.Errorf("%s: %q, err=%v", tc.args, out.String(), err)
+		}
+		if len(calls) != len(tc.want) {
+			t.Fatalf("%s: %d calls want %d", tc.args, len(calls), len(tc.want))
+		}
+		for _, want := range tc.want {
+			if got := <-calls; got != want {
+				t.Errorf("%s: got %q want %q", tc.args, got, want)
+			}
+		}
+	}
+}
+
+func TestDecoderGatewayRequired(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "absent")
+	t.Setenv("TRAFFIC_DECK_HOME", home)
+	err := manageDecoders(t.Context(), []string{"install", "https://example.org:badport/demo?api_key=SECRET"}, strings.NewReader(""), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "start the Gateway") || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("offline command created home: %v", err)
 	}
 }
 

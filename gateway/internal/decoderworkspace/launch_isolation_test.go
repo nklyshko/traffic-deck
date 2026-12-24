@@ -28,7 +28,7 @@ func hostPythonFixture(t *testing.T) string {
 	pkg := filepath.Join(strings.TrimSpace(string(out)), "trafficdeck_decoders")
 	writeTestFile(t, filepath.Join(pkg, "__init__.py"), "", 0600)
 	writeTestFile(t, filepath.Join(pkg, "host.py"), `import json
-print(json.dumps({"api_version": 1, "diagnostics": [], "entry_point_packages": ["demo-decoder"], "origin": "selected"}))
+print(json.dumps({"api_version": 1, "diagnostics": [], "entry_point_packages": ["demo-decoder"], "decoders": [{"name":"demo", "transport":1}], "origin": "selected"}))
 `, 0600)
 	return python
 }
@@ -52,10 +52,12 @@ func TestSyncProbeAndManagedHostIgnorePythonPath(t *testing.T) {
 	writeTestFile(t, w.python(), pythonProxy(python), 0700)
 	t.Setenv("WORKSPACE_REAL_PYTHON", python)
 	t.Setenv("PYTHONPATH", shadowHostFixture(t))
-	writeTestFile(t, filepath.Join(w.home, "decoders.toml"), "packages = ['demo-decoder>=1']\n", 0600)
-	launch, err := w.Sync(context.Background(), false)
+	launch, err := w.builtinLaunch("dev", "")
 	if err != nil {
-		t.Fatalf("sync selected host: %v", err)
+		t.Fatal(err)
+	}
+	if err := w.probe(context.Background(), &launch, []string{"demo-decoder"}); err != nil {
+		t.Fatal(err)
 	}
 	selected, err := w.Select(context.Background())
 	if err != nil {

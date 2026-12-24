@@ -86,18 +86,14 @@ PY
 Decoders are trusted code. After reviewing and testing your implementation:
 
 ```sh
-trafficdeck decoders add --editable .
+trafficdeck decoders install --editable .
 trafficdeck decoders list
 ```
 
-Enrollment prepares a separate TrafficDeck-managed environment and may activate a running
-host, interrupting its active decoder sessions. It does not use this project's `.venv`.
-The host supplies its exact compatible runtime SDK; the local SDK export and uv source override
-are development-only. Other runtime imports must be declared in `[project].dependencies`.
-
-After code changes, use `trafficdeck decoders restart`. After dependency changes, use
-`trafficdeck decoders sync`. Restart/activation interrupts active decoder sessions; retained
-bytes and completed messages remain. `reload` discovers additions, not changed imports.
+Start the Gateway before installation. The managed host uses its own SDK and environment,
+not this project's `.venv`. Declare imports in `[project].dependencies`. Stop active captures
+before changing packages. Restart the host after code edits (`trafficdeck decoders restart`);
+remove and install the editable package again after dependency changes.
 
 Native protocol handling precedes raw custom matching: HTTP connections cannot be claimed
 by broad hostname rules. WebSocket custom decoding happens after native upgrade/frame parsing.

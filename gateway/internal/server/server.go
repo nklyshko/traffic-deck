@@ -603,6 +603,7 @@ func Register(s *grpc.Server, st *store.Store, obj objstore.Store, tshark, gatew
 	services.StartAuto()
 	ingest := NewIngest(st, obj, tshark, hub, liveDecode, tsharkVerify)
 	ingest.stopCapture = sources.StopCapture
+	ingest.decoderHost = decoderHost
 	viewer := NewViewer(st, hub)
 	viewer.obj = obj
 	trafficv1.RegisterViewerServiceServer(s, viewer)

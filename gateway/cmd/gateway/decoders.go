@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,8 +11,11 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/nklyshko/traffic-deck/gateway/adminclient"
 	"github.com/nklyshko/traffic-deck/gateway/decoders"
 	trafficv1 "github.com/nklyshko/traffic-deck/gateway/gen/traffic/v1"
 	"github.com/nklyshko/traffic-deck/gateway/internal/config"
@@ -20,9 +24,7 @@ import (
 	"github.com/nklyshko/traffic-deck/gateway/internal/install"
 	"github.com/nklyshko/traffic-deck/gateway/internal/supervisor"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -50,6 +52,7 @@ func closeHostOnCancel(ctx context.Context, h *supervisor.DecoderHost) func() {
 		h.Close()
 	}
 }
+
 func workspace() *decoderworkspace.Workspace {
 	return decoderworkspace.New(config.Home(), install.Checkout(), install.Prefix(), install.Version())
 }
@@ -71,9 +74,10 @@ func runSDK(args []string) {
 	b, _ := json.MarshalIndent(result, "", "  ")
 	fmt.Println(string(b))
 }
+
 func runDecoders(args []string) {
 	if len(args) == 0 {
-		log.Fatal("usage: trafficdeck decoders init|list|add|sync|update|reload|restart|test")
+		log.Fatal("usage: trafficdeck decoders init|install|list|update|remove|prepare|reload|restart|test")
 	}
 	ctx := context.Background()
 	switch args[0] {
@@ -90,61 +94,10 @@ func runDecoders(args []string) {
 			log.Fatal(err)
 		}
 		printDecoderInit(result)
-	case "add":
-		fs := flag.NewFlagSet("decoders add", flag.ExitOnError)
-		editable := fs.Bool("editable", false, "install a local checkout editable")
-		noActivate := fs.Bool("no-activate", false, "prepare without restarting a running gateway's decoder host")
-		spec, ok := parsePositionalFlags(fs, args[1:])
-		if !ok {
-			log.Fatal("decoders add requires a package specification or editable path")
-		}
-		launch, err := workspace().Add(ctx, spec, *editable)
-		if err != nil {
+	case "install", "list", "update", "remove", "prepare":
+		if err := manageDecoders(ctx, args, os.Stdin, os.Stdout); err != nil && !errors.Is(err, flag.ErrHelp) {
 			log.Fatal(err)
 		}
-		if *noActivate {
-			b, _ := json.MarshalIndent(launch, "", "  ")
-			fmt.Println(string(b))
-		} else {
-			activateDecoders(ctx, launch)
-		}
-	case "sync", "update":
-		fs := flag.NewFlagSet("decoders "+args[0], flag.ExitOnError)
-		noActivate := fs.Bool("no-activate", false, "prepare without restarting a running gateway's decoder host")
-		_ = fs.Parse(args[1:])
-		if fs.NArg() != 0 {
-			log.Fatal("decoders sync/update accepts only --no-activate")
-		}
-		launch, err := workspace().Sync(ctx, args[0] == "update")
-		if err != nil {
-			log.Fatal(err)
-		}
-		if *noActivate {
-			b, _ := json.MarshalIndent(launch, "", "  ")
-			fmt.Println(string(b))
-		} else {
-			activateDecoders(ctx, launch)
-		}
-	case "list":
-		out, launch, err := listDecoders(ctx,
-			func(ctx context.Context) (*trafficv1.DecoderList, error) {
-				return decoderControl(ctx, func(ctx context.Context, c trafficv1.ControlServiceClient) (*trafficv1.DecoderList, error) {
-					return c.ListDecoders(ctx, &trafficv1.Empty{})
-				})
-			},
-			func(ctx context.Context) (decoderworkspace.Launch, error) {
-				return workspace().Select(ctx)
-			},
-		)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if out != nil {
-			printDecoderList(out)
-			return
-		}
-		b, _ := json.MarshalIndent(launch, "", "  ")
-		fmt.Println(string(b))
 	case "reload", "restart":
 		req := &trafficv1.ReloadDecodersRequest{Restart: args[0] == "restart"}
 		if req.Restart {
@@ -163,6 +116,7 @@ func runDecoders(args []string) {
 		log.Fatalf("unknown decoders command %q", args[0])
 	}
 }
+
 func printDecoderList(v *trafficv1.DecoderList) {
 	b, err := (protojson.MarshalOptions{Indent: "  ", UseProtoNames: true}).Marshal(v)
 	if err != nil {
@@ -170,31 +124,225 @@ func printDecoderList(v *trafficv1.DecoderList) {
 	}
 	fmt.Println(string(b))
 }
-func isGatewayUnavailable(err error) bool {
-	code := status.Code(err)
-	return code == codes.Unavailable || code == codes.DeadlineExceeded
+
+type managementCmd struct {
+	action  string
+	yes     bool
+	install *trafficv1.InstallDecoderRequest
+	remove  *trafficv1.RemoveDecoderRequest
+	preview *trafficv1.PreviewUpdateRequest
 }
-func listDecoders(
-	ctx context.Context,
-	query func(context.Context) (*trafficv1.DecoderList, error),
-	selectLocal func(context.Context) (decoderworkspace.Launch, error),
-) (*trafficv1.DecoderList, decoderworkspace.Launch, error) {
-	out, err := query(ctx)
-	if err == nil {
-		return out, decoderworkspace.Launch{}, nil
+
+func parseManagement(args []string) (managementCmd, error) {
+	cmd := managementCmd{action: args[0]}
+	fs := flag.NewFlagSet("decoders "+cmd.action, flag.ContinueOnError)
+	switch cmd.action {
+	case "install":
+		cmd.install = &trafficv1.InstallDecoderRequest{}
+		fs.BoolVar(&cmd.install.Editable, "editable", false, "install a local checkout editable")
+		fs.StringVar(&cmd.install.Branch, "branch", "", "Git branch")
+		fs.StringVar(&cmd.install.Tag, "tag", "", "Git tag")
+		fs.StringVar(&cmd.install.Rev, "rev", "", "exact Git commit SHA")
+		fs.StringVar(&cmd.install.Subdirectory, "subdirectory", "", "package directory in the repository")
+	case "update":
+		cmd.preview = &trafficv1.PreviewUpdateRequest{}
+		fs.BoolVar(&cmd.yes, "yes", false, "skip confirmation")
+		fs.BoolVar(&cmd.preview.All, "all", false, "preview all eligible distributions")
+	case "remove":
+		cmd.remove = &trafficv1.RemoveDecoderRequest{}
+		fs.BoolVar(&cmd.yes, "yes", false, "skip confirmation")
+	case "list", "prepare":
+	default:
+		return managementCmd{}, errors.New("unknown decoder management command")
 	}
-	if !isGatewayUnavailable(err) {
-		return nil, decoderworkspace.Launch{}, err
+	if err := fs.Parse(args[1:]); err != nil {
+		return managementCmd{}, err
 	}
-	launch, selectErr := selectLocal(ctx)
-	if selectErr != nil {
-		return nil, decoderworkspace.Launch{}, selectErr
+	var pos string
+	if fs.NArg() > 0 {
+		pos = fs.Arg(0)
+		if err := fs.Parse(fs.Args()[1:]); err != nil {
+			return managementCmd{}, err
+		}
+		if pos == "" || fs.NArg() != 0 {
+			return managementCmd{}, errors.New("expected a single non-empty argument")
+		}
 	}
-	return nil, launch, nil
+	switch cmd.action {
+	case "install":
+		if pos == "" {
+			return managementCmd{}, errors.New("install requires a Git URL or --editable PATH; only install trusted code")
+		}
+		cmd.install.Source = pos
+		refs := 0
+		var invalid bool
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name != "editable" && f.Name != "subdirectory" {
+				refs++
+			}
+			if f.Value.String() == "" {
+				invalid = true
+			}
+		})
+		if invalid || refs > 1 || (cmd.install.Editable && (refs != 0 || cmd.install.Subdirectory != "")) {
+			return managementCmd{}, errors.New("use install <url> [--branch NAME | --tag TAG | --rev SHA] [--subdirectory PATH] or install --editable PATH")
+		}
+		if cmd.install.Editable {
+			abs, err := filepath.Abs(pos)
+			if err != nil {
+				return managementCmd{}, err
+			}
+			cmd.install.Source = abs
+		}
+	case "remove":
+		if pos == "" {
+			return managementCmd{}, errors.New("remove requires a distribution name")
+		}
+		cmd.remove.Name = pos
+	case "update":
+		if cmd.preview.All == (pos != "") {
+			return managementCmd{}, errors.New("update requires either a distribution name or --all")
+		}
+		cmd.preview.Name = pos
+	default:
+		if pos != "" {
+			return managementCmd{}, fmt.Errorf("%s takes no arguments", cmd.action)
+		}
+	}
+	return cmd, nil
 }
+
+func formatEnvironmentState(s *trafficv1.DecoderEnvironmentState) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Environment (%s):\n", s.GetStatus())
+	b.WriteString("Installed distributions:")
+	if len(s.GetDistributions()) == 0 {
+		b.WriteString(" (none)")
+	}
+	for _, d := range s.GetDistributions() {
+		loc := d.GetLocation()
+		if d.GetSourceKind() == trafficv1.DecoderSourceKind_DECODER_SOURCE_KIND_EDITABLE {
+			loc = "editable: " + loc
+		} else {
+			switch {
+			case d.GetBranch() != "":
+				loc += " (branch " + d.GetBranch() + ")"
+			case d.GetTag() != "":
+				loc += " (tag " + d.GetTag() + ")"
+			case d.GetRev() != "":
+				loc += " (rev " + d.GetRev() + ")"
+			}
+			if d.GetSubdirectory() != "" {
+				loc += " [subdir " + d.GetSubdirectory() + "]"
+			}
+			if d.GetLockedRevision() != "" {
+				loc += " @ " + d.GetLockedRevision()
+			}
+		}
+		fmt.Fprintf(&b, "\n  %s %s %s", d.GetName(), d.GetVersion(), loc)
+	}
+	if rt := s.GetRuntime(); rt != nil {
+		fmt.Fprintf(&b, "\nRegistered decoders (%s):", rt.GetStatus())
+		if len(rt.GetDecoders()) == 0 {
+			b.WriteString(" (none)")
+		}
+		for _, d := range rt.GetDecoders() {
+			tr := d.GetTransport()
+			if tr == trafficv1.DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED {
+				tr = trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP
+			}
+			transport := strings.TrimPrefix(tr.String(), "DECODER_TRANSPORT_")
+			fmt.Fprintf(&b, "\n  %s [%s] %s", d.GetName(), transport, d.GetSource())
+		}
+		for _, d := range rt.GetDiagnostics() {
+			fmt.Fprintf(&b, "\n  diagnostic %s: %s", d.GetSource(), d.GetError())
+		}
+	}
+	for _, w := range s.GetLegacyWarnings() {
+		fmt.Fprintf(&b, "\nWarning: %s", w)
+	}
+	return b.String()
+}
+
+func manageDecoders(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	cmd, err := parseManagement(args)
+	if err != nil {
+		return err
+	}
+	confirm := func(prompt string) bool {
+		if cmd.yes {
+			return true
+		}
+		fmt.Fprintf(out, "%s [y/N] ", prompt)
+		scanner := bufio.NewScanner(in)
+		if !scanner.Scan() {
+			return false
+		}
+		answer := strings.ToLower(strings.TrimSpace(scanner.Text()))
+		return answer == "y" || answer == "yes"
+	}
+	client := adminclient.New(config.Home())
+	switch cmd.action {
+	case "list":
+		state, err := client.Inspect(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, formatEnvironmentState(state))
+		return err
+	case "install":
+		res, err := client.Install(ctx, cmd.install)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, res.GetSummary())
+		return err
+	case "remove":
+		if !confirm(fmt.Sprintf("Remove distribution %q?", cmd.remove.GetName())) {
+			return errors.New("removal not confirmed")
+		}
+		res, err := client.Remove(ctx, cmd.remove.GetName())
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, res.GetSummary())
+		return err
+	case "prepare":
+		res, err := client.Prepare(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, res.GetSummary())
+		return err
+	case "update":
+		prev, err := client.PreviewUpdate(ctx, cmd.preview)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(out, prev.GetSummary()); err != nil {
+			return err
+		}
+		if !prev.GetChanged() || prev.GetPreviewId() == "" {
+			return nil
+		}
+		if !confirm("Apply these updates?") {
+			return errors.New("update not confirmed")
+		}
+		res, err := client.ApplyUpdate(ctx, prev.GetPreviewId())
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(out, res.GetSummary())
+		return err
+	default:
+		return errors.New("unknown decoder management command")
+	}
+}
+
 func decoderControl(parent context.Context, f func(context.Context, trafficv1.ControlServiceClient) (*trafficv1.DecoderList, error)) (*trafficv1.DecoderList, error) {
 	return decoderControlAddr(parent, config.Load().GatewayAddr, f)
 }
+
 func decoderControlAddr(parent context.Context, addr string, f func(context.Context, trafficv1.ControlServiceClient) (*trafficv1.DecoderList, error)) (*trafficv1.DecoderList, error) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
@@ -208,22 +356,7 @@ func decoderControlAddr(parent context.Context, addr string, f func(context.Cont
 	defer cc.Close()
 	return f(ctx, trafficv1.NewControlServiceClient(cc))
 }
-func activateDecoders(ctx context.Context, launch decoderworkspace.Launch) {
-	b, _ := json.MarshalIndent(launch, "", "  ")
-	fmt.Println(string(b))
-	out, err := decoderControl(ctx, func(ctx context.Context, c trafficv1.ControlServiceClient) (*trafficv1.DecoderList, error) {
-		return c.ReloadDecoders(ctx, &trafficv1.ReloadDecodersRequest{Restart: true, Activate: true, Version: launch.Version})
-	})
-	if err == nil {
-		printDecoderList(out)
-		return
-	}
-	if isGatewayUnavailable(err) {
-		fmt.Fprintln(os.Stderr, "environment prepared; no gateway activated (next matching gateway launch will use it)")
-		return
-	}
-	log.Fatalf("environment prepared, but gateway activation failed: %v", err)
-}
+
 func testDecoders(args []string) {
 	fs := flag.NewFlagSet("decoders test", flag.ExitOnError)
 	pcap := fs.String("pcap", "", "capture file")
@@ -254,6 +387,11 @@ func writeDecoderMessages(w io.Writer, messages []*decode.Message, name string) 
 }
 
 func testDecoderCapture(ctx context.Context, pcap, keylog, name string) error {
+	release, err := supervisor.BeginDecode()
+	if err != nil {
+		return err
+	}
+	defer release()
 	host := startDecoderHost(ctx)
 	defer closeHostOnCancel(ctx, host)()
 	if err := ctx.Err(); err != nil {

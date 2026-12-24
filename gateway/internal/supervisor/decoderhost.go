@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,8 +31,10 @@ import (
 // DecoderHost owns a host generation and its RPC connection. The last remote registry
 // remains installed while the process is down so claims have an honest failure outcome.
 type DecoderHost struct {
+	activity    sync.RWMutex
 	op          sync.Mutex
 	mu          sync.Mutex
+	home        string
 	workspace   *decoderworkspace.Workspace
 	enabled     bool
 	timeout     time.Duration
@@ -40,6 +43,7 @@ type DecoderHost struct {
 	cmd         *exec.Cmd
 	wait        chan error
 	output      io.WriteCloser
+	parentPipe  *os.File
 	socket      string
 	launch      decoderworkspace.Launch
 	last        *trafficv1.DecoderList
@@ -52,12 +56,38 @@ type DecoderHost struct {
 func NewDecoderHost() *DecoderHost {
 	cfg := config.Load()
 	ver := install.Version()
+	home := config.Home()
+	return NewDecoderHostWithWorkspace(home, decoderworkspace.New(home, install.Checkout(), install.Prefix(), ver), cfg.Decoders, cfg.DecoderTimeout, ver)
+}
+
+func NewDecoderHostWithWorkspace(home string, ws *decoderworkspace.Workspace, enabled bool, timeout time.Duration, version string) *DecoderHost {
 	return &DecoderHost{
-		workspace: decoderworkspace.New(config.Home(), install.Checkout(), install.Prefix(), ver),
-		enabled:   cfg.Decoders,
-		timeout:   cfg.DecoderTimeout,
-		last:      &trafficv1.DecoderList{Version: ver, Status: "not started"},
+		home:      home,
+		workspace: ws,
+		enabled:   enabled,
+		timeout:   timeout,
+		last:      &trafficv1.DecoderList{Version: version, Status: "not started"},
 	}
+}
+
+func (h *DecoderHost) Workspace() *decoderworkspace.Workspace { return h.workspace }
+
+func (h *DecoderHost) ActiveEnvID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cmd == nil {
+		return ""
+	}
+	return h.launch.EnvID
+}
+
+func (h *DecoderHost) ActivePID() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cmd == nil || h.cmd.Process == nil {
+		return 0
+	}
+	return h.cmd.Process.Pid
 }
 
 func (h *DecoderHost) Start(ctx context.Context) error {
@@ -147,8 +177,8 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 			return err
 		}
 	}
-	if override == "" && launch.Status == decoderworkspace.StatusSyncRequired {
-		msg := "decoder environment requires sync; run trafficdeck decoders sync"
+	if override == "" && len(launch.Argv) == 0 {
+		msg := "decoder environment unavailable; run trafficdeck decoders prepare, update or remove"
 		if len(launch.Diagnostics) > 0 {
 			msg = launch.Diagnostics[0]
 		}
@@ -166,17 +196,24 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 		log.Printf("decoder host not started: %s", msg)
 		return nil
 	}
-	argv := launch.Argv
 	if override != "" {
-		argv = strings.Fields(override)
+		launch.Argv = strings.Fields(override)
 		launch.Version = install.Version()
 		launch.Status = decoderworkspace.StatusOverride
 	}
+	return h.launchHost(ctx, launch, nil)
+}
+
+func (h *DecoderHost) launchHost(ctx context.Context, launch decoderworkspace.Launch, publish func() error) error {
+	argv := launch.Argv
 	if len(argv) == 0 {
-		h.setStatus("decoder host not prepared; run trafficdeck decoders sync")
-		return errors.New("decoder host not prepared; run trafficdeck decoders sync")
+		return errors.New("decoder host not prepared; run trafficdeck decoders prepare")
 	}
-	dir, socket, err := allocateDecoderSocket(config.Home())
+	home := h.home
+	if home == "" {
+		home = config.Home()
+	}
+	dir, socket, err := allocateDecoderSocket(home)
 	if err != nil {
 		return err
 	}
@@ -186,10 +223,18 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 		exited     bool
 		wait       chan error
 		output     io.WriteCloser
+		pipeW      *os.File
 		cc         *grpc.ClientConn
 		client     *remote.Client
 	)
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.ExtraFiles = []*os.File{pipeR}
 	defer func() {
 		if ok {
 			return
@@ -199,6 +244,9 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 		}
 		if cc != nil {
 			_ = cc.Close()
+		}
+		if pipeW != nil {
+			_ = pipeW.Close()
 		}
 		if cmdStarted && !exited {
 			stopDecoderProcess(cmd, wait)
@@ -218,13 +266,17 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 	if ver == "" {
 		ver = install.Version()
 	}
-	cmd.Env = append(cmd.Env, "DECODER_HOST_ADDR="+target, "TRAFFIC_DECK_HOME="+config.Home(), "TRAFFICDECK_VERSION="+ver)
+	cmd.Env = append(cmd.Env, "DECODER_HOST_ADDR="+target, "TRAFFIC_DECK_HOME="+home, "TRAFFICDECK_VERSION="+ver, "DECODER_HOST_PARENT_FD=3")
 	cmd.SysProcAttr = detachedProcAttr()
 	output = logging.ChildLog("decoders")
 	cmd.Stdout, cmd.Stderr = output, output
-	if err := cmd.Start(); err != nil {
-		h.setStatus(err.Error())
-		return err
+	startErr := cmd.Start()
+	// Close the read end in the parent so only the child holds it; when the parent
+	// exits (even via SIGKILL), closing pipeW delivers EOF to the detached host.
+	_ = pipeR.Close()
+	if startErr != nil {
+		h.setStatus(startErr.Error())
+		return startErr
 	}
 	cmdStarted = true
 	wait = make(chan error, 1)
@@ -255,8 +307,26 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	if publish != nil {
+		if err := checkReadiness(client.Snapshot(), launch.Expected); err != nil {
+			return err
+		}
+	}
 	if err = client.Register(); err != nil {
 		return err
+	}
+	if publish != nil {
+		select {
+		case <-wait:
+			exited = true
+			return errors.New("decoder host exited before publication")
+		case <-startup.Done():
+			return startup.Err()
+		default:
+		}
+		if err := publish(); err != nil {
+			return fmt.Errorf("publish decoder environment: %w", err)
+		}
 	}
 	monitorCtx, monitorCancel := context.WithCancel(context.Background())
 	h.mu.Lock()
@@ -266,6 +336,7 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 	h.conn = cc
 	h.client = client
 	h.output = output
+	h.parentPipe = pipeW
 	h.socket = dir
 	h.cancel = monitorCancel
 	snapshot := client.Snapshot()
@@ -295,6 +366,62 @@ func (h *DecoderHost) start(ctx context.Context, selectEnvironment bool) error {
 	return nil
 }
 
+func checkReadiness(list *trafficv1.DecoderList, expected []string) error {
+	if hostHealthNotice(list) != "" {
+		return errors.New("decoder host discovery failed during activation")
+	}
+	var names []string
+	for _, d := range list.Decoders {
+		transport := d.Transport
+		if transport == trafficv1.DecoderTransport_DECODER_TRANSPORT_UNSPECIFIED {
+			transport = trafficv1.DecoderTransport_DECODER_TRANSPORT_TCP
+		}
+		names = append(names, d.Name+"/"+strings.TrimPrefix(transport.String(), "DECODER_TRANSPORT_"))
+	}
+	slices.Sort(names)
+	want := slices.Clone(expected)
+	slices.Sort(want)
+	if !slices.Equal(names, want) {
+		return errors.New("decoder host registrations differ from validated probe")
+	}
+	return nil
+}
+
+// Activate runs inside BeginMutation. Publication is the last fallible step;
+// a crash after it belongs to ordinary supervision, not rollback.
+func (h *DecoderHost) Activate(ctx context.Context, candidate decoderworkspace.Launch, publish func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !h.enabled {
+		return publish()
+	}
+	if os.Getenv("TRAFFICDECK_SERVICE_DECODERS") != "" {
+		return errors.New("unset TRAFFICDECK_SERVICE_DECODERS before managing decoders")
+	}
+	h.mu.Lock()
+	previous := h.launch
+	restore := h.cmd != nil || h.cancel != nil
+	priorStatus := h.last.Status
+	h.mu.Unlock()
+	h.stop(true)
+	err := h.launchHost(ctx, candidate, publish)
+	if err == nil {
+		h.exits = nil
+		return nil
+	}
+	_ = decoders.ReplaceRemote(nil)
+	if restore {
+		// A timed-out candidate must not consume the restoration budget.
+		if rollback := h.launchHost(context.Background(), previous, nil); rollback != nil {
+			err = errors.Join(err, fmt.Errorf("restore previous decoder host: %w", rollback))
+			priorStatus = "decoder host unavailable: " + err.Error()
+		}
+	}
+	h.setStatus(priorStatus)
+	return err
+}
+
 func stopDecoderProcess(cmd *exec.Cmd, wait <-chan error) {
 	if cmd == nil {
 		return
@@ -316,7 +443,7 @@ func (h *DecoderHost) stop(cancelMonitor bool) {
 		h.cancel()
 		h.cancel = nil
 	}
-	cmd, wait, cc, client, output, dir := h.cmd, h.wait, h.conn, h.client, h.output, h.socket
+	cmd, wait, cc, client, output, pipe, dir := h.cmd, h.wait, h.conn, h.client, h.output, h.parentPipe, h.socket
 	if client != nil {
 		snapshot := client.Snapshot()
 		h.last.Decoders = snapshot.Decoders
@@ -327,6 +454,7 @@ func (h *DecoderHost) stop(cancelMonitor bool) {
 	h.conn = nil
 	h.client = nil
 	h.output = nil
+	h.parentPipe = nil
 	h.socket = ""
 	h.last.Running = false
 	h.staleNotice = ""
@@ -336,6 +464,9 @@ func (h *DecoderHost) stop(cancelMonitor bool) {
 	}
 	if cc != nil {
 		cc.Close()
+	}
+	if pipe != nil {
+		_ = pipe.Close()
 	}
 	stopDecoderProcess(cmd, wait)
 	if output != nil {
@@ -420,7 +551,6 @@ func (h *DecoderHost) List(ctx context.Context) (*trafficv1.DecoderList, error) 
 	h.mu.Lock()
 	out := proto.Clone(h.last).(*trafficv1.DecoderList)
 	staleNotice := h.staleNotice
-	runningEnv := h.launch.EnvID
 	runningVer := h.launch.Version
 	var hostNotice string
 	if h.client != nil {
@@ -438,38 +568,7 @@ func (h *DecoderHost) List(ctx context.Context) (*trafficv1.DecoderList, error) 
 	if out.Version == "" {
 		out.Version = runningVer
 	}
-	// Select is a fast local config/active.toml check (no Python spawn or wheel unzip).
-	if os.Getenv("TRAFFICDECK_SERVICE_DECODERS") == "" && h.enabled {
-		var notice string
-		if selected, err := h.workspace.Select(ctx); err != nil {
-			notice = workspaceUnavailableNotice(err)
-		} else {
-			switch {
-			case selected.Status == decoderworkspace.StatusSyncRequired:
-				if len(selected.Diagnostics) > 0 {
-					notice = selected.Diagnostics[0]
-				} else {
-					notice = "configuration requires sync; run trafficdeck decoders sync"
-				}
-			case selected.Status == decoderworkspace.StatusPending:
-				notice = "pending configuration; run trafficdeck decoders sync"
-			case selected.Status == decoderworkspace.StatusReady && selected.EnvID != runningEnv:
-				notice = "newer decoder environment prepared; restart decoders to activate"
-			case selected.Status == decoderworkspace.StatusBuiltin && runningEnv != "":
-				notice = "protocol decoders cleared; restart decoders to use built-in host"
-			}
-		}
-		out.Status = combineStatus(out.Status, notice)
-	}
 	return out, nil
-}
-
-func workspaceUnavailableNotice(err error) string {
-	msg := err.Error()
-	if strings.Contains(msg, "unavailable") {
-		return msg
-	}
-	return "selected decoder environment unavailable: " + msg
 }
 
 func hostHealthNotice(snapshot *trafficv1.DecoderList) string {
@@ -490,7 +589,7 @@ func combineStatus(existing, notice string) string {
 		return existing
 	}
 	switch existing {
-	case "", string(decoderworkspace.StatusReady), string(decoderworkspace.StatusBuiltin), string(decoderworkspace.StatusOverride), string(decoderworkspace.StatusPending):
+	case "", string(decoderworkspace.StatusReady), string(decoderworkspace.StatusBuiltin), string(decoderworkspace.StatusOverride):
 		return notice
 	}
 	if strings.Contains(existing, notice) {
@@ -500,7 +599,12 @@ func combineStatus(existing, notice string) string {
 }
 
 func (h *DecoderHost) Reload(ctx context.Context, req *trafficv1.ReloadDecodersRequest) (*trafficv1.DecoderList, error) {
-	h.op.Lock()
+	if req.GetActivate() {
+		return nil, errors.New("decoder activation requires the private admin service")
+	}
+	if !h.op.TryLock() {
+		return nil, ErrDecoderBusy
+	}
 	defer h.op.Unlock()
 	h.mu.Lock()
 	currentVersion := h.launch.Version
@@ -516,26 +620,9 @@ func (h *DecoderHost) Reload(ctx context.Context, req *trafficv1.ReloadDecodersR
 	if req.GetVersion() != "" && req.GetVersion() != currentVersion {
 		return nil, fmt.Errorf("TrafficDeck version mismatch (request %s, gateway %s)", req.GetVersion(), currentVersion)
 	}
-	if req.GetActivate() {
-		if req.GetVersion() == "" {
-			return nil, errors.New("activation requires TrafficDeck version")
-		}
-		selected, err := h.workspace.Select(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if selected.Version != req.GetVersion() {
-			return nil, fmt.Errorf("TrafficDeck version mismatch (request %s, gateway %s)", req.GetVersion(), selected.Version)
-		}
-		if len(selected.Argv) == 0 {
-			return nil, errors.New("selected decoder environment is unavailable")
-		}
-	}
-	if req.GetRestart() || req.GetActivate() {
+	if req.GetRestart() {
 		h.stop(true)
 		h.exits = nil
-		// Explicit restart/activate re-selects the current active environment; automatic
-		// crash recovery in monitor() still calls start(ctx, false) to stay on the old env.
 		if err := h.start(ctx, true); err != nil {
 			return nil, err
 		}

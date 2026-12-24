@@ -237,56 +237,6 @@ func TestDevBuildExplicitContentProvenanceAndReuse(t *testing.T) {
 	if firstBuildCount != 1 {
 		t.Fatalf("SDK export built private packages: %d", firstBuildCount)
 	}
-	writeTestFile(t, filepath.Join(w.home, "decoders.toml"), "packages = ['demo-decoder>=1']\n", 0600)
-	first, err := w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if countEvents(t, log, "build") != 3 {
-		t.Fatal("sync did not reuse SDK and build only missing host/proto")
-	}
-	if _, err = w.Select(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if countEvents(t, log, "build") != 3 {
-		t.Fatal("selection rebuilt cached dev artifacts")
-	}
-	// Tool outputs don't change source identity; actual source edits do, even without git.
-	writeTestFile(t, filepath.Join(w.checkout, "decoders", "sdk", "__pycache__", "ignored.pyc"), "cache", 0600)
-	selected, err := w.Select(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if selected.Status != StatusReady || selected.EnvID != first.EnvID {
-		t.Fatalf("cache output invalidated dev env: %+v", selected)
-	}
-	writeTestFile(t, filepath.Join(w.checkout, "decoders", "sdk", "source.py"), "source = 2\n", 0600)
-	stale, err := w.Select(ctx)
-	if err != nil || stale.Status != StatusSyncRequired {
-		t.Fatalf("dirty code did not require sync: %+v %v", stale, err)
-	}
-	second, err := w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second.EnvID == first.EnvID {
-		t.Fatal("dirty source did not build new dev env")
-	}
-	if countEvents(t, log, "build") != 6 {
-		t.Fatal("new source did not build exact new wheel set")
-	}
-	if _, err = os.Stat(first.Argv[0]); err != nil {
-		t.Fatal("new dev env removed immediately previous live env")
-	}
-}
-
-func TestFirstPartySourceCannotBeReplacedByEditable(t *testing.T) {
-	w, _ := fixture(t)
-	path := t.TempDir()
-	writeTestFile(t, filepath.Join(path, "pyproject.toml"), "[project]\nname='trafficdeck_decoder_sdk'\n", 0600)
-	if _, err := w.Add(context.Background(), path, true); err == nil {
-		t.Fatal("editable project replaced first-party source")
-	}
 }
 
 func TestDevWheelProvenanceMatchesAcrossWarmAndColdCommits(t *testing.T) {

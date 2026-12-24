@@ -2,86 +2,10 @@ package decoderworkspace
 
 import (
 	"context"
-	"os"
+
 	"path/filepath"
 	"testing"
 )
-
-func TestSyncNoOpTracksEditableMetadataNotCode(t *testing.T) {
-	w, log := fixture(t)
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "editable project")
-	project := filepath.Join(path, "pyproject.toml")
-	writeTestFile(t, project, "[project]\nname='editable-decoder'\nversion='0.1.0'\n", 0600)
-	first, err := w.Add(ctx, path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, filepath.Join(path, "decoder.py"), "code_changed = True\n", 0600)
-	current, err := w.Select(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.Status != StatusReady {
-		t.Fatal("code-only change should need restart, not dependency sync")
-	}
-	current, err = w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.EnvID != first.EnvID || countEvents(t, log, "sync") != 1 {
-		t.Fatal("code-only edit forced new environment")
-	}
-	writeTestFile(t, project, "[project]\nname='editable-decoder'\nversion='0.2.0'\n", 0600)
-	current, err = w.Select(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.Status != StatusPending {
-		t.Fatal("editable metadata change not pending")
-	}
-	second, err := w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second.EnvID == first.EnvID || countEvents(t, log, "sync") != 2 {
-		t.Fatal("editable metadata change did not sync")
-	}
-	writeTestFile(t, filepath.Join(path, "uv.lock"), "changed lock\n", 0600)
-	third, err := w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if third.EnvID == second.EnvID || countEvents(t, log, "sync") != 3 {
-		t.Fatal("editable lock change did not sync")
-	}
-	current, err = w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.EnvID != third.EnvID || countEvents(t, log, "sync") != 3 {
-		t.Fatal("unchanged editable sync not idempotent")
-	}
-}
-
-func TestNoOpRequiresIntactEnvironment(t *testing.T) {
-	w, log := fixture(t)
-	ctx := context.Background()
-	first, err := w.Add(ctx, "demo-decoder>=1", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(first.Argv[0]); err != nil {
-		t.Fatal(err)
-	}
-	next, err := w.Sync(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.EnvID == next.EnvID || countEvents(t, log, "sync") != 2 {
-		t.Fatal("no-op accepted broken environment")
-	}
-}
 
 func TestDevRuntimeSourceIdentityExcludesTestsLocksAndCaptureSDK(t *testing.T) {
 	w, _ := devFixture(t)

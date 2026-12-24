@@ -47,7 +47,7 @@ func printDecoderInit(r decoderworkspace.InitResult) {
 	}
 	fmt.Println("  uv run pytest")
 	fmt.Println("\nAfter developing and testing, explicitly enroll with:")
-	fmt.Println("  trafficdeck decoders add --editable .")
+	fmt.Println("  trafficdeck decoders install --editable .")
 	fmt.Println("\nSee the generated README.md for the protocol and development workflow.")
 }
 
