@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package traffic.v1;
+
+import "traffic/v1/decoder.proto";
+
+// Privileged local decoder management; must never be registered on TCP or the Web bridge.
+service AdminService {
+  rpc Inspect(InspectDecodersRequest) returns (DecoderEnvironmentState);
+  rpc Install(InstallDecoderRequest) returns (DecoderMutationResult);
+  rpc Remove(RemoveDecoderRequest) returns (DecoderMutationResult);
+  rpc PreviewUpdate(PreviewUpdateRequest) returns (UpdatePreview);
+  rpc ApplyUpdate(ApplyUpdateRequest) returns (DecoderMutationResult);
+  rpc Prepare(PrepareDecodersRequest) returns (DecoderMutationResult);
+}
+
+message InspectDecodersRequest {}
+
+message PrepareDecodersRequest {}
+
+message InstallDecoderRequest {
+  string source = 1;
+  string branch = 2;
+  string tag = 3;
+  string rev = 4;
+  string subdirectory = 5;
+  bool editable = 6;
+}
+
+message RemoveDecoderRequest {
+  string name = 1;
+}
+
+message PreviewUpdateRequest {
+  string name = 1;
+  bool all = 2;
+}
+
+message ApplyUpdateRequest {
+  string preview_id = 1;
+}
+
+enum DecoderSourceKind {
+  DECODER_SOURCE_KIND_UNSPECIFIED = 0;
+  DECODER_SOURCE_KIND_GIT = 1;
+  DECODER_SOURCE_KIND_EDITABLE = 2;
+}
+
+message InstalledDistribution {
+  string name = 1;
+  string version = 2;
+  DecoderSourceKind source_kind = 3;
+  string location = 4;
+  string branch = 5;
+  string tag = 6;
+  string rev = 7;
+  string subdirectory = 8;
+  string locked_revision = 9;
+  bool update_eligible = 10;
+}
+
+message DecoderEnvironmentState {
+  string env_id = 1;
+  string runtime_hash = 2;
+  string current_runtime_hash = 3;
+  bool compatible = 4;
+  string status = 5;
+  repeated InstalledDistribution distributions = 6;
+  DecoderList runtime = 7;
+  repeated string legacy_warnings = 8;
+}
+
+message PackageChange {
+  string name = 1;
+  bool is_decoder = 2;
+  string old_version = 3;
+  string new_version = 4;
+  string old_revision = 5;
+  string new_revision = 6;
+}
+
+message SkippedDistribution {
+  string name = 1;
+  string reason = 2;
+}
+
+message UpdatePreview {
+  // Empty when changed is false; there is nothing to confirm or apply.
+  string preview_id = 1;
+  int64 expires_unix_ms = 2;
+  bool changed = 3;
+  repeated PackageChange changes = 4;
+  repeated SkippedDistribution skipped = 5;
+  string summary = 6;
+}
+
+message DecoderMutationResult {
+  bool changed = 1;
+  string env_id = 2;
+  string summary = 3;
+  DecoderEnvironmentState state = 4;
+}
