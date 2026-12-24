@@ -59,7 +59,24 @@ func TestPythonHostFailuresStayConnectionScoped(t *testing.T) {
 		t.Skip("prepare the Python decoder host with uv sync in decoders/host")
 	}
 	home := t.TempDir()
-	if err := os.Mkdir(filepath.Join(home, "decoders"), 0700); err != nil {
+	// Build a lightweight test venv layering a packaged entry-point decoder on top
+	// of decoders/host/.venv so python -I discovers it via importlib.metadata.
+	testVenv := filepath.Join(t.TempDir(), "venv")
+	if out, err := exec.Command(python, "-I", "-m", "venv", "--without-pip", testVenv).CombinedOutput(); err != nil {
+		t.Fatalf("create test venv: %v\n%s", err, out)
+	}
+	baseSiteOut, err := exec.Command(python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPython := filepath.Join(testVenv, "bin", "python")
+	testSiteOut, err := exec.Command(testPython, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSite := strings.TrimSpace(string(testSiteOut))
+	baseSite := strings.TrimSpace(string(baseSiteOut))
+	if err := os.WriteFile(filepath.Join(testSite, "_host_base.pth"), []byte("import site; site.addsitedir("+`"`+baseSite+`"`+")\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	const decoderSource = `from trafficdeck_decoder_sdk import Decoder, MatchRules, Message, Transport
@@ -82,9 +99,19 @@ class Session:
     def close(self):
         if self.path == "close-error":
             raise ValueError("close failed")
-DECODERS = [Example, ExampleWebSocket]
 `
-	if err := os.WriteFile(filepath.Join(home, "decoders", "example.py"), []byte(decoderSource), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(testSite, "host_regression_decoder.py"), []byte(decoderSource), 0600); err != nil {
+		t.Fatal(err)
+	}
+	distInfo := filepath.Join(testSite, "host_regression_decoder-0.1.0.dist-info")
+	if err := os.MkdirAll(distInfo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(distInfo, "METADATA"), []byte("Metadata-Version: 2.1\nName: host-regression-decoder\nVersion: 0.1.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ep := "[trafficdeck.decoders]\ntcp = host_regression_decoder:Example\nws = host_regression_decoder:ExampleWebSocket\n"
+	if err := os.WriteFile(filepath.Join(distInfo, "entry_points.txt"), []byte(ep), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// Keep the Unix socket below sockaddr_un's limit even with a long test name.
@@ -94,7 +121,7 @@ DECODERS = [Example, ExampleWebSocket]
 	}
 	t.Cleanup(func() { os.RemoveAll(run) })
 	addr := "unix:" + filepath.Join(run, "host.sock")
-	cmd := exec.Command(python, "-I", "-m", "trafficdeck_decoders.host", "--addr", addr)
+	cmd := exec.Command(testPython, "-I", "-m", "trafficdeck_decoders.host", "--addr", addr)
 	cmd.Env = append(os.Environ(), "TRAFFIC_DECK_HOME="+home)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

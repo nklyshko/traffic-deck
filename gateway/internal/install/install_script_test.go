@@ -4,17 +4,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 )
 
-func TestInstallerSyncsDecodersWithNewBinary(t *testing.T) {
+func TestInstallerProvisionsBundledHostWithoutManagingExternalDecoders(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
-	for _, mode := range []string{"fresh", "reinstall", "sync-failure"} {
+	for _, mode := range []string{"fresh", "reinstall"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			checkout := filepath.Join(root, "checkout")
@@ -22,7 +21,7 @@ func TestInstallerSyncsDecodersWithNewBinary(t *testing.T) {
 			bin := filepath.Join(root, "user bin")
 			home := filepath.Join(root, "shared home")
 			tools := filepath.Join(root, "tools")
-			events := filepath.Join(root, "sync-events")
+			events := filepath.Join(root, "gateway-events")
 			write := func(path, contents string) {
 				t.Helper()
 				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -42,21 +41,23 @@ func TestInstallerSyncsDecodersWithNewBinary(t *testing.T) {
 			for _, project := range []string{"proto/python", "capture/capture_sdk", "decoders/sdk", "decoders/host", "tui", "gateway", "web/ui"} {
 				write(filepath.Join(checkout, project, ".keep"), "")
 			}
-			const decodersCfg = "packages = ['example-decoder==1.0']\n"
-			write(filepath.Join(home, "decoders.toml"), decodersCfg)
-			write(filepath.Join(home, "decoders", "example.py"), "DECODERS = []\n")
-			write(filepath.Join(home, "decoder-runtimes", "old", "keep"), "old environment")
+			decoderFiles := map[string]string{
+				"decoders.toml":               "packages = ['example-decoder==1.0']\n",
+				"decoders/example.py":         "DECODERS = []\n",
+				"decoder-env/current.toml":    "env_id = 'existing'\n",
+				"decoder-env/old/active.toml": "legacy environment",
+			}
+			for file, contents := range decoderFiles {
+				write(filepath.Join(home, file), contents)
+			}
 			if mode == "reinstall" {
 				write(filepath.Join(prefix, "install.toml"), "viewer = \"web\"\n")
 				write(filepath.Join(prefix, "bin", "trafficdeck"), "#!/bin/sh\nexit 99\n")
 			}
 			gateway := filepath.Join(root, "new-gateway")
 			write(gateway, `#!/bin/sh
-prefix="$(dirname "$(dirname "$0")")"
-[ -f "$prefix/install.toml" ] && [ ! -e "$prefix/.incomplete" ] || exit 81
-[ -L "$BINDIR/trafficdeck" ] || exit 82
-printf '%s\n' "$0" "$@" "$TRAFFIC_DECK_HOME" > "$INSTALL_TEST_EVENTS"
-exit "$INSTALL_TEST_SYNC_EXIT"
+printf '%s\n' "$0" "$@" > "$INSTALL_TEST_EVENTS"
+exit 81
 `)
 			write(filepath.Join(tools, "trafficdeck"), "#!/bin/sh\nprintf 'wrong binary\\n' > \"$INSTALL_TEST_EVENTS\"\nexit 83\n")
 			write(filepath.Join(tools, "git"), `#!/bin/sh
@@ -86,7 +87,12 @@ cp "$INSTALL_TEST_GATEWAY" "$out"
 			write(filepath.Join(tools, "npm"), "#!/bin/sh\nexit 0\n")
 			write(filepath.Join(tools, "uv"), `#!/bin/sh
 case "$1" in
-  run|build|pip) ;;
+  run|build) ;;
+  pip)
+    case "$*" in
+      *"trafficdeck-decoder-host trafficdeck-proto trafficdeck-decoder-sdk"*)
+        : > "$PREFIX/venvs/decoder_host/bin/trafficdeck-decoder-host" ;;
+    esac ;;
   export)
     while [ "$1" != -o ]; do shift; done
     : > "$2" ;;
@@ -109,42 +115,27 @@ esac
 			t.Setenv("TRAFFIC_DECK_HOME", home)
 			t.Setenv("INSTALL_TEST_GATEWAY", gateway)
 			t.Setenv("INSTALL_TEST_EVENTS", events)
-			exit := "0"
-			if mode == "sync-failure" {
-				exit = "17"
-			}
-			t.Setenv("INSTALL_TEST_SYNC_EXIT", exit)
 			cmd := exec.Command("bash", filepath.Join(checkout, "scripts", "install.sh"))
 			cmd.Dir = root
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("installer: %v\n%s", err, out)
 			}
-			b, err := os.ReadFile(events)
-			if err != nil {
-				t.Fatalf("missing decoder sync: %v\n%s", err, out)
+			if b, err := os.ReadFile(events); !os.IsNotExist(err) {
+				t.Fatalf("installer invoked the CLI: %q (%v)", b, err)
 			}
-			want := []string{filepath.Join(prefix, "bin", "trafficdeck"), "decoders", "sync", "--no-activate", home}
-			if got := strings.Split(strings.TrimSpace(string(b)), "\n"); !reflect.DeepEqual(got, want) {
-				t.Fatalf("sync invocation=%q, want %q", got, want)
-			}
-			if b, err := os.ReadFile(filepath.Join(home, "decoders.toml")); err != nil || string(b) != decodersCfg {
-				t.Fatalf("protocol decoder declarations changed: %q %v", b, err)
-			}
-			for _, file := range []string{"decoders/example.py", "decoder-runtimes/old/keep"} {
-				if _, err := os.Stat(filepath.Join(home, file)); err != nil {
+			for _, file := range []string{filepath.Join(prefix, "libexec", "trafficdeck-decoder-host"), filepath.Join(bin, "trafficdeck")} {
+				if _, err := os.Stat(file); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if mode == "sync-failure" {
-				if !strings.Contains(string(out), "protocol decoder sync failed") || !strings.Contains(string(out), "decoders sync --no-activate") {
-					t.Fatalf("missing sync failure and retry instructions:\n%s", out)
+			if b, err := os.ReadFile(filepath.Join(prefix, "install.toml")); err != nil || !strings.Contains(string(b), `version = "0.4.0+g`) {
+				t.Fatalf("install.toml missing version: %q %v", b, err)
+			}
+			for file, want := range decoderFiles {
+				if b, err := os.ReadFile(filepath.Join(home, file)); err != nil || string(b) != want {
+					t.Fatalf("installer changed %s: %q %v", file, b, err)
 				}
-				if b, err := os.ReadFile(filepath.Join(prefix, "install.toml")); err != nil || !strings.Contains(string(b), `version = "0.4.0+g`) {
-					t.Fatalf("install.toml missing version: %q %v", b, err)
-				}
-			} else if strings.Contains(string(out), "sync failed") {
-				t.Fatalf("successful sync reported a failure:\n%s", out)
 			}
 		})
 	}

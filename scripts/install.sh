@@ -121,8 +121,7 @@ git ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; do
   cp -p "$f" "$stage/src/$f"
 done
 
-# Distinguish dirty reinstalls at the same commit by staged tree content so decoder
-# environments cannot silently reuse obsolete first-party wheels (ADR-0016 §6).
+# A commit alone cannot distinguish wheels from successive dirty installs.
 if $dirty; then
   hash_stdin() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -314,12 +313,3 @@ rm "$PREFIX/.incomplete"
 mkdir -p "$BINDIR"
 ln -sf "$PREFIX/bin/trafficdeck" "$BINDIR/trafficdeck"
 echo "installed ${commit:0:12} into $PREFIX"
-
-# Use the completed install's runtime, never PATH's older binary. Do not interrupt captures.
-echo "preparing protocol decoders for the installed runtime (may download dependencies)"
-if "$PREFIX/bin/trafficdeck" decoders sync --no-activate; then
-  echo "protocol decoder environment prepared; running gateways were not restarted"
-else
-  echo "install: application installed, but protocol decoder sync failed; protocol decoders may be unavailable" >&2
-  printf 'install: retry: %q decoders sync --no-activate\n' "$PREFIX/bin/trafficdeck" >&2
-fi

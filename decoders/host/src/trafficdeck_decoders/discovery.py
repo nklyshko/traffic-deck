@@ -2,18 +2,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 from dataclasses import dataclass
-import hashlib
 import importlib.metadata
-import importlib.util
 import inspect
 import io
-import logging
 import os
 from pathlib import Path
 import re
-import sys
 import threading
 from typing import Callable
 
@@ -22,7 +18,6 @@ from trafficdeck_decoder_sdk import (
     Decoder, MAX_DESCRIPTOR_BYTES, Transport, ValidatedDescriptor, effective_ws_frames, validate_decoder,
 )
 
-LOG = logging.getLogger(__name__)
 # Isolate decoder-raised CancelledError alongside regular Exceptions without swallowing
 # process-level BaseExceptions (KeyboardInterrupt, SystemExit, GeneratorExit).
 DECODER_ERRORS = (Exception, asyncio.CancelledError)
@@ -143,6 +138,7 @@ class Loaded:
     decoder: Decoder
     source: str
     descriptor: ValidatedDescriptor
+    package: str
 
     @property
     def identity(self) -> tuple[str, Transport]:
@@ -152,8 +148,7 @@ class Loaded:
 @dataclass(frozen=True)
 class _Source:
     provenance: str
-    load: Callable[[], list[object]]
-    classes_only: bool = False
+    load: Callable[[], object]
     package: str = ""
 
 
@@ -161,53 +156,16 @@ def _normalize_dist_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-@dataclass
-class _Snapshot:
-    decoders: list[Loaded]
-    diagnostics: list[Diagnostic]
-
-
-@contextmanager
-def _local_import_path(path: Path):
-    old = sys.path[:]
-    sys.path.insert(0, str(path))
-    try:
-        yield
-    finally:
-        sys.path[:] = old
-
-
-def _load_local(path: Path) -> list[object]:
-    module_name = "_trafficdeck_local_" + hashlib.sha256(os.fsencode(path)).hexdigest()
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot create local protocol decoder module")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    try:
-        with _local_import_path(path.parent):
-            # Source execution avoids timestamp/size based stale .pyc files after fast edits.
-            exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
-        result = getattr(module, "DECODERS", None)
-        if not isinstance(result, list):
-            raise ValueError("local module must export a DECODERS list")
-        return list(result)
-    except BaseException:
-        sys.modules.pop(module_name, None)
-        raise
-
-
 class Registry:
-    def __init__(self, home: Path | None = None, *, builtins=None, entry_points=None,
+    def __init__(self, *, builtins=None, entry_points=None,
                  max_list_bytes: int = MAX_LIST_BYTES) -> None:
         if builtins is None:
             from .builtin import BUILTINS
             builtins = BUILTINS
-        self.home = Path(home) if home is not None else default_home()
         self.max_list_bytes = max_list_bytes
         self._builtins = tuple(builtins)
         self._entry_points = entry_points
-        self._snapshots: dict[str, _Snapshot] = {}
+        self._snapshots: dict[str, Loaded | Diagnostic] = {}
         self.decoders: dict[tuple[str, Transport], Loaded] = {}
         self.diagnostics: list[Diagnostic] = []
         self.loaded_packages: frozenset[str] = frozenset()
@@ -219,7 +177,7 @@ class Registry:
         diagnostics = []
         for cls in self._builtins:
             source = f"builtin:{cls.__module__}.{cls.__name__}"
-            sources.append(_Source(source, lambda cls=cls: [cls], True))
+            sources.append(_Source(source, lambda cls=cls: cls))
         try:
             eps = (self._entry_points() if self._entry_points else
                    importlib.metadata.entry_points(group="trafficdeck.decoders"))
@@ -227,71 +185,45 @@ class Registry:
                 dist_name = ep.dist.name if ep.dist else "unknown"
                 package = _normalize_dist_name(ep.dist.name) if ep.dist and ep.dist.name else ""
                 source = f"package:{dist_name}:{ep.name}={ep.value}"
-                sources.append(_Source(source, lambda ep=ep: [ep.load()], True, package))
+                sources.append(_Source(source, ep.load, package))
         except Exception as exc:
             diagnostics.append(Diagnostic("entrypoints:trafficdeck.decoders", "", safe_error(exc)))
-        directory = self.home / "decoders"
-        try:
-            for path in sorted(directory.glob("*.py")):
-                try:
-                    utf8_path = os.fsencode(path).decode("utf-8")
-                except UnicodeDecodeError:
-                    escaped = os.fsencode(path).decode("utf-8", "backslashreplace")
-                    diagnostics.append(Diagnostic(f"local:{escaped}", "", "non-UTF-8 decoder path is not supported"))
-                    continue
-                source = f"local:{utf8_path}"
-                sources.append(_Source(source, lambda path=path: _load_local(path)))
-        except OSError as exc:
-            diagnostics.append(Diagnostic(safe_text(f"local:{directory}"), "", safe_error(exc)))
         return sources, diagnostics
 
-    def _load(self, source: _Source) -> _Snapshot:
-        decoders = []
-        diagnostics = []
-        seen_identities: set[tuple[str, Transport]] = set()
+    def _load(self, source: _Source) -> Loaded | Diagnostic:
         # Decoder stdout must never corrupt --probe's single JSON document.
         with redirect_stdout(io.StringIO()):
-            candidates = source.load()
-        for candidate in candidates:
+            candidate = source.load()
             decoder = None
             validated = None
             try:
-                if source.classes_only and not inspect.isclass(candidate):
+                if not inspect.isclass(candidate):
                     raise ValueError("entry point must resolve to a decoder class")
-                with redirect_stdout(io.StringIO()):
-                    decoder = candidate() if inspect.isclass(candidate) else candidate
-                    validated = validate_decoder(decoder)
-                identity = validated.identity
-                if identity in seen_identities:
-                    raise ValueError(
-                        f"duplicate decoder registration {validated.name}/{validated.transport.name} in {source.provenance}"
-                    )
-                loaded = Loaded(decoder, source.provenance, validated)
+                decoder = candidate()
+                validated = validate_decoder(decoder)
+                loaded = Loaded(decoder, source.provenance, validated, source.package)
                 if descriptor_to_proto(loaded).ByteSize() > MAX_DESCRIPTOR_BYTES:
                     raise ValueError(f"decoder descriptor exceeds {MAX_DESCRIPTOR_BYTES} bytes")
-                seen_identities.add(identity)
-                decoders.append(loaded)
+                return loaded
             except DECODER_ERRORS as exc:
                 if validated is not None:
                     name, transport = validated.identity
                 else:
-                    with redirect_stdout(io.StringIO()):
-                        name, transport = _diagnostic_identity(decoder if decoder is not None else candidate)
-                        if not name and decoder is not None:
-                            fallback_name, fallback_transport = _diagnostic_identity(candidate)
-                            name = fallback_name
-                            if transport is None:
-                                transport = fallback_transport
-                diagnostics.append(Diagnostic(source.provenance, name, safe_error(exc), transport))
-        return _Snapshot(decoders, diagnostics)
+                    name, transport = _diagnostic_identity(decoder if decoder is not None else candidate)
+                    if not name and decoder is not None:
+                        name, fallback_transport = _diagnostic_identity(candidate)
+                        if transport is None:
+                            transport = fallback_transport
+                return Diagnostic(source.provenance, name, safe_error(exc), transport)
 
     def reload(self) -> list[tuple[str, Transport]]:
         """Keep loaded code stable until restart, including changed or removed registrations."""
         with self.lock:
             sources, diagnostics = self._sources()
-            candidates: dict[tuple[str, Transport], list[Loaded]] = {}
-            loaded_packages: set[str] = set()
-            stale: set[tuple[str, Transport]] = set()
+            accepted = self.decoders.copy()
+            stale = set(accepted)
+            decoder_budget = max(0, self.max_list_bytes - LIST_ENVELOPE_RESERVE)
+            used_bytes = sum(_registration_wire_size(loaded) for loaded in accepted.values())
             for source in sources:
                 snapshot = self._snapshots.get(source.provenance)
                 if snapshot is None:
@@ -300,43 +232,34 @@ class Registry:
                     except DECODER_ERRORS as exc:
                         diagnostics.append(Diagnostic(source.provenance, "", safe_error(exc)))
                         continue
-                    # Even an empty or fully shadowed source may have import side effects.
+                    # Retry failed imports, but don't repeat constructor side effects on reload.
                     self._snapshots[source.provenance] = snapshot
-                diagnostics.extend(snapshot.diagnostics)
-                if source.package and snapshot.decoders:
-                    loaded_packages.add(source.package)
-                for loaded in snapshot.decoders:
-                    candidates.setdefault(loaded.identity, []).append(loaded)
-            accepted: dict[tuple[str, Transport], Loaded] = {}
-            for identity, old in self.decoders.items():
-                stack = candidates.get(identity)
-                replacement = stack[-1] if stack else None
-                if replacement is None or replacement is not old:
-                    stale.add(identity)
-                accepted[identity] = old
-            decoder_budget = max(0, self.max_list_bytes - LIST_ENVELOPE_RESERVE)
-            used_bytes = sum(_registration_wire_size(loaded) for loaded in accepted.values())
-            for identity, stack in candidates.items():
-                if identity in accepted:
+                if isinstance(snapshot, Diagnostic):
+                    diagnostics.append(snapshot)
                     continue
-                for idx in range(len(stack) - 1, -1, -1):
-                    loaded = stack[idx]
-                    cost = _registration_wire_size(loaded)
-                    if used_bytes + cost > decoder_budget:
+                identity = snapshot.identity
+                name, transport = identity
+                if identity in accepted:
+                    if accepted[identity] is snapshot and identity in stale:
+                        stale.remove(identity)
+                    else:
                         diagnostics.append(Diagnostic(
-                            loaded.source,
-                            loaded.descriptor.name,
-                            f"decoder registration exceeds aggregate RPC list size limit ({self.max_list_bytes} bytes)",
-                            loaded.descriptor.transport,
+                            snapshot.source, name,
+                            f"duplicate decoder registration {name}/{transport.name} with {accepted[identity].source}",
+                            transport,
                         ))
-                        continue
-                    for shadowed in stack[:idx]:
-                        LOG.info("decoder %s/%s shadows %s with %s", identity[0], identity[1].name,
-                                 shadowed.source, loaded.source)
-                    accepted[identity] = loaded
-                    used_bytes += cost
-                    break
+                    continue
+                cost = _registration_wire_size(snapshot)
+                if used_bytes + cost > decoder_budget:
+                    diagnostics.append(Diagnostic(
+                        snapshot.source, name,
+                        f"decoder registration exceeds aggregate RPC list size limit ({self.max_list_bytes} bytes)",
+                        transport,
+                    ))
+                    continue
+                accepted[identity] = snapshot
+                used_bytes += cost
             self.decoders = dict(sorted(accepted.items()))
             self.diagnostics = diagnostics
-            self.loaded_packages = frozenset(loaded_packages)
+            self.loaded_packages = frozenset(d.package for d in accepted.values() if d.package)
             return sorted(stale)

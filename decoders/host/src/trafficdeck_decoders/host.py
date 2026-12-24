@@ -95,11 +95,34 @@ def probe(service: DecoderService) -> int:
     result = service.ListDecoders(pb.DecoderEmpty(), None)
     document = MessageToDict(result, preserving_proto_field_name=True,
                              use_integers_for_enums=True, always_print_fields_with_no_presence=True)
+    document["decoder_names"] = [d.name for d in result.decoders]
     document["entry_point_packages"] = sorted(service.registry.loaded_packages)
     document["installed_packages"] = _installed_packages()
     print(json.dumps(document, sort_keys=True))
-    # Intentionally fail sync probes on any diagnostic, including local files (ADR-0016 §6.5).
     return 1 if result.diagnostics else 0
+
+
+def _watch_parent_fd(fd_str: str, stopped: threading.Event, ready: threading.Event) -> None:
+    fd = int(fd_str)
+
+    def watch() -> None:
+        try:
+            while os.read(fd, 1):
+                pass
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if not ready.is_set():
+                # Parent died during startup/discovery before serving; exit immediately
+                # so a blocked third-party import cannot linger as an orphan.
+                os._exit(0)
+            stopped.set()
+
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,7 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--addr", default=os.environ.get("DECODER_HOST_ADDR"), help="Unix socket path")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+    stopped = threading.Event()
+    ready = threading.Event()
     try:
+        # Start the parent-death watcher before importing third-party decoder code
+        # so startup or probe interruption cannot leave an orphan process.
+        if parent_fd := os.environ.get("DECODER_HOST_PARENT_FD"):
+            _watch_parent_fd(parent_fd, stopped, ready)
         # Decoder prints are not an RPC protocol; keep stdout exclusively for probe JSON.
         with redirect_stdout(sys.stderr):
             service = DecoderService(Registry())
@@ -116,7 +145,6 @@ def main(argv: list[str] | None = None) -> int:
             return probe(service)
         address = args.addr or str(default_home() / "run" / "decoders.sock")
         server, _ = create_server(service, address)
-        stopped = threading.Event()
 
         def stop(signum, frame):
             stopped.set()
@@ -124,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         server.start()
+        ready.set()
         logging.getLogger(__name__).info("decoder host running (%d decoders)", len(service.registry.decoders))
         try:
             stopped.wait()
@@ -132,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         if args.probe:
-            print(json.dumps({"api_version": HOST_RPC_API_VERSION, "decoders": [],
+            print(json.dumps({"api_version": HOST_RPC_API_VERSION, "decoders": [], "decoder_names": [],
                               "entry_point_packages": [], "installed_packages": [], "diagnostics": [
                 {"source": "host", "name": "", "error": safe_error(exc)}
             ], "version": os.environ.get("TRAFFICDECK_VERSION", ""),

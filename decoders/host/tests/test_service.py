@@ -5,6 +5,7 @@ from pathlib import Path
 from queue import Queue
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import grpc
@@ -86,8 +87,8 @@ def _running_stub(host, options=None):
 
 
 @pytest.fixture
-def grpc_host(tmp_path):
-    host = DecoderService(Registry(tmp_path, builtins=[ClosingEcho], entry_points=lambda: []), max_sessions=2)
+def grpc_host():
+    host = DecoderService(Registry(builtins=[ClosingEcho], entry_points=lambda: []), max_sessions=2)
     with _running_stub(host, options=(("grpc.max_receive_message_length", 16 << 20),)) as stub:
         yield host, stub
 
@@ -106,8 +107,8 @@ def test_explicit_close_releases_session_once_over_grpc(grpc_host):
     assert closed.empty()
 
 
-def service(tmp_path, **kwargs):
-    return DecoderService(Registry(tmp_path, builtins=[Echo, WSEcho], entry_points=lambda: []), **kwargs)
+def service(**kwargs):
+    return DecoderService(Registry(builtins=[Echo, WSEcho], entry_points=lambda: []), **kwargs)
 
 
 def opened(conn_id, **kwargs):
@@ -220,8 +221,8 @@ def test_oversized_output_is_connection_scoped_over_grpc(grpc_host, output):
     assert [decoder.closed.get_nowait(), decoder.closed.get_nowait()] == ["large", "b"]
 
 
-def test_multiplex_ack_and_conversion(tmp_path):
-    host = service(tmp_path)
+def test_multiplex_ack_and_conversion():
+    host = service()
     responses = list(host.Decode(iter([opened("a"), opened("b"), chunk("a", 1),
         chunk("b", 1, b"hello", from_client=True, ts_unix_micros=42), close("a", 2), close("b", 2)]), None))
     assert [(r.conn_id, r.seq) for r in responses] == [("a", 0), ("b", 0), ("a", 1), ("b", 1), ("a", 2), ("b", 2)]
@@ -233,8 +234,8 @@ def test_multiplex_ack_and_conversion(tmp_path):
     assert msg.raw == b""
 
 
-def test_optional_raw_bytes_round_trip(tmp_path):
-    host = service(tmp_path)
+def test_optional_raw_bytes_round_trip():
+    host = service()
     decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
     def new_session(conn):
         session = EchoSession(conn)
@@ -256,8 +257,8 @@ def test_optional_raw_bytes_round_trip(tmp_path):
 
 @pytest.mark.parametrize("bad", [chunk("a", 1, b"raise"), chunk("a", 1, b"invalid"), chunk("a", 2),
     opened("a"), chunk("a", 1, b"bad", ws_frame="binary")])
-def test_errors_are_connection_scoped(tmp_path, bad):
-    host = service(tmp_path)
+def test_errors_are_connection_scoped(bad):
+    host = service()
     responses = list(host.Decode(iter([opened("a"), opened("b"), bad, chunk("b", 1, b"ok"), chunk("a", 2)]), None))
     assert responses[2].error
     assert responses[3].messages[0].payload == b"ok"
@@ -265,8 +266,8 @@ def test_errors_are_connection_scoped(tmp_path, bad):
     assert host._active_sessions == 0
 
 
-def test_open_failures_missing_op_ws_and_unknown(tmp_path):
-    host = service(tmp_path)
+def test_open_failures_missing_op_ws_and_unknown():
+    host = service()
     requests = [pb.DecodeRequest(), opened("bad", path="raise"), opened("ws", transport=1),
                 chunk("ws", 1, b"ok", ws_frame="text"), chunk("ws", 2, b"no kind"),
                 pb.DecodeRequest(open=pb.DecoderOpen(conn_id="unknown", decoder="unknown")),
@@ -275,8 +276,8 @@ def test_open_failures_missing_op_ws_and_unknown(tmp_path):
     assert [bool(r.error) for r in responses] == [True, True, False, False, True, True, True]
 
 
-def test_session_limit_cleanup_and_stream_id_isolation(tmp_path):
-    host = service(tmp_path, max_sessions=1)
+def test_session_limit_cleanup_and_stream_id_isolation():
+    host = service(max_sessions=1)
     stream = host.Decode(iter([opened("same"), chunk("same", 1, b"x")]), None)
     assert not next(stream).error
     other = host.Decode(iter([opened("same")]), None)
@@ -287,10 +288,10 @@ def test_session_limit_cleanup_and_stream_id_isolation(tmp_path):
     assert not list(host.Decode(iter([opened("same")]), None))[0].error
 
 
-def test_output_size_bound(tmp_path, monkeypatch):
+def test_output_size_bound(monkeypatch):
     import trafficdeck_decoders.service as module
     monkeypatch.setattr(module, "MAX_MESSAGE_BYTES", 256)
-    host = service(tmp_path)
+    host = service()
     decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
     def new_session(conn):
         session = EchoSession(conn)
@@ -301,7 +302,7 @@ def test_output_size_bound(tmp_path, monkeypatch):
     assert "exceeds" in responses[1].error and not responses[1].messages
 
 
-def test_many_small_messages_within_exact_wire_limit_succeed(tmp_path, monkeypatch):
+def test_many_small_messages_within_exact_wire_limit_succeed(monkeypatch):
     import trafficdeck_decoders.service as module
     # 16 messages of 10 bytes serialize well below 256 bytes, while the old +64
     # per-message heuristic would estimate 16 * 74 = 1184 bytes and reject them.
@@ -319,7 +320,7 @@ def test_many_small_messages_within_exact_wire_limit_succeed(tmp_path, monkeypat
     assert exact_size < len(batch) * (10 + 64)
 
     monkeypatch.setattr(module, "MAX_MESSAGE_BYTES", exact_size)
-    host = service(tmp_path)
+    host = service()
     decoder = host.registry.decoders[("echo", Transport.TCP)].decoder
     def new_session(conn):
         session = EchoSession(conn)
@@ -337,7 +338,7 @@ def test_many_small_messages_within_exact_wire_limit_succeed(tmp_path, monkeypat
     assert "exceeds" in too_big[1].error and not too_big[1].messages
 
 
-def test_match_and_open_select_exact_transport_and_keep_sessions_independent(tmp_path):
+def test_match_and_open_select_exact_transport_and_keep_sessions_independent():
     class TaggedSession(EchoSession):
         def __init__(self, conn, registration):
             super().__init__(conn)
@@ -360,7 +361,7 @@ def test_match_and_open_select_exact_transport_and_keep_sessions_independent(tmp
         def new_session(self, conn):
             return TaggedSession(conn, self.transport)
 
-    host = DecoderService(Registry(tmp_path, builtins=[WS, TCP], entry_points=lambda: []))
+    host = DecoderService(Registry(builtins=[WS, TCP], entry_points=lambda: []))
     for transport, yes, no in [(pb.DECODER_TRANSPORT_UNSPECIFIED, b"tcp", b"ws"),
                                (pb.DECODER_TRANSPORT_TCP, b"tcp", b"ws"),
                                (pb.DECODER_TRANSPORT_WS, b"ws", b"tcp")]:
@@ -381,8 +382,8 @@ def test_match_and_open_select_exact_transport_and_keep_sessions_independent(tmp
 
 
 @pytest.mark.parametrize("registration", [Echo, WSEcho])
-def test_match_and_open_reject_wrong_transport_and_missing_metadata(tmp_path, registration):
-    host = DecoderService(Registry(tmp_path, builtins=[registration], entry_points=lambda: []))
+def test_match_and_open_reject_wrong_transport_and_missing_metadata(registration):
+    host = DecoderService(Registry(builtins=[registration], entry_points=lambda: []))
     wrong_transport = 1 if registration.transport == Transport.TCP else 0
     requests = [
         pb.DecoderMatchRequest(decoder="echo"),
@@ -403,11 +404,11 @@ def test_match_and_open_reject_wrong_transport_and_missing_metadata(tmp_path, re
     assert not responses[3].error
 
 
-def test_ws_effective_default_is_binary_without_tcp_frames(tmp_path):
+def test_ws_effective_default_is_binary_without_tcp_frames():
     class BinaryWS(Echo):
         transport = Transport.WS
 
-    host = DecoderService(Registry(tmp_path, builtins=[BinaryWS, Echo], entry_points=lambda: []))
+    host = DecoderService(Registry(builtins=[BinaryWS, Echo], entry_points=lambda: []))
     tcp, ws = host.ListDecoders(pb.DecoderEmpty(), None).decoders
     assert list(tcp.ws_frames) == [] and list(ws.ws_frames) == ["binary"]
     assert tuple(host.registry.decoders[("echo", Transport.WS)].decoder.ws_frames) == ()
@@ -421,38 +422,31 @@ def test_ws_effective_default_is_binary_without_tcp_frames(tmp_path):
     assert responses[4].messages[0].payload == b"still ok"
 
 
-def test_reload_protobuf_stale_preserves_both_transport_identities(tmp_path):
-    host = service(tmp_path)
-    directory = tmp_path / "decoders"
-    directory.mkdir()
-    path = directory / "overrides.py"
-    path.write_text('''from trafficdeck_decoder_sdk import Decoder, Transport
-class TCP(Decoder):
-    name = "echo"
-    transport = Transport.TCP
-    match_rules = ()
-    def new_session(self, conn): return None
-class WS(TCP):
-    transport = Transport.WS
-DECODERS = [WS, TCP]
-''')
+def entry_point(cls):
+    return SimpleNamespace(dist=SimpleNamespace(name="fixture"), name=cls.__name__,
+                           value=f"fixture:{cls.__name__}", load=lambda: cls)
+
+
+def test_reload_protobuf_stale_preserves_both_transport_identities():
+    points = [entry_point(Echo), entry_point(WSEcho)]
+    host = DecoderService(Registry(builtins=[], entry_points=lambda: points))
+    points.clear()
     result = host.Reload(pb.DecoderEmpty(), None)
     assert [(r.name, r.transport) for r in result.stale] == [("echo", 0), ("echo", 1)]
     assert [(d.name, d.transport) for d in result.list.decoders] == [("echo", 0), ("echo", 1)]
-    assert all(d.source.startswith("builtin:") for d in result.list.decoders)
+    assert all(d.source.startswith("package:fixture:") for d in result.list.decoders)
 
 
-def test_list_diagnostics_include_optional_transport_only_when_known(tmp_path):
+def test_list_diagnostics_include_optional_transport_only_when_known():
     class BadTCP(Echo):
         ws_frames = ("binary",)
 
     class BadWS(WSEcho):
         ws_frames = ("invalid",)
 
-    directory = tmp_path / "decoders"
-    directory.mkdir()
-    (directory / "bad.py").write_text("raise ImportError('missing dependency')")
-    host = DecoderService(Registry(tmp_path, builtins=[BadTCP, BadWS], entry_points=lambda: []))
+    broken = entry_point(Echo)
+    broken.load = Mock(side_effect=ImportError("missing dependency"))
+    host = DecoderService(Registry(builtins=[BadTCP, BadWS], entry_points=lambda: [broken]))
     result = host.ListDecoders(pb.DecoderEmpty(), None)
     assert not result.decoders and result.status == "degraded"
     assert [(d.name, d.HasField("transport")) for d in result.diagnostics] == [
@@ -460,12 +454,12 @@ def test_list_diagnostics_include_optional_transport_only_when_known(tmp_path):
     assert [d.transport for d in result.diagnostics[:2]] == [0, 1]
 
 
-def test_list_preserves_registration_transport_and_rule_combine(tmp_path):
+def test_list_preserves_registration_transport_and_rule_combine():
     class AllWS(WSEcho):
         match_rules = (MatchRules(host=["example.com", "other.com"], path_prefix=["/ws"],
                                  port=[443], needs_rpc=True, combine=MatchMode.ALL),)
 
-    host = DecoderService(Registry(tmp_path, builtins=[AllWS, Echo], entry_points=lambda: []))
+    host = DecoderService(Registry(builtins=[AllWS, Echo], entry_points=lambda: []))
     listed = host.ListDecoders(pb.DecoderEmpty(), None)
     assert [(d.name, d.transport) for d in listed.decoders] == [("echo", 0), ("echo", 1)]
     tcp, ws = listed.decoders
@@ -479,8 +473,8 @@ def test_list_preserves_registration_transport_and_rule_combine(tmp_path):
     assert list(rule.path_prefix) == ["/ws"] and list(rule.port) == [443] and rule.needs_rpc
 
 
-def test_match_list_reload_rpc(tmp_path):
-    host = service(tmp_path, version="0.4.0+g1234567890ab")
+def test_match_list_reload_rpc():
+    host = service(version="0.4.0+g1234567890ab")
     listed = host.ListDecoders(pb.DecoderEmpty(), None)
     assert listed.api_version == HOST_RPC_API_VERSION and listed.version == "0.4.0+g1234567890ab" and listed.running
     assert listed.decoders[0].match[0].needs_rpc
@@ -492,8 +486,8 @@ def test_match_list_reload_rpc(tmp_path):
     assert not host.Reload(pb.DecoderEmpty(), None).stale
 
 
-def test_real_grpc_stream_unary_concurrency(tmp_path):
-    host = service(tmp_path)
+def test_real_grpc_stream_unary_concurrency():
+    host = service()
     requests = Queue()
     def iterator():
         while (item := requests.get()) is not None:
@@ -525,7 +519,7 @@ def _short_sock_dir():
     return tempfile.TemporaryDirectory(prefix="td-", dir=base)
 
 
-def test_restart_reclaims_stale_socket_but_not_regular_files(tmp_path):
+def test_restart_reclaims_stale_socket_but_not_regular_files():
     from pathlib import Path
     import socket
     with _short_sock_dir() as sock_dir:
@@ -533,36 +527,36 @@ def test_restart_reclaims_stale_socket_but_not_regular_files(tmp_path):
         path = sock_root / "s.sock"
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
             stale.bind(str(path))
-        server, _ = create_server(service(tmp_path), str(path))
+        server, _ = create_server(service(), str(path))
         server.stop(0).wait()
         regular = sock_root / "regular"
         regular.write_text("keep")
         with pytest.raises(ValueError):
-            create_server(service(tmp_path), str(regular))
+            create_server(service(), str(regular))
         assert regular.read_text() == "keep"
         symlink = sock_root / "link"
         symlink.symlink_to(regular)
         with pytest.raises(ValueError):
-            create_server(service(tmp_path), str(symlink))
+            create_server(service(), str(symlink))
         assert symlink.is_symlink()
 
 
-def test_unix_socket_permissions_and_nonlocal_rejected(tmp_path):
+def test_unix_socket_permissions_and_nonlocal_rejected():
     for address in ["0.0.0.0:123", "8.8.8.8:123", "[::]:123", "127.0.0.1:0", "[::1]:0", "localhost:123", "unix:relative"]:
         with pytest.raises(ValueError):
             bind_address(address)
     with _short_sock_dir() as sock_dir:
         path = Path(sock_dir) / "r" / "h.sock"
-        server, _ = create_server(service(tmp_path), str(path))
+        server, _ = create_server(service(), str(path))
         try:
             assert path.stat().st_mode & 0o777 == 0o600
             with pytest.raises(ValueError):
-                create_server(service(tmp_path), str(path))
+                create_server(service(), str(path))
         finally:
             server.stop(0).wait()
 
 
-def test_broken_str_and_surrogate_exceptions_stay_connection_scoped_over_grpc(tmp_path):
+def test_broken_str_and_surrogate_exceptions_stay_connection_scoped_over_grpc():
     class BrokenStrError(Exception):
         def __str__(self):
             raise RuntimeError("boom in __str__")
@@ -583,7 +577,7 @@ def test_broken_str_and_surrogate_exceptions_stay_connection_scoped_over_grpc(tm
         def new_session(self, conn):
             return WeirdErrorSession()
 
-    host = DecoderService(Registry(tmp_path, builtins=[WeirdErrorDecoder], entry_points=lambda: []), max_sessions=4)
+    host = DecoderService(Registry(builtins=[WeirdErrorDecoder], entry_points=lambda: []), max_sessions=4)
     with _running_stub(host, options=GRPC_OPTIONS) as stub:
         responses = list(stub.Decode(iter([
             opened("peer"),
@@ -601,7 +595,7 @@ def test_broken_str_and_surrogate_exceptions_stay_connection_scoped_over_grpc(tm
         assert not responses[6].error
 
 
-def test_malformed_diagnostic_identity_does_not_hide_healthy_decoders(tmp_path):
+def test_malformed_diagnostic_identity_does_not_hide_healthy_decoders():
     class SurrogateNameDecoder(Decoder):
         name = "bad\ud800name"
         transport = Transport.TCP
@@ -610,7 +604,7 @@ def test_malformed_diagnostic_identity_does_not_hide_healthy_decoders(tmp_path):
         def new_session(self, conn):
             return EchoSession(conn)
 
-    host = DecoderService(Registry(tmp_path, builtins=[Echo, SurrogateNameDecoder], entry_points=lambda: []))
+    host = DecoderService(Registry(builtins=[Echo, SurrogateNameDecoder], entry_points=lambda: []))
     listed = host.ListDecoders(pb.DecoderEmpty(), None)
     assert listed.SerializeToString()
     assert [d.name for d in listed.decoders] == ["echo"]
@@ -625,7 +619,7 @@ def test_malformed_diagnostic_identity_does_not_hide_healthy_decoders(tmp_path):
     assert [d.name for d in reloaded.list.diagnostics] == ["bad?name"]
 
 
-def test_decoder_cancelled_error_is_isolated_across_callbacks_and_teardown(tmp_path):
+def test_decoder_cancelled_error_is_isolated_across_callbacks_and_teardown():
     closed = []
 
     class CancelSession(Session):
@@ -664,7 +658,7 @@ def test_decoder_cancelled_error_is_isolated_across_callbacks_and_teardown(tmp_p
                 raise asyncio.CancelledError("open cancelled")
             return CancelSession(conn)
 
-    host = DecoderService(Registry(tmp_path, builtins=[CancelDecoder], entry_points=lambda: []), max_sessions=4)
+    host = DecoderService(Registry(builtins=[CancelDecoder], entry_points=lambda: []), max_sessions=4)
 
     match_resp = host.Match(pb.DecoderMatchRequest(
         decoder="echo", conn=pb.DecoderConnMeta(path="cancel-match"),
@@ -712,7 +706,7 @@ def test_decoder_cancelled_error_is_isolated_across_callbacks_and_teardown(tmp_p
     assert host._active_sessions == 0
 
 
-def test_malformed_nested_match_rules_do_not_break_listing_healthy_decoders(tmp_path):
+def test_malformed_nested_match_rules_do_not_break_listing_healthy_decoders():
     class BypassRule(MatchRules):
         def __post_init__(self):
             pass
@@ -726,7 +720,6 @@ def test_malformed_nested_match_rules_do_not_break_listing_healthy_decoders(tmp_
         match_rules = [BypassRule(host=("\ud800",))]
 
     host = DecoderService(Registry(
-        tmp_path,
         builtins=[BadPortDecoder, BadHostDecoder, Echo],
         entry_points=lambda: [],
     ))
@@ -738,7 +731,7 @@ def test_malformed_nested_match_rules_do_not_break_listing_healthy_decoders(tmp_
     assert all(d.error for d in listed.diagnostics)
 
 
-def test_spoofed_enum_values_do_not_break_listing_healthy_decoders_over_grpc(tmp_path):
+def test_spoofed_enum_values_do_not_break_listing_healthy_decoders_over_grpc():
     class BypassRule(MatchRules):
         def __post_init__(self):
             pass
@@ -752,7 +745,6 @@ def test_spoofed_enum_values_do_not_break_listing_healthy_decoders_over_grpc(tmp
         transport = Mock(spec=Transport)
 
     host = DecoderService(Registry(
-        tmp_path,
         builtins=[BadCombineDecoder, BadTransportDecoder, Echo],
         entry_points=lambda: [],
     ))
@@ -770,13 +762,12 @@ def test_spoofed_enum_values_do_not_break_listing_healthy_decoders_over_grpc(tmp
     assert not diagnostics["bad_transport"].HasField("transport")
 
 
-def test_oversized_descriptor_is_rejected_without_breaking_list_rpc(tmp_path):
+def test_oversized_descriptor_is_rejected_without_breaking_list_rpc():
     class HugePrefixDecoder(Echo):
         name = "huge_prefixes"
         match_rules = (MatchRules(prefix=tuple(Prefix(b"a" * MAX_PEEK_BYTES) for _ in range(256))),)
 
     host = DecoderService(Registry(
-        tmp_path,
         builtins=[HugePrefixDecoder, Echo],
         entry_points=lambda: [],
     ))
@@ -791,7 +782,7 @@ def test_oversized_descriptor_is_rejected_without_breaking_list_rpc(tmp_path):
     assert "descriptor exceeds" in listed.diagnostics[0].error
 
 
-def test_host_enforces_exact_proto_descriptor_budget_including_source(tmp_path):
+def test_host_enforces_exact_proto_descriptor_budget_including_source():
     # Passes SDK size check (which excludes source), but host source provenance pushes it over 256 KiB.
     padding = MAX_DESCRIPTOR_BYTES - (3 * MAX_PEEK_BYTES) - 48
     prefixes = (
@@ -807,7 +798,6 @@ def test_host_enforces_exact_proto_descriptor_budget_including_source(tmp_path):
 
     validate_decoder(NearLimitDecoder())
     host = DecoderService(Registry(
-        tmp_path,
         builtins=[NearLimitDecoder, Echo],
         entry_points=lambda: [],
     ))
@@ -817,7 +807,7 @@ def test_host_enforces_exact_proto_descriptor_budget_including_source(tmp_path):
     assert any(d.name == "near_limit" and "descriptor exceeds" in d.error for d in listed.diagnostics)
 
 
-def test_aggregate_list_budget_rejects_overflowing_decoders_over_grpc(tmp_path):
+def test_aggregate_list_budget_rejects_overflowing_decoders_over_grpc():
     # 12 individually valid ~250 KiB decoders would exceed the 2 MiB listing budget (~3 MiB).
     chunk_prefixes = (
         Prefix(b"1" * MAX_PEEK_BYTES),
@@ -830,7 +820,6 @@ def test_aggregate_list_budget_rejects_overflowing_decoders_over_grpc(tmp_path):
         for i in range(12)
     ]
     host = DecoderService(Registry(
-        tmp_path,
         builtins=[Echo, *large_decoders],
         entry_points=lambda: [],
     ))
@@ -851,10 +840,10 @@ def test_aggregate_list_budget_rejects_overflowing_decoders_over_grpc(tmp_path):
     assert len(listed.decoders) + len(listed.diagnostics) == len(large_decoders) + 1
 
 
-def test_diagnostics_truncation_keeps_list_within_rpc_budget(tmp_path):
-    registry = Registry(tmp_path, builtins=[Echo], entry_points=lambda: [], max_list_bytes=4096)
+def test_diagnostics_truncation_keeps_list_within_rpc_budget():
+    registry = Registry(builtins=[Echo], entry_points=lambda: [], max_list_bytes=4096)
     registry.diagnostics = [
-        Diagnostic(f"local:/tmp/bad_{i}.py", f"bad_{i}", "ValueError: " + ("x" * 200))
+        Diagnostic(f"package:bad_{i}", f"bad_{i}", "ValueError: " + ("x" * 200))
         for i in range(50)
     ]
     host = DecoderService(registry)
@@ -873,45 +862,21 @@ def test_safe_text_bounds_multibyte_utf8_bytes():
     assert trimmed == "a" + ("\U0001f600" * 255)
 
 
-def test_multibyte_version_stays_within_list_budget_near_capacity_with_stale_entries(tmp_path):
-    decoders_dir = tmp_path / "decoders"
-    decoders_dir.mkdir()
-    # Pack 8 near-limit (~255 KiB) decoders right up against the 2 MiB budget (~2,095,000 bytes).
-    module_src = """
-from trafficdeck_decoder_sdk import Decoder, MAX_DESCRIPTOR_BYTES, MAX_PEEK_BYTES, MatchRules, Prefix, Session, Transport
-
-class _Sess(Session):
-    def feed(self, chunk):
-        return []
-
-_PREFIXES = (
-    Prefix(b"1" * MAX_PEEK_BYTES),
-    Prefix(b"2" * MAX_PEEK_BYTES),
-    Prefix(b"3" * MAX_PEEK_BYTES),
-    Prefix(b"4" * (MAX_DESCRIPTOR_BYTES - (3 * MAX_PEEK_BYTES) - 512)),
-)
-
-DECODERS = [
-    type(
-        f"NearMax{i}",
-        (Decoder,),
-        {
-            "name": f"near_max_{i:02d}",
-            "transport": Transport.TCP,
-            "match_rules": (MatchRules(prefix=_PREFIXES),),
-            "new_session": lambda self, conn: _Sess(),
-        },
+def test_multibyte_version_stays_within_list_budget_near_capacity_with_stale_entries():
+    prefixes = (
+        Prefix(b"1" * MAX_PEEK_BYTES),
+        Prefix(b"2" * MAX_PEEK_BYTES),
+        Prefix(b"3" * MAX_PEEK_BYTES),
+        Prefix(b"4" * (MAX_DESCRIPTOR_BYTES - (3 * MAX_PEEK_BYTES) - 512)),
     )
-    for i in range(8)
-]
-"""
-    decoder_file = decoders_dir / "packed.py"
-    decoder_file.write_text(module_src, encoding="utf-8")
-
-    # 1,024 four-byte Unicode characters (4,096 raw UTF-8 bytes before bounding).
+    points = [
+        entry_point(type(f"NearMax{i}", (Echo,), {
+            "name": f"near_max_{i:02d}", "match_rules": (MatchRules(prefix=prefixes),),
+        })) for i in range(8)
+    ]
     multibyte_version = "\U0001f600" * 1024
     host = DecoderService(
-        Registry(tmp_path, builtins=[], entry_points=lambda: []),
+        Registry(builtins=[], entry_points=lambda: points),
         version=multibyte_version,
     )
     listed = host.ListDecoders(pb.DecoderEmpty(), None)
@@ -919,8 +884,42 @@ DECODERS = [
     assert len(listed.version.encode("utf-8")) <= 1024
     assert listed.ByteSize() <= MAX_LIST_BYTES
 
-    decoder_file.unlink()
+    points.clear()
     reloaded = host.Reload(pb.DecoderEmpty(), None)
     assert len(reloaded.stale) == 8
     assert len(reloaded.list.version.encode("utf-8")) <= 1024
     assert reloaded.ByteSize() <= MAX_LIST_BYTES
+
+
+def test_host_exits_on_parent_pipe_eof(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    sock = tmp_path / "h.sock"
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(r_fd, True)
+    env = os.environ.copy()
+    env["DECODER_HOST_ADDR"] = f"unix:{sock}"
+    env["DECODER_HOST_PARENT_FD"] = str(r_fd)
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-m", "trafficdeck_decoders.host"],
+        pass_fds=(r_fd,),
+        env=env,
+        stderr=subprocess.PIPE,
+    )
+    os.close(r_fd)
+    try:
+        deadline = time.monotonic() + 5.0
+        while not sock.exists():
+            assert time.monotonic() < deadline, proc.stderr.read().decode()
+            time.sleep(0.05)
+        os.close(w_fd)
+        w_fd = -1
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
