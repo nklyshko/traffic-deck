@@ -1,123 +1,86 @@
 <h1 align="center">
-  <img src="docs/icon.svg" width="96" alt=""><br>
+  <img src="docs/icon.svg" width="80" alt=""><br>
   TrafficDeck
 </h1>
 
 <p align="center">
-  Capture traffic from a browser, a phone or a proxy — decode it, store it, and read it
-  in a mitmproxy-like terminal UI.
+  <strong>See what any app sends. Give your coding agent the same view.</strong>
 </p>
 
-TrafficDeck captures raw packets (or already-decoded flows) from several sources, decodes
-them **server-side and in-process in Go** — TCP/QUIC reassembly, TLS decryption from a
-key-log, HTTP/1.1, HTTP/2, HTTP/3, WebSocket — and serves them to a TUI, to agents over
-MCP, or to your own client over gRPC. Storage is embedded SQLite: one self-contained
-bundle per session. No database server, no Docker, no proxy or CA in the way of the
-traffic unless you want one.
+<p align="center">
+  Capture network traffic from browsers, Android apps and proxies. Inspect it in the browser,
+  in your terminal or with your coding agent via MCP.
+</p>
 
-## Features
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#connect-your-agent">Connect your agent</a> ·
+  <a href="docs/capture-sources.md">Capture sources</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
-- **Protocols** — HTTP/1.1, HTTP/2, HTTP/3 + QUIC, WebSocket, and custom binary protocols
-  over TCP/TLS and WebSocket ([loadable Python decoders](docs/decoders.md); external decoder: **MAX** /
-  `ru.oneme`).
-- **Fingerprinting** — what a client's stack looks like on the wire, from the raw frames:
-  **JA3/JA4** with a [**named client**](docs/fingerprints.md) (`Chrome 150`,
-  `OkHttp (Android)`, …) from a registry you can extend without a rebuild, the verbatim
-  TLS ClientHello bytes (exportable, incl. the one after a HelloRetryRequest), and the
-  Akamai **HTTP/2 fingerprint** (client SETTINGS, WINDOW_UPDATE, PRIORITY, pseudo-header
-  order). Compare A/B diffs two requests' header/pseudo-header/cookie order across
-  sessions.
-- **Capture sources** — [live Chrome](docs/capture-sources.md#b-live-capture-chrome) and
-  [Firefox](docs/capture-sources.md#c-live-capture-firefox) (`dumpcap` + `SSLKEYLOGFILE`),
-  [mitmproxy](docs/capture-sources.md#d-mitmproxy-any-device-incl-wireguard) (any device,
-  incl. WireGuard), [Android](docs/capture-sources.md#e-android-emulatordevice-per-app-or-browser)
-  per app from a rooted device/emulator (Frida `libssl` key-log + UID→NFLOG `tcpdump`) or
-  per browser through a loopback mitmproxy with no root at all, and
-  [pcap import](docs/capture-sources.md#a-import-a-pre-captured-pcap--keylog).
-- **Live decode** — a streaming capture decodes as it arrives, no tshark, and the flows
-  are persisted incrementally, so a running capture is fully readable mid-flight.
-- **HTTP/2 connections** — a flow records the connection it rode on and its stream within
-  it, so multiplexed requests can be grouped back onto one connection.
-- **Proxy tunnels** — connections through an HTTP `CONNECT` or SOCKS4/4a/5 proxy are
-  decoded *through* the handshake, keeping the real target as the authority, and each flow
-  is flagged with the proxy it rode — address, type, and any credentials seen on the wire.
-- **TUI** — session list → flow table → detail, body pretty-printing, cross-session
-  compare, curl/raw export, annotations (tags, favorites, comments, color marks, groups),
-  and a jump straight into Wireshark on the packets behind a request.
-- **Web viewer** — the same sessions in a [browser](docs/web.md) with `GATEWAY_VIEWER=web`:
-  live tables at any session size, WebSocket timelines, A/B compare and a value decoder, on
-  one loopback port.
-- **Server-side filtering** — a [mitmproxy-style filter DSL](docs/filters.md) evaluated in
-  the gateway, including header and body terms, so the viewer holds a page rather than a
-  session and a 273k-flow capture opens instantly.
-- **MCP** — [`trafficdeck-mcp`](docs/mcp.md) exposes recorded sessions to LLM/agent
-  clients over the same read API, started with the gateway so it's there by default.
-- **Sessions** — self-contained per-session SQLite bundles;
-  [export/import](docs/sessions.md) as a single `.tar.gz`.
-
-## Install
-
-Needs [**mise**](https://mise.jdx.dev) (provisions go, python, uv, buf) and the
-**Wireshark CLI** (`dumpcap` for live capture; `tshark` is optional and only needed for
-deprecated `--engine tshark` fallback or `GATEWAY_TSHARK_VERIFY` — default live decode
-and pcap import need neither).
-
-```sh
-git clone <this repo> traffic-deck && cd traffic-deck
-mise install
-make build
-```
-
-For live capture you also need permission to capture packets: on Linux join the
-`wireshark` group (`sudo usermod -aG wireshark $USER`, then re-login); on macOS install
-Wireshark's ChmodBPF helper.
-
-### A frozen install beside the checkout
-
-`make install` freezes the current commit into `~/.local/share/trafficdeck` and links
-`trafficdeck` into `~/.local/bin`. That copy runs its own code from any directory, until you run
-`make install` again; `make build && ./trafficdeck` stays the dev build of its own worktree.
-
-- It refuses uncommitted changes; `ALLOW_DIRTY=1` installs them and records that it did.
-- `VIEWER=web` makes bare `trafficdeck` open the web viewer; reinstalls keep the choice.
-- `PREFIX`, `BINDIR` and `COMPONENTS` narrow where and what. To uninstall, delete the prefix and
-  the link.
-- On macOS, after `make install-pktap`, `trafficdeck pktap` starts the per-process Chrome source
-  (it asks for sudo).
-- The install brings its own Python, and every Frida version Android captures can use.
-- The installer provisions the built-in decoder host, not external packages. With the Gateway
-  running, use `trafficdeck decoders list` and, if needed, `trafficdeck decoders prepare` to
-  rebuild for a changed runtime without advancing Git revisions. Install only trusted code:
-  even update previews can run build scripts. [Protocol decoders](docs/decoders.md) covers
-  installation, recovery and manual migration from `decoders.toml` and standalone files.
-- Installed copies use `~/.traffic-deck` and dev builds use an untracked `<checkout>/.traffic-deck`
-  (and `<checkout>/data`), so dev and installed state stay isolated. Only one Gateway can own a home.
-  Running both at once also needs a different `GATEWAY_ADDR` and `MCP_PORT` on one of them. Going back to an older install
-  after a newer one has migrated your data isn't supported. See [ADR-0017](docs/adr/0017-frozen-install.md).
+![TrafficDeck web viewer showing two checkout requests, one successful and one rejected with “Currency is required”](docs/demo/checkout.png)
 
 ## Quick start
 
-```sh
-./trafficdeck
-```
-
-That runs the gateway in-process and the TUI in the foreground. The gateway supervises
-capture, so there is no second terminal: press **`a`** on the sessions screen to start a
-capture (pick a source, step through its options), **`s`** to stop it. `↑/↓`+`Enter` drills
-in, `Esc` goes back, `q` quits — and quitting shuts the gateway down cleanly.
-
-To run them apart (headless gateway, remote or multiple viewers):
+Build and launch the web viewer with [mise](https://mise.jdx.dev/) and Make:
 
 ```sh
-make run       # gateway only
-tui/run.sh     # the TUI, GATEWAY_ADDR overridable
+git clone https://github.com/nklyshko/traffic-deck.git
+cd traffic-deck
+mise install
+make build
+GATEWAY_VIEWER=web ./trafficdeck
 ```
+
+On the Sessions screen, choose **New capture** to [set up a capture source](docs/capture-sources.md)
+or **Import pcap** to open an existing capture.
+
+## Compare two requests
+
+Select two requests, click **Compare** and choose **Side by side** under **Request body**.
+In this synthetic example, the first checkout returned `201 Created`. The second returned
+`400 Bad Request`. The diff shows which field went missing.
+
+![Side-by-side request body diff: the first checkout includes currency USD and the second omits it](docs/demo/compare.png)
+
+Keep the gateway running while your agent inspects traffic. **Ctrl+C** stops it; closing the browser tab doesn't.
+Prefer the terminal? Run `./trafficdeck` instead. Press `Enter` to open a session, `a` to start a [live capture](docs/capture-sources.md), or `q` to quit.
+
+## Connect your agent
+
+The gateway starts a [Model Context Protocol server](docs/mcp.md) by default.
+Add `http://127.0.0.1:8765/mcp` as a **Streamable HTTP** server in your MCP client. For the example above, you could ask:
+
+> In the “Checkout regression” session, compare the two POST requests to `/v1/checkout`.
+> What changed in the JSON, and what did the server say about it?
+
+The agent can use `search` to find the two requests and `get_body` to read both sides of each exchange.
+The first request includes `"currency":"USD"`. The second omits it, and the server replies:
+
+```json
+{"error":"validation_failed","field":"currency","message":"Currency is required"}
+```
+
+**MCP is read-only by default.** Set `MCP_READONLY=0` before launch to let your agent
+start and stop captures, rename and group sessions, and reload decoders.
+
+In either mode, connected clients can read stored headers and bodies. Use a trusted client,
+or set `GATEWAY_MCP=off` before launch to run without MCP.
+
+## Capture your own traffic
+
+- **Debug a browser session.** Capture Chrome or Firefox using `dumpcap` and a TLS key log, without installing a proxy certificate. Follow HTTP/1.1, HTTP/2 and HTTP/3 over QUIC as requests arrive.
+- **Compare desktop and mobile.** Capture an [Android app or browser](docs/capture-sources.md#e-android-emulatordevice-per-app-or-browser) or connect a device through mitmproxy. Compare requests across sessions, down to header order and [TLS fingerprints](docs/fingerprints.md).
+- **Trace a conversation.** Search headers and bodies with [filters](docs/filters.md), step through WebSocket messages, or add a [Python decoder](docs/decoder-tutorial.md) for a custom binary protocol.
+- **Hand off a reproduction.** The Go gateway stores each session in its own SQLite bundle. [Export a session](docs/sessions.md) for a teammate to inspect without repeating the capture.
 
 ## Documentation
 
 | | |
 |---|---|
-| [Capture sources](docs/capture-sources.md) | pcap import, Chrome, mitmproxy, Android — flags and prerequisites |
+| [Installation](docs/installation.md) | Build, install, and run the gateway and TUI separately |
+| [Capture sources](docs/capture-sources.md) | pcap import, Chrome, Firefox, mitmproxy, Android — flags and prerequisites |
 | [The TUI](docs/tui.md) | keys by screen, the windowed flow table, HTTP/2 columns, Wireshark |
 | [The web viewer](docs/web.md) | running it in a browser, stopping it, its settings |
 | [Filter syntax](docs/filters.md) | the filter DSL: terms, cost, RE2 |
